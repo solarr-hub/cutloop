@@ -2,6 +2,11 @@
 
 All notable changes to **CutLoop** are documented in this file.
 
+## [1.3.1] - 2026-12-01
+
+### Fixed
+- **Broad Linux Compatibility (`ubuntu-22.04` / GLIBC 2.35+):** Built official `cutloop-linux-x86_64` release binaries on `ubuntu-22.04` so Ubuntu 22.04 LTS, Debian 12+, and Ubuntu 24.04+ servers run out-of-the-box with `AUTO_UPDATE=true`.
+
 ## [1.3.0] - 2026-12-01
 
 ### Added
