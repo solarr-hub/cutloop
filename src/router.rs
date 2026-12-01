@@ -130,10 +130,90 @@ async fn log_openpipe(messages: &Value, completion: &str, tags: Value) {
     let _ = c.post(url).bearer_auth(&s.openpipe_api_key).json(&payload).send().await;
 }
 
+/// Convert OpenAI-style chat messages (string or content-part arrays) into Ollama's native
+/// `/api/chat` shape: text joined into `content`, `data:` image URLs moved to `images` (base64).
+pub fn to_ollama_messages(messages: &Value) -> Value {
+    let msgs = messages.as_array().cloned().unwrap_or_default();
+    Value::Array(
+        msgs.iter()
+            .map(|m| {
+                let role = m["role"].as_str().unwrap_or("user");
+                match &m["content"] {
+                    Value::Array(parts) => {
+                        let mut text = Vec::new();
+                        let mut images = Vec::new();
+                        for p in parts {
+                            match p["type"].as_str() {
+                                Some("text") => text.push(p["text"].as_str().unwrap_or("").to_string()),
+                                Some("image_url") => {
+                                    let url = p["image_url"]["url"].as_str().or(p["image_url"].as_str()).unwrap_or("");
+                                    if let Some((_, b64)) = url.split_once(";base64,") {
+                                        images.push(Value::String(b64.to_string()));
+                                    }
+                                }
+                                _ => {} // input_audio etc. are not supported by Ollama's chat API
+                            }
+                        }
+                        let mut o = json!({"role": role, "content": text.join("
+")});
+                        if !images.is_empty() {
+                            o["images"] = Value::Array(images);
+                        }
+                        o
+                    }
+                    other => json!({"role": role, "content": other.as_str().unwrap_or("")}),
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Ollama's native API: lets CutLoop set the context window per request (the OpenAI-compatible
+/// endpoint is stuck at Ollama's 4096-token default, which VL Eyes' 4 frames + probes exceed).
+async fn ollama_native_chat(messages: &Value, ep: &Endpoint, temperature: f32, json_mode: bool, max_toks: u32) -> Result<String, String> {
+    let root = ep.base_url.trim_end_matches('/').trim_end_matches("/v1").to_string();
+    let s = load_settings();
+    let num_ctx = s.ollama_num_ctx;
+    let mut body = json!({
+        "model": ep.model,
+        "messages": to_ollama_messages(messages),
+        "stream": false,
+        // Structured JSON tasks: skip long hidden "thinking" so replies are fast and never truncated.
+        "think": false,
+        "options": {"temperature": temperature, "num_ctx": num_ctx, "num_predict": max_toks.min(num_ctx / 2)}
+    });
+    if json_mode {
+        body["format"] = json!("json");
+    }
+    let c = client(600)?;
+    let mut resp = c.post(format!("{root}/api/chat")).json(&body).send().await.map_err(|e| e.to_string())?;
+    if resp.status().as_u16() == 400 {
+        // Older Ollama / non-thinking models may reject the `think` flag: retry without it.
+        if let Some(o) = body.as_object_mut() {
+            o.remove("think");
+        }
+        resp = c.post(format!("{root}/api/chat")).json(&body).send().await.map_err(|e| e.to_string())?;
+    }
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let txt = resp.text().await.unwrap_or_default();
+        return Err(format!("HTTP {code}: {}", txt.chars().take(240).collect::<String>()));
+    }
+    let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+    Ok(data["message"]["content"].as_str().unwrap_or("").trim().to_string())
+}
+
 pub async fn chat_completion(messages: Value, ep: &Endpoint, temperature: f32, json_mode: bool, openpipe_tags: Option<Value>) -> Result<String, String> {
+    let max_toks = load_settings().llamacpp_max_tokens.clamp(256, 65536);
+    if ep.name == "ollama" {
+        let content = ollama_native_chat(&messages, ep, temperature, json_mode, max_toks).await?;
+        if let Some(tags) = openpipe_tags {
+            log_openpipe(&messages, &content, tags).await;
+        }
+        return Ok(content);
+    }
     let url = format!("{}/chat/completions", ep.base_url.trim_end_matches('/'));
     let c = client(300)?;
-    let max_toks = load_settings().llamacpp_max_tokens.clamp(256, 65536);
     let mut body = json!({"model": ep.model, "messages": messages, "temperature": temperature, "max_tokens": max_toks});
     if json_mode {
         body["response_format"] = json!({"type": "json_object"});
@@ -400,7 +480,7 @@ pub async fn evaluate_video_with_eyes(video_path: &Path, probes: &Value, channel
     let text_block = format!(
         "CHANNEL RULES:\n{}\n\nGROUND-TRUTH PROBES:\n{}\n\nFOCUS: {}\n\nFRAMES (in order): {}",
         channel_rules.chars().take(2400).collect::<String>(),
-        serde_json::to_string_pretty(probes).unwrap_or_default(),
+        serde_json::to_string(probes).unwrap_or_default(),
         if custom_focus.is_empty() { "Full QA: 0-3s hook, framing, captions, pacing/dead air, audio loudness, sharpness." } else { custom_focus },
         if s.vision_contact_sheet && sheet.is_some() {
             "one 2x2 contact sheet — top-left HOOK @0.5s, top-right MID, bottom-left CAPTIONS, bottom-right END".to_string()
@@ -465,6 +545,25 @@ pub async fn evaluate_video_with_eyes(video_path: &Path, probes: &Value, channel
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converts_openai_messages_to_ollama_native() {
+        let msgs = json!([
+            {"role": "system", "content": "be strict"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "Frame HOOK:"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUJD"}},
+                {"type": "text", "text": "score it"},
+                {"type": "input_audio", "input_audio": {"data": "xx", "format": "wav"}}
+            ]}
+        ]);
+        let o = to_ollama_messages(&msgs);
+        assert_eq!(o[0], json!({"role": "system", "content": "be strict"}));
+        assert_eq!(o[1]["content"], "Frame HOOK:
+score it");
+        assert_eq!(o[1]["images"], json!(["QUJD"]));
+        assert!(o[1].get("input_audio").is_none());
+    }
 
     #[test]
     fn extracts_json_from_noisy_replies() {

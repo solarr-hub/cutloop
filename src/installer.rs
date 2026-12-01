@@ -101,21 +101,20 @@ fn whisper_model_path() -> PathBuf {
     whisper_dir().join("ggml-base.bin")
 }
 
-/// Find a whisper.cpp CLI binary (new name `whisper-cli`, old name `main`) inside `dir`.
+/// Find the whisper.cpp CLI inside `dir`. Prefers `whisper-cli`: in current builds `main` is a
+/// deprecated stub that only prints "use whisper-cli instead" and transcribes nothing.
 pub fn find_whisper_cli(dir: &Path) -> Option<PathBuf> {
-    let names = [exe_name("whisper-cli"), exe_name("main")];
-    walkdir::WalkDir::new(dir)
-        .max_depth(4)
-        .into_iter()
-        .flatten()
-        .filter(|e| e.file_type().is_file())
-        .map(|e| e.into_path())
-        .find(|p| p.file_name().map(|n| names.iter().any(|x| x.as_str() == n.to_string_lossy())).unwrap_or(false))
+    let files: Vec<PathBuf> = walkdir::WalkDir::new(dir).max_depth(4).into_iter().flatten().filter(|e| e.file_type().is_file()).map(|e| e.into_path()).collect();
+    let named = |n: &str| files.iter().find(|p| p.file_name().map(|f| f.to_string_lossy() == n).unwrap_or(false)).cloned();
+    named(&exe_name("whisper-cli")).or_else(|| named(&exe_name("main")))
 }
 
 fn whisper_ready() -> bool {
     let s = load_settings();
-    let bin_ok = !s.whisper_cpp_bin.is_empty() && (Path::new(&s.whisper_cpp_bin).is_file() || find_tool(&s.whisper_cpp_bin).is_some());
+    // A config pointing at the deprecated `main` stub (with `whisper-cli` next to it) needs repair.
+    let stub = Path::new(&s.whisper_cpp_bin).file_stem().is_some_and(|n| n == "main")
+        && Path::new(&s.whisper_cpp_bin).with_file_name(exe_name("whisper-cli")).is_file();
+    let bin_ok = !stub && !s.whisper_cpp_bin.is_empty() && (Path::new(&s.whisper_cpp_bin).is_file() || find_tool(&s.whisper_cpp_bin).is_some());
     let model_ok = !s.whisper_cpp_model.is_empty() && Path::new(&s.whisper_cpp_model).is_file();
     bin_ok && model_ok
 }
@@ -1010,8 +1009,10 @@ mod tests {
         assert!(find_whisper_cli(dir.path()).is_none());
         let rel = dir.path().join("Release");
         std::fs::create_dir_all(&rel).unwrap();
+        std::fs::write(rel.join(exe_name("main")), b"stub").unwrap();
+        assert_eq!(find_whisper_cli(dir.path()).unwrap(), rel.join(exe_name("main")), "old builds only ship main");
         std::fs::write(rel.join(exe_name("whisper-cli")), b"x").unwrap();
-        assert_eq!(find_whisper_cli(dir.path()).unwrap(), rel.join(exe_name("whisper-cli")));
+        assert_eq!(find_whisper_cli(dir.path()).unwrap(), rel.join(exe_name("whisper-cli")), "whisper-cli wins over the deprecated main stub");
     }
 
     #[test]

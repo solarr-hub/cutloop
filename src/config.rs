@@ -95,6 +95,8 @@ pub struct Settings {
     // Advanced llama.cpp / GGUF tuning (ideal for Tesla P40 24GB, lower-end GPUs, and CPU+RAM)
     pub llamacpp_ctx_size: u32,
     pub llamacpp_max_tokens: u32,
+    /// Context window requested from local Ollama (its default 4096 is too small for VL Eyes).
+    pub ollama_num_ctx: u32,
     pub llamacpp_gpu_layers: i32,
     // Phase 8: Durable Workflows, Chrome CDP Browser Auto-Scheduler & Zernio Fallback
     pub zernio_api_key: String,
@@ -393,6 +395,7 @@ pub fn settings_from_map(env_map: &HashMap<String, String>) -> Settings {
         cloud_storage_remote: get("CLOUD_STORAGE_REMOTE", ""),
         llamacpp_ctx_size: get("LLAMACPP_CTX_SIZE", "16384").parse::<u32>().unwrap_or(16384).clamp(2048, 262144),
         llamacpp_max_tokens: get("LLAMACPP_MAX_TOKENS", "4096").parse::<u32>().unwrap_or(4096).clamp(256, 65536),
+        ollama_num_ctx: get("OLLAMA_NUM_CTX", "8192").parse::<u32>().unwrap_or(8192).clamp(2048, 131_072),
         llamacpp_gpu_layers: get("LLAMACPP_GPU_LAYERS", "99").parse::<i32>().unwrap_or(99).clamp(-1, 999),
         zernio_api_key: get("ZERNIO_API_KEY", ""),
         zernio_base_url: get("ZERNIO_BASE_URL", "https://api.zernio.com/v1"),

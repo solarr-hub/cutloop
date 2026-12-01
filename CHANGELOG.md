@@ -11,6 +11,8 @@ All notable changes to **CutLoop** are documented in this file.
   - New API: `GET /api/setup/components`, `POST /api/setup/install` (one install job at a time). New CLI: `cutloop setup [--yes] [--with-remote]`.
 
 ### Fixed
+- **Real local AI actually reaches the models:** with Ollama, CutLoop now uses Ollama's native chat API with an **8K context window** (`OLLAMA_NUM_CTX`, default 8192), JSON mode and hidden "thinking" disabled for structured replies. Previously VL Eyes' 4 frames + probes exceeded Ollama's 4096-token default and silently fell back to probe-only scoring.
+- **Whisper captions:** the installer and config prefer `whisper-cli` over whisper.cpp's deprecated `main` stub (which transcribes nothing); existing setups pointing at the stub are repaired automatically.
 - **No more flashing console windows:** every subprocess (FFmpeg, ffprobe, `nvidia-smi` telemetry, yt-dlp, Ollama…) now launches with `CREATE_NO_WINDOW`, so the double-click Windows desktop app no longer pops up black terminal windows during renders and telemetry polling.
 
 ## [1.4.1] - 2026-12-01
