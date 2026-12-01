@@ -2,7 +2,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use cutloop::config::{ensure_runtime_dirs, load_settings};
-use cutloop::{auth, db, jobs, renderer, server, tasks, updater};
+use cutloop::{agents, auth, db, jobs, renderer, scheduler, server, tasks, updater};
 use std::net::SocketAddr;
 use std::process::Command;
 use tracing_subscriber::EnvFilter;
@@ -66,6 +66,7 @@ async fn main() {
     updater::cleanup_old_binary();
     ensure_runtime_dirs();
     db::init();
+    agents::ensure_agent_vault();
 
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
@@ -186,6 +187,7 @@ async fn main() {
     updater::spawn_background_watcher();
     tasks::spawn_telemetry_broadcaster();
     tasks::spawn_backup_scheduler();
+    scheduler::spawn_scheduler();
 
     let app = server::build_router();
     let listener = match tokio::net::TcpListener::bind(addr).await {

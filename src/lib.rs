@@ -4,6 +4,7 @@
 //! The library crate holds every subsystem so the `cutloop` binary stays thin and the
 //! integration tests in `tests/` can drive the real HTTP router.
 
+pub mod agents;
 pub mod audio_lib;
 pub mod auth;
 pub mod captions;
@@ -18,6 +19,7 @@ pub mod publisher;
 pub mod renderer;
 pub mod resp;
 pub mod router;
+pub mod scheduler;
 pub mod server;
 pub mod tasks;
 pub mod telemetry;

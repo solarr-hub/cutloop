@@ -64,6 +64,28 @@ pub struct Settings {
     pub youtube_client_secret: String,
     pub youtube_refresh_token: String,
     pub youtube_privacy: String,
+    // v1.0 Studio: Onboarding, Multi-Agent Teams, Remote Access, TTS/B-Roll, Auto-Post & Cluster
+    pub onboarding_completed: bool,
+    pub agent_team_preset: String,
+    pub agent_count: usize,
+    pub target_channels: usize,
+    pub agent_role_models_json: String,
+    pub discord_webhook_url: String,
+    pub telegram_bot_token: String,
+    pub telegram_chat_id: String,
+    pub tts_base_url: String,
+    pub tts_api_key: String,
+    pub tts_voice: String,
+    pub pexels_api_key: String,
+    pub pixabay_api_key: String,
+    pub worker_hub_token: String,
+    pub auto_lora_enabled: bool,
+    pub auto_lora_min_pairs: usize,
+    pub backup_sync_dir: String,
+    pub remote_tunnel_mode: String,
+    pub cloudflare_tunnel_token: String,
+    pub auto_post_approved: bool,
+    pub posts_per_day_default: u32,
 }
 
 static ROOT_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
@@ -133,11 +155,15 @@ pub fn assets_library_dir() -> PathBuf {
 pub fn ensure_runtime_dirs() {
     for d in [
         vault_dir(),
+        vault_dir().join("agents"),
+        vault_dir().join("skills"),
+        vault_dir().join("packs"),
         data_dir(),
         exports_dir(),
         uploads_dir(),
         assets_library_dir().join("bgm"),
         assets_library_dir().join("sfx"),
+        assets_library_dir().join("broll"),
     ] {
         let _ = fs::create_dir_all(d);
     }
@@ -308,6 +334,27 @@ pub fn settings_from_map(env_map: &HashMap<String, String>) -> Settings {
         youtube_client_secret: get("YOUTUBE_CLIENT_SECRET", ""),
         youtube_refresh_token: get("YOUTUBE_REFRESH_TOKEN", ""),
         youtube_privacy: get("YOUTUBE_PRIVACY", "private"),
+        onboarding_completed: get_bool("ONBOARDING_COMPLETED", false),
+        agent_team_preset: get("AGENT_TEAM_PRESET", "growth_squad").to_lowercase(),
+        agent_count: get("AGENT_COUNT", "5").parse::<usize>().unwrap_or(5).clamp(1, 256),
+        target_channels: get("TARGET_CHANNELS", "5").parse::<usize>().unwrap_or(5).clamp(1, 500),
+        agent_role_models_json: get("AGENT_ROLE_MODELS_JSON", "{}"),
+        discord_webhook_url: get("DISCORD_WEBHOOK_URL", ""),
+        telegram_bot_token: get("TELEGRAM_BOT_TOKEN", ""),
+        telegram_chat_id: get("TELEGRAM_CHAT_ID", ""),
+        tts_base_url: get("TTS_BASE_URL", "http://127.0.0.1:8880/v1"),
+        tts_api_key: get("TTS_API_KEY", ""),
+        tts_voice: get("TTS_VOICE", "af_heart"),
+        pexels_api_key: get("PEXELS_API_KEY", ""),
+        pixabay_api_key: get("PIXABAY_API_KEY", ""),
+        worker_hub_token: get("WORKER_HUB_TOKEN", ""),
+        auto_lora_enabled: get_bool("AUTO_LORA_ENABLED", false),
+        auto_lora_min_pairs: get("AUTO_LORA_MIN_PAIRS", "25").parse::<usize>().unwrap_or(25).max(5),
+        backup_sync_dir: get("BACKUP_SYNC_DIR", ""),
+        remote_tunnel_mode: get("REMOTE_TUNNEL_MODE", "off").to_lowercase(),
+        cloudflare_tunnel_token: get("CLOUDFLARE_TUNNEL_TOKEN", ""),
+        auto_post_approved: get_bool("AUTO_POST_APPROVED", false),
+        posts_per_day_default: get("POSTS_PER_DAY_DEFAULT", "2").parse::<u32>().unwrap_or(2).clamp(1, 24),
     }
 }
 

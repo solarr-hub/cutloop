@@ -53,7 +53,7 @@ fn short_id() -> String {
 type Migration = fn(&Connection) -> rusqlite::Result<()>;
 
 /// Ordered schema migrations. Index + 1 == schema version. Never edit a shipped migration.
-const MIGRATIONS: &[Migration] = &[m1_base_schema, m2_jobs_versions_indexes, m3_vods_publishing];
+const MIGRATIONS: &[Migration] = &[m1_base_schema, m2_jobs_versions_indexes, m3_vods_publishing, m4_v1_agents_social_studio];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -175,6 +175,104 @@ fn m3_vods_publishing(c: &Connection) -> rusqlite::Result<()> {
              created_at REAL NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_publications_clip ON publications(clip_id);",
+    )
+}
+
+fn m4_v1_agents_social_studio(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS social_accounts (
+             id TEXT PRIMARY KEY,
+             channel_slug TEXT NOT NULL,
+             platform TEXT NOT NULL,
+             account_name TEXT NOT NULL DEFAULT '',
+             external_id TEXT NOT NULL DEFAULT '',
+             credentials_enc TEXT NOT NULL DEFAULT '',
+             refresh_token_enc TEXT NOT NULL DEFAULT '',
+             expires_at REAL NOT NULL DEFAULT 0,
+             rate_limit_per_day INTEGER NOT NULL DEFAULT 6,
+             posts_today INTEGER NOT NULL DEFAULT 0,
+             posts_day_key TEXT NOT NULL DEFAULT '',
+             last_post_at REAL NOT NULL DEFAULT 0,
+             enabled INTEGER NOT NULL DEFAULT 1,
+             created_at REAL NOT NULL,
+             updated_at REAL NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_social_channel ON social_accounts(channel_slug, platform);
+
+         CREATE TABLE IF NOT EXISTS publish_schedule (
+             id TEXT PRIMARY KEY,
+             clip_id TEXT NOT NULL,
+             channel_slug TEXT NOT NULL,
+             account_id TEXT NOT NULL,
+             platform TEXT NOT NULL,
+             scheduled_for REAL NOT NULL,
+             status TEXT NOT NULL DEFAULT 'scheduled',
+             attempts INTEGER NOT NULL DEFAULT 0,
+             last_error TEXT NOT NULL DEFAULT '',
+             remote_post_id TEXT NOT NULL DEFAULT '',
+             remote_url TEXT NOT NULL DEFAULT '',
+             created_at REAL NOT NULL,
+             updated_at REAL NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_pubsched_due ON publish_schedule(status, scheduled_for);
+
+         CREATE TABLE IF NOT EXISTS clip_metrics (
+             id TEXT PRIMARY KEY,
+             clip_id TEXT NOT NULL,
+             channel_slug TEXT NOT NULL,
+             platform TEXT NOT NULL,
+             views INTEGER NOT NULL DEFAULT 0,
+             stayed_pct REAL NOT NULL DEFAULT 0,
+             avg_view_sec REAL NOT NULL DEFAULT 0,
+             likes INTEGER NOT NULL DEFAULT 0,
+             shares INTEGER NOT NULL DEFAULT 0,
+             comments INTEGER NOT NULL DEFAULT 0,
+             variant TEXT NOT NULL DEFAULT 'default',
+             source TEXT NOT NULL DEFAULT 'manual',
+             recorded_at REAL NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_metrics_clip ON clip_metrics(clip_id, recorded_at);
+
+         CREATE TABLE IF NOT EXISTS agent_runs (
+             id TEXT PRIMARY KEY,
+             role TEXT NOT NULL,
+             channel_slug TEXT NOT NULL DEFAULT '',
+             clip_id TEXT NOT NULL DEFAULT '',
+             prompt_summary TEXT NOT NULL DEFAULT '',
+             output_json TEXT NOT NULL DEFAULT '{}',
+             model TEXT NOT NULL DEFAULT '',
+             status TEXT NOT NULL DEFAULT 'done',
+             created_at REAL NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_agent_runs_role ON agent_runs(role, created_at);
+
+         CREATE TABLE IF NOT EXISTS schedules (
+             id TEXT PRIMARY KEY,
+             channel_slug TEXT NOT NULL DEFAULT '',
+             kind TEXT NOT NULL,
+             interval_min INTEGER NOT NULL DEFAULT 1440,
+             enabled INTEGER NOT NULL DEFAULT 1,
+             last_run_at REAL NOT NULL DEFAULT 0,
+             next_run_at REAL NOT NULL DEFAULT 0,
+             config_json TEXT NOT NULL DEFAULT '{}',
+             created_at REAL NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS remote_workers (
+             id TEXT PRIMARY KEY,
+             name TEXT NOT NULL,
+             capabilities_json TEXT NOT NULL DEFAULT '{}',
+             last_seen_at REAL NOT NULL,
+             status TEXT NOT NULL DEFAULT 'online'
+         );
+
+         CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+             kind,
+             channel_slug,
+             ref_id,
+             title,
+             body
+         );",
     )
 }
 
@@ -842,6 +940,464 @@ pub fn list_publications(clip_id: &str) -> Vec<Value> {
     })
     .map(|r| r.flatten().collect())
     .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// v1.0 Tables: Social Accounts, Auto-Post Schedule, Clip Metrics, Agents, FTS5, Schedules, Workers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SocialAccount {
+    pub id: String,
+    pub channel_slug: String,
+    pub platform: String,
+    pub account_name: String,
+    pub external_id: String,
+    #[serde(skip_serializing)]
+    pub credentials_enc: String,
+    #[serde(skip_serializing)]
+    pub refresh_token_enc: String,
+    pub expires_at: f64,
+    pub rate_limit_per_day: i64,
+    pub posts_today: i64,
+    pub posts_day_key: String,
+    pub last_post_at: f64,
+    pub enabled: bool,
+    pub created_at: f64,
+    pub updated_at: f64,
+}
+
+pub fn upsert_social_account(acc: &SocialAccount) -> Result<SocialAccount, String> {
+    let c = conn();
+    let now = now_f64();
+    let id = if acc.id.is_empty() { short_id() } else { acc.id.clone() };
+    let created = if acc.created_at > 0.0 { acc.created_at } else { now };
+    c.execute(
+        "INSERT INTO social_accounts
+         (id,channel_slug,platform,account_name,external_id,credentials_enc,refresh_token_enc,expires_at,rate_limit_per_day,posts_today,posts_day_key,last_post_at,enabled,created_at,updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+         ON CONFLICT(id) DO UPDATE SET
+           channel_slug=excluded.channel_slug, platform=excluded.platform, account_name=excluded.account_name,
+           external_id=excluded.external_id, credentials_enc=excluded.credentials_enc, refresh_token_enc=excluded.refresh_token_enc,
+           expires_at=excluded.expires_at, rate_limit_per_day=excluded.rate_limit_per_day, posts_today=excluded.posts_today,
+           posts_day_key=excluded.posts_day_key, last_post_at=excluded.last_post_at, enabled=excluded.enabled, updated_at=excluded.updated_at",
+        params![
+            id, acc.channel_slug, acc.platform, acc.account_name, acc.external_id,
+            acc.credentials_enc, acc.refresh_token_enc, acc.expires_at, acc.rate_limit_per_day,
+            acc.posts_today, acc.posts_day_key, acc.last_post_at, i64::from(acc.enabled), created, now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    let mut out = acc.clone();
+    out.id = id;
+    out.created_at = created;
+    out.updated_at = now;
+    Ok(out)
+}
+
+fn row_to_social(r: &rusqlite::Row<'_>) -> rusqlite::Result<SocialAccount> {
+    Ok(SocialAccount {
+        id: r.get(0)?,
+        channel_slug: r.get(1)?,
+        platform: r.get(2)?,
+        account_name: r.get(3)?,
+        external_id: r.get(4)?,
+        credentials_enc: r.get(5)?,
+        refresh_token_enc: r.get(6)?,
+        expires_at: r.get(7)?,
+        rate_limit_per_day: r.get(8)?,
+        posts_today: r.get(9)?,
+        posts_day_key: r.get(10)?,
+        last_post_at: r.get(11)?,
+        enabled: r.get::<_, i64>(12)? != 0,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
+    })
+}
+
+pub fn list_social_accounts(channel: Option<&str>) -> Vec<SocialAccount> {
+    let c = conn();
+    let cols = "id,channel_slug,platform,account_name,external_id,credentials_enc,refresh_token_enc,expires_at,rate_limit_per_day,posts_today,posts_day_key,last_post_at,enabled,created_at,updated_at";
+    match channel {
+        Some(ch) if !ch.is_empty() => c
+            .prepare(&format!("SELECT {cols} FROM social_accounts WHERE channel_slug=?1 ORDER BY created_at DESC"))
+            .and_then(|mut s| s.query_map(params![ch], row_to_social).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+        _ => c
+            .prepare(&format!("SELECT {cols} FROM social_accounts ORDER BY created_at DESC"))
+            .and_then(|mut s| s.query_map([], row_to_social).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+    }
+}
+
+pub fn get_social_account(id: &str) -> Option<SocialAccount> {
+    let c = conn();
+    let cols = "id,channel_slug,platform,account_name,external_id,credentials_enc,refresh_token_enc,expires_at,rate_limit_per_day,posts_today,posts_day_key,last_post_at,enabled,created_at,updated_at";
+    c.query_row(&format!("SELECT {cols} FROM social_accounts WHERE id=?1"), params![id], row_to_social).optional().ok().flatten()
+}
+
+pub fn delete_social_account(id: &str) -> bool {
+    conn().execute("DELETE FROM social_accounts WHERE id=?1", params![id]).map(|n| n > 0).unwrap_or(false)
+}
+
+pub fn record_social_post(id: &str, day_key: &str) {
+    let c = conn();
+    let now = now_f64();
+    let _ = c.execute(
+        "UPDATE social_accounts SET posts_today = CASE WHEN posts_day_key=?2 THEN posts_today + 1 ELSE 1 END, posts_day_key=?2, last_post_at=?3, updated_at=?3 WHERE id=?1",
+        params![id, day_key, now],
+    );
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduledPost {
+    pub id: String,
+    pub clip_id: String,
+    pub channel_slug: String,
+    pub account_id: String,
+    pub platform: String,
+    pub scheduled_for: f64,
+    pub status: String,
+    pub attempts: i64,
+    pub last_error: String,
+    pub remote_post_id: String,
+    pub remote_url: String,
+    pub created_at: f64,
+    pub updated_at: f64,
+}
+
+pub fn create_scheduled_post(clip_id: &str, channel_slug: &str, account_id: &str, platform: &str, scheduled_for: f64) -> Result<ScheduledPost, String> {
+    let c = conn();
+    let id = short_id();
+    let now = now_f64();
+    c.execute(
+        "INSERT INTO publish_schedule (id,clip_id,channel_slug,account_id,platform,scheduled_for,status,attempts,last_error,remote_post_id,remote_url,created_at,updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,'scheduled',0,'','','',?7,?7)",
+        params![id, clip_id, channel_slug, account_id, platform, scheduled_for, now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(ScheduledPost {
+        id,
+        clip_id: clip_id.into(),
+        channel_slug: channel_slug.into(),
+        account_id: account_id.into(),
+        platform: platform.into(),
+        scheduled_for,
+        status: "scheduled".into(),
+        attempts: 0,
+        last_error: String::new(),
+        remote_post_id: String::new(),
+        remote_url: String::new(),
+        created_at: now,
+        updated_at: now,
+    })
+}
+
+fn row_to_sched_post(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledPost> {
+    Ok(ScheduledPost {
+        id: r.get(0)?,
+        clip_id: r.get(1)?,
+        channel_slug: r.get(2)?,
+        account_id: r.get(3)?,
+        platform: r.get(4)?,
+        scheduled_for: r.get(5)?,
+        status: r.get(6)?,
+        attempts: r.get(7)?,
+        last_error: r.get(8)?,
+        remote_post_id: r.get(9)?,
+        remote_url: r.get(10)?,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
+    })
+}
+
+pub fn list_scheduled_posts(channel: Option<&str>, limit: usize) -> Vec<ScheduledPost> {
+    let c = conn();
+    let cols = "id,clip_id,channel_slug,account_id,platform,scheduled_for,status,attempts,last_error,remote_post_id,remote_url,created_at,updated_at";
+    match channel {
+        Some(ch) if !ch.is_empty() => c
+            .prepare(&format!("SELECT {cols} FROM publish_schedule WHERE channel_slug=?1 ORDER BY scheduled_for ASC LIMIT ?2"))
+            .and_then(|mut s| s.query_map(params![ch, limit as i64], row_to_sched_post).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+        _ => c
+            .prepare(&format!("SELECT {cols} FROM publish_schedule ORDER BY scheduled_for ASC LIMIT ?1"))
+            .and_then(|mut s| s.query_map(params![limit as i64], row_to_sched_post).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+    }
+}
+
+pub fn due_scheduled_posts(now: f64, limit: usize) -> Vec<ScheduledPost> {
+    let c = conn();
+    let cols = "id,clip_id,channel_slug,account_id,platform,scheduled_for,status,attempts,last_error,remote_post_id,remote_url,created_at,updated_at";
+    c.prepare(&format!("SELECT {cols} FROM publish_schedule WHERE status='scheduled' AND scheduled_for <= ?1 ORDER BY scheduled_for ASC LIMIT ?2"))
+        .and_then(|mut s| s.query_map(params![now, limit as i64], row_to_sched_post).map(|rows| rows.flatten().collect()))
+        .unwrap_or_default()
+}
+
+pub fn update_scheduled_post(id: &str, status: &str, attempts: i64, last_error: &str, remote_post_id: &str, remote_url: &str, next_scheduled_for: Option<f64>) {
+    let c = conn();
+    let now = now_f64();
+    if let Some(next_at) = next_scheduled_for {
+        let _ = c.execute(
+            "UPDATE publish_schedule SET status=?2, attempts=?3, last_error=?4, remote_post_id=?5, remote_url=?6, scheduled_for=?7, updated_at=?8 WHERE id=?1",
+            params![id, status, attempts, last_error, remote_post_id, remote_url, next_at, now],
+        );
+    } else {
+        let _ = c.execute(
+            "UPDATE publish_schedule SET status=?2, attempts=?3, last_error=?4, remote_post_id=?5, remote_url=?6, updated_at=?7 WHERE id=?1",
+            params![id, status, attempts, last_error, remote_post_id, remote_url, now],
+        );
+    }
+}
+
+pub fn delete_scheduled_post(id: &str) -> bool {
+    conn().execute("DELETE FROM publish_schedule WHERE id=?1", params![id]).map(|n| n > 0).unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipMetric {
+    pub id: String,
+    pub clip_id: String,
+    pub channel_slug: String,
+    pub platform: String,
+    pub views: i64,
+    pub stayed_pct: f64,
+    pub avg_view_sec: f64,
+    pub likes: i64,
+    pub shares: i64,
+    pub comments: i64,
+    pub variant: String,
+    pub source: String,
+    pub recorded_at: f64,
+}
+
+pub fn record_clip_metric(m: &ClipMetric) -> Result<ClipMetric, String> {
+    let c = conn();
+    let id = if m.id.is_empty() { short_id() } else { m.id.clone() };
+    let now = if m.recorded_at > 0.0 { m.recorded_at } else { now_f64() };
+    c.execute(
+        "INSERT INTO clip_metrics (id,clip_id,channel_slug,platform,views,stayed_pct,avg_view_sec,likes,shares,comments,variant,source,recorded_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        params![id, m.clip_id, m.channel_slug, m.platform, m.views, m.stayed_pct, m.avg_view_sec, m.likes, m.shares, m.comments, m.variant, m.source, now],
+    )
+    .map_err(|e| e.to_string())?;
+    let mut out = m.clone();
+    out.id = id;
+    out.recorded_at = now;
+    Ok(out)
+}
+
+pub fn list_clip_metrics(clip_id: Option<&str>, channel_slug: Option<&str>, limit: usize) -> Vec<ClipMetric> {
+    let c = conn();
+    let cols = "id,clip_id,channel_slug,platform,views,stayed_pct,avg_view_sec,likes,shares,comments,variant,source,recorded_at";
+    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ClipMetric> {
+        Ok(ClipMetric {
+            id: r.get(0)?,
+            clip_id: r.get(1)?,
+            channel_slug: r.get(2)?,
+            platform: r.get(3)?,
+            views: r.get(4)?,
+            stayed_pct: r.get(5)?,
+            avg_view_sec: r.get(6)?,
+            likes: r.get(7)?,
+            shares: r.get(8)?,
+            comments: r.get(9)?,
+            variant: r.get(10)?,
+            source: r.get(11)?,
+            recorded_at: r.get(12)?,
+        })
+    };
+    if let Some(cid) = clip_id {
+        c.prepare(&format!("SELECT {cols} FROM clip_metrics WHERE clip_id=?1 ORDER BY recorded_at DESC LIMIT ?2"))
+            .and_then(|mut s| s.query_map(params![cid, limit as i64], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default()
+    } else if let Some(ch) = channel_slug {
+        c.prepare(&format!("SELECT {cols} FROM clip_metrics WHERE channel_slug=?1 ORDER BY recorded_at DESC LIMIT ?2"))
+            .and_then(|mut s| s.query_map(params![ch, limit as i64], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default()
+    } else {
+        c.prepare(&format!("SELECT {cols} FROM clip_metrics ORDER BY recorded_at DESC LIMIT ?1"))
+            .and_then(|mut s| s.query_map(params![limit as i64], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default()
+    }
+}
+
+pub fn log_agent_run(role: &str, channel_slug: &str, clip_id: &str, prompt_summary: &str, output: &Value, model: &str, status: &str) -> String {
+    let c = conn();
+    let id = short_id();
+    let now = now_f64();
+    let _ = c.execute(
+        "INSERT INTO agent_runs (id,role,channel_slug,clip_id,prompt_summary,output_json,model,status,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![id, role, channel_slug, clip_id, prompt_summary, output.to_string(), model, status, now],
+    );
+    let _ = c.execute(
+        "INSERT INTO memory_fts (kind,channel_slug,ref_id,title,body) VALUES (?1,?2,?3,?4,?5)",
+        params![format!("agent:{role}"), channel_slug, id, prompt_summary, output.to_string()],
+    );
+    id
+}
+
+pub fn list_agent_runs(role: Option<&str>, limit: usize) -> Vec<Value> {
+    let c = conn();
+    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "role": r.get::<_, String>(1)?,
+            "channel_slug": r.get::<_, String>(2)?,
+            "clip_id": r.get::<_, String>(3)?,
+            "prompt_summary": r.get::<_, String>(4)?,
+            "output": pj(&r.get::<_, String>(5)?),
+            "model": r.get::<_, String>(6)?,
+            "status": r.get::<_, String>(7)?,
+            "created_at": r.get::<_, f64>(8)?
+        }))
+    };
+    match role {
+        Some(r) if !r.is_empty() => c
+            .prepare("SELECT id,role,channel_slug,clip_id,prompt_summary,output_json,model,status,created_at FROM agent_runs WHERE role=?1 ORDER BY created_at DESC LIMIT ?2")
+            .and_then(|mut s| s.query_map(params![r, limit as i64], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+        _ => c
+            .prepare("SELECT id,role,channel_slug,clip_id,prompt_summary,output_json,model,status,created_at FROM agent_runs ORDER BY created_at DESC LIMIT ?1")
+            .and_then(|mut s| s.query_map(params![limit as i64], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+    }
+}
+
+/// Index arbitrary note/critique/skill into SQLite FTS5 cross-session memory recall.
+pub fn index_memory_fts(kind: &str, channel_slug: &str, ref_id: &str, title: &str, body: &str) {
+    let c = conn();
+    let _ = c.execute(
+        "INSERT INTO memory_fts (kind,channel_slug,ref_id,title,body) VALUES (?1,?2,?3,?4,?5)",
+        params![kind, channel_slug, ref_id, title, body],
+    );
+}
+
+/// Full-text search across past agent runs, critiques, titles, scripts, and skills.
+pub fn search_memory_fts(query: &str, channel_slug: Option<&str>, limit: usize) -> Vec<Value> {
+    let clean: String = query
+        .split_whitespace()
+        .map(|t| t.chars().filter(|c| c.is_alphanumeric() || *c == '_').collect::<String>())
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{t}\"*"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let c = conn();
+    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+        Ok(json!({
+            "kind": r.get::<_, String>(0)?,
+            "channel_slug": r.get::<_, String>(1)?,
+            "ref_id": r.get::<_, String>(2)?,
+            "title": r.get::<_, String>(3)?,
+            "snippet": r.get::<_, String>(4)?
+        }))
+    };
+    match channel_slug {
+        Some(ch) if !ch.is_empty() => c
+            .prepare("SELECT kind,channel_slug,ref_id,title,substr(body,1,240) FROM memory_fts WHERE memory_fts MATCH ?1 AND channel_slug=?2 ORDER BY rank LIMIT ?3")
+            .and_then(|mut s| s.query_map(params![clean, ch, limit as i64], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+        _ => c
+            .prepare("SELECT kind,channel_slug,ref_id,title,substr(body,1,240) FROM memory_fts WHERE memory_fts MATCH ?1 ORDER BY rank LIMIT ?2")
+            .and_then(|mut s| s.query_map(params![clean, limit as i64], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleItem {
+    pub id: String,
+    pub channel_slug: String,
+    pub kind: String,
+    pub interval_min: i64,
+    pub enabled: bool,
+    pub last_run_at: f64,
+    pub next_run_at: f64,
+    pub config: Value,
+    pub created_at: f64,
+}
+
+pub fn upsert_schedule(item: &ScheduleItem) -> Result<ScheduleItem, String> {
+    let c = conn();
+    let now = now_f64();
+    let id = if item.id.is_empty() { short_id() } else { item.id.clone() };
+    let created = if item.created_at > 0.0 { item.created_at } else { now };
+    let next = if item.next_run_at > 0.0 { item.next_run_at } else { now + (item.interval_min.max(5) as f64) * 60.0 };
+    c.execute(
+        "INSERT INTO schedules (id,channel_slug,kind,interval_min,enabled,last_run_at,next_run_at,config_json,created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+         ON CONFLICT(id) DO UPDATE SET
+           channel_slug=excluded.channel_slug, kind=excluded.kind, interval_min=excluded.interval_min,
+           enabled=excluded.enabled, last_run_at=excluded.last_run_at, next_run_at=excluded.next_run_at, config_json=excluded.config_json",
+        params![id, item.channel_slug, item.kind, item.interval_min.max(5), i64::from(item.enabled), item.last_run_at, next, item.config.to_string(), created],
+    )
+    .map_err(|e| e.to_string())?;
+    let mut out = item.clone();
+    out.id = id;
+    out.created_at = created;
+    out.next_run_at = next;
+    Ok(out)
+}
+
+pub fn list_schedules() -> Vec<ScheduleItem> {
+    let c = conn();
+    c.prepare("SELECT id,channel_slug,kind,interval_min,enabled,last_run_at,next_run_at,config_json,created_at FROM schedules ORDER BY created_at DESC")
+        .and_then(|mut s| {
+            s.query_map([], |r| {
+                Ok(ScheduleItem {
+                    id: r.get(0)?,
+                    channel_slug: r.get(1)?,
+                    kind: r.get(2)?,
+                    interval_min: r.get(3)?,
+                    enabled: r.get::<_, i64>(4)? != 0,
+                    last_run_at: r.get(5)?,
+                    next_run_at: r.get(6)?,
+                    config: pj(&r.get::<_, String>(7)?),
+                    created_at: r.get(8)?,
+                })
+            })
+            .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default()
+}
+
+pub fn delete_schedule(id: &str) -> bool {
+    conn().execute("DELETE FROM schedules WHERE id=?1", params![id]).map(|n| n > 0).unwrap_or(false)
+}
+
+pub fn upsert_remote_worker(id: &str, name: &str, capabilities: &Value, status: &str) {
+    let c = conn();
+    let now = now_f64();
+    let _ = c.execute(
+        "INSERT INTO remote_workers (id,name,capabilities_json,last_seen_at,status) VALUES (?1,?2,?3,?4,?5)
+         ON CONFLICT(id) DO UPDATE SET name=excluded.name, capabilities_json=excluded.capabilities_json, last_seen_at=excluded.last_seen_at, status=excluded.status",
+        params![id, name, capabilities.to_string(), now, status],
+    );
+}
+
+pub fn list_remote_workers() -> Vec<Value> {
+    let c = conn();
+    let now = now_f64();
+    c.prepare("SELECT id,name,capabilities_json,last_seen_at,status FROM remote_workers ORDER BY last_seen_at DESC")
+        .and_then(|mut s| {
+            s.query_map([], |r| {
+                let last: f64 = r.get(3)?;
+                let st: String = r.get(4)?;
+                let live = if now - last < 90.0 { st } else { "offline".into() };
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "capabilities": pj(&r.get::<_, String>(2)?),
+                    "last_seen_at": last,
+                    "status": live
+                }))
+            })
+            .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

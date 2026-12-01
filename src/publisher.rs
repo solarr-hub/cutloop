@@ -497,6 +497,275 @@ pub async fn push_buffer(clip: &ClipRecord, pkg: &Value, platforms: &[String]) -
     Ok(json!({"results": results}))
 }
 
+// ---------------------------------------------------------------------------
+// Unlimited Multi-Account Auto-Posting (YouTube Shorts, TikTok v2, IG Reels)
+// ---------------------------------------------------------------------------
+
+/// Dispatch a clip to a specific connected [`db::SocialAccount`] using its decrypted per-account credentials.
+pub async fn push_to_account(acc: &db::SocialAccount, clip: &ClipRecord, pkg: &Value) -> Result<Value, String> {
+    let raw_creds = crate::auth::decrypt_secret(&acc.credentials_enc)?;
+    let creds: Value = serde_json::from_str(&raw_creds).unwrap_or_else(|_| json!({}));
+    let refresh = crate::auth::decrypt_secret(&acc.refresh_token_enc).unwrap_or_default();
+    match acc.platform.as_str() {
+        "youtube_shorts" | "youtube" => push_youtube_account(clip, pkg, &creds, &refresh).await,
+        "tiktok" => push_tiktok_account(clip, pkg, &creds).await,
+        "instagram_reels" | "instagram" => push_instagram_account(clip, pkg, &creds).await,
+        "webhook" | "n8n" | "zapier" => {
+            let url = creds["webhook_url"].as_str().unwrap_or("").trim();
+            if url.is_empty() {
+                return push_webhook(clip, pkg).await;
+            }
+            let body = serde_json::to_vec(&json!({
+                "event": "cutloop.publish",
+                "account": acc.account_name,
+                "platform": acc.platform,
+                "clip": {"id": clip.id, "channel": clip.channel_slug, "title": clip.title, "version": clip.version},
+                "media": {"video_url": signed_media_url(clip, "video", 86_400), "thumbnail_url": signed_media_url(clip, "thumb", 86_400)},
+                "package": pkg
+            }))
+            .map_err(|e| e.to_string())?;
+            let resp = http(30)?.post(url).header("Content-Type", "application/json").body(body).send().await.map_err(|e| e.to_string())?;
+            let code = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            if code >= 400 {
+                return Err(format!("Webhook HTTP {code}: {}", text.chars().take(200).collect::<String>()));
+            }
+            Ok(json!({"status": code, "response": text.chars().take(400).collect::<String>()}))
+        }
+        "buffer" => push_buffer(clip, pkg, std::slice::from_ref(&acc.platform)).await,
+        other => Err(format!("Unsupported social account platform '{other}'")),
+    }
+}
+
+async fn push_youtube_account(clip: &ClipRecord, pkg: &Value, creds: &Value, refresh: &str) -> Result<Value, String> {
+    let s = load_settings();
+    let client_id = creds["client_id"].as_str().filter(|v| !v.is_empty()).unwrap_or(&s.youtube_client_id);
+    let client_secret = creds["client_secret"].as_str().filter(|v| !v.is_empty()).unwrap_or(&s.youtube_client_secret);
+    let refresh_tok = if !refresh.is_empty() { refresh } else { creds["refresh_token"].as_str().unwrap_or(&s.youtube_refresh_token) };
+    let access_direct = creds["access_token"].as_str().unwrap_or("");
+    let privacy = creds["privacy"].as_str().filter(|v| !v.is_empty()).unwrap_or(&s.youtube_privacy);
+    let c = http(300)?;
+
+    let access = if !access_direct.is_empty() && refresh_tok.is_empty() {
+        access_direct.to_string()
+    } else {
+        if client_id.is_empty() || client_secret.is_empty() || refresh_tok.is_empty() {
+            return Err("YouTube account requires client_id, client_secret & refresh_token (or access_token)".into());
+        }
+        let tok: Value = c
+            .post("https://oauth2.googleapis.com/token")
+            .form(&[
+                ("client_id", client_id),
+                ("client_secret", client_secret),
+                ("refresh_token", refresh_tok),
+                ("grant_type", "refresh_token"),
+            ])
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        tok["access_token"].as_str().map(String::from).ok_or_else(|| format!("YouTube OAuth refresh failed: {tok}"))?
+    };
+
+    let bytes = tokio::fs::read(&clip.export_path).await.map_err(|e| format!("Read clip: {e}"))?;
+    let yt = &pkg["platforms"]["youtube_shorts"];
+    let title = yt["title"].as_str().filter(|x| !x.is_empty()).unwrap_or(&clip.title);
+    let desc = yt["caption"].as_str().unwrap_or("");
+    let tags: Vec<String> = yt["hashtags"].as_array().map(|a| a.iter().filter_map(|t| t.as_str()).map(|t| t.trim_start_matches('#').to_string()).collect()).unwrap_or_default();
+    let meta = json!({
+        "snippet": {"title": title, "description": desc, "tags": tags, "categoryId": "24"},
+        "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": false}
+    });
+    let init = c
+        .post("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status")
+        .bearer_auth(&access)
+        .header("X-Upload-Content-Length", bytes.len())
+        .header("X-Upload-Content-Type", "video/mp4")
+        .json(&meta)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !init.status().is_success() {
+        return Err(format!("YouTube init HTTP {}", init.status()));
+    }
+    let location = init.headers().get("location").and_then(|v| v.to_str().ok()).map(String::from).ok_or("Missing YouTube upload Location")?;
+    let up = c.put(&location).header("Content-Type", "video/mp4").body(bytes).send().await.map_err(|e| e.to_string())?;
+    let code = up.status().as_u16();
+    let v: Value = up.json().await.unwrap_or(json!({}));
+    if code >= 400 {
+        return Err(format!("YouTube upload HTTP {code}: {}", v["error"]["message"].as_str().unwrap_or("")));
+    }
+    let id = v["id"].as_str().unwrap_or("").to_string();
+    Ok(json!({"id": id, "url": format!("https://youtube.com/shorts/{id}"), "privacy": privacy}))
+}
+
+/// Official TikTok Content Posting API v2 (Direct Post or Inbox Draft chunked upload).
+async fn push_tiktok_account(clip: &ClipRecord, pkg: &Value, creds: &Value) -> Result<Value, String> {
+    let access = creds["access_token"].as_str().unwrap_or("").trim();
+    if access.is_empty() {
+        return Err("TikTok account requires OAuth2 access_token".into());
+    }
+    let mode = creds["mode"].as_str().unwrap_or("inbox"); // "direct" | "inbox"
+    let privacy = creds["privacy"].as_str().unwrap_or("SELF_ONLY");
+    let bytes = tokio::fs::read(&clip.export_path).await.map_err(|e| format!("Read clip: {e}"))?;
+    let total_size = bytes.len();
+    let caption = pkg["platforms"]["tiktok"]["caption"].as_str().filter(|v| !v.is_empty()).unwrap_or(&clip.title);
+
+    let endpoint = if mode == "direct" {
+        "https://open.tiktokapis.com/v2/post/publish/video/init/"
+    } else {
+        "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/"
+    };
+    let mut payload = json!({
+        "source_info": {
+            "source": "FILE_UPLOAD",
+            "video_size": total_size,
+            "chunk_size": total_size,
+            "total_chunk_count": 1
+        }
+    });
+    if mode == "direct" {
+        payload["post_info"] = json!({"title": truncate_words(caption, 2200), "privacy_level": privacy});
+    }
+
+    let c = http(300)?;
+    let init: Value = c
+        .post(endpoint)
+        .bearer_auth(access)
+        .header("Content-Type", "application/json; charset=UTF-8")
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let upload_url = init["data"]["upload_url"].as_str().ok_or_else(|| format!("TikTok init failed: {init}"))?;
+    let publish_id = init["data"]["publish_id"].as_str().unwrap_or("").to_string();
+
+    let end_byte = total_size.saturating_sub(1);
+    let put = c
+        .put(upload_url)
+        .header("Content-Type", "video/mp4")
+        .header("Content-Length", total_size)
+        .header("Content-Range", format!("bytes 0-{end_byte}/{total_size}"))
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !put.status().is_success() {
+        return Err(format!("TikTok chunk upload HTTP {}", put.status()));
+    }
+    Ok(json!({"publish_id": publish_id, "mode": mode, "platform": "tiktok"}))
+}
+
+/// Official Meta Instagram Graph API Reels container creation -> poll -> publish.
+async fn push_instagram_account(clip: &ClipRecord, pkg: &Value, creds: &Value) -> Result<Value, String> {
+    let access = creds["access_token"].as_str().unwrap_or("").trim();
+    let ig_user_id = creds["ig_user_id"].as_str().unwrap_or("").trim();
+    if access.is_empty() || ig_user_id.is_empty() {
+        return Err("Instagram Reels requires access_token and ig_user_id".into());
+    }
+    let video_url = signed_media_url(clip, "video", 7200).ok_or("Instagram Graph API requires PUBLIC_BASE_URL (or Remote Tunnel) so Meta can fetch the video")?;
+    let caption = pkg["platforms"]["instagram_reels"]["caption"].as_str().filter(|v| !v.is_empty()).unwrap_or(&clip.title);
+    let c = http(120)?;
+
+    let create: Value = c
+        .post(format!("https://graph.facebook.com/v21.0/{ig_user_id}/media"))
+        .form(&[
+            ("media_type", "REELS"),
+            ("video_url", video_url.as_str()),
+            ("caption", caption),
+            ("share_to_feed", "true"),
+            ("access_token", access),
+        ])
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let container_id = create["id"].as_str().ok_or_else(|| format!("IG container create failed: {create}"))?;
+
+    // Poll up to ~40 seconds for Meta transcoding to report FINISHED
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let st: Value = c
+            .get(format!("https://graph.facebook.com/v21.0/{container_id}"))
+            .query(&[("fields", "status_code"), ("access_token", access)])
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .unwrap_or(json!({}));
+        match st["status_code"].as_str().unwrap_or("") {
+            "FINISHED" => break,
+            "ERROR" => return Err(format!("IG media processing error: {st}")),
+            _ => {}
+        }
+    }
+
+    let pub_resp: Value = c
+        .post(format!("https://graph.facebook.com/v21.0/{ig_user_id}/media_publish"))
+        .form(&[("creation_id", container_id), ("access_token", access)])
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let media_id = pub_resp["id"].as_str().ok_or_else(|| format!("IG publish failed: {pub_resp}"))?;
+    Ok(json!({"id": media_id, "container_id": container_id, "platform": "instagram_reels"}))
+}
+
+/// Schedule a clip across every enabled social account for its channel with natural spacing + jitter.
+pub fn auto_schedule_clip(clip: &ClipRecord, posts_per_day: u32, jitter_min: u32) -> Vec<db::ScheduledPost> {
+    let accounts: Vec<db::SocialAccount> = db::list_social_accounts(Some(&clip.channel_slug)).into_iter().filter(|a| a.enabled).collect();
+    let existing = db::list_scheduled_posts(Some(&clip.channel_slug), 200);
+    let interval_sec = (86_400.0 / (posts_per_day.max(1) as f64)).max(1800.0);
+    let now = db::now_f64();
+    let mut created = Vec::new();
+    for (idx, acc) in accounts.into_iter().enumerate() {
+        let last_for_acc = existing
+            .iter()
+            .filter(|p| p.account_id == acc.id && p.status == "scheduled")
+            .map(|p| p.scheduled_for)
+            .fold(now, f64::max);
+        let jitter = ((idx as u32 * 7 + 3) % jitter_min.max(1)) as f64 * 60.0;
+        let slot = if last_for_acc > now { last_for_acc + interval_sec + jitter } else { now + 300.0 + jitter };
+        if let Ok(sp) = db::create_scheduled_post(&clip.id, &clip.channel_slug, &acc.id, &acc.platform, slot) {
+            created.push(sp);
+        }
+    }
+    created
+}
+
+/// Real Audience Performance Feedback Loop: score real viewer stats & feed wins/misses back into the Taste Vault + FTS5.
+pub fn record_performance_feedback(metric: &db::ClipMetric) -> Result<Value, String> {
+    let saved = db::record_clip_metric(metric)?;
+    let retention_score = (saved.stayed_pct * 0.6 + (saved.avg_view_sec.min(60.0) / 60.0 * 100.0) * 0.4).clamp(0.0, 100.0);
+    let tier = if retention_score >= 70.0 && saved.views >= 1_000 {
+        "WINNER"
+    } else if retention_score < 45.0 && saved.views >= 200 {
+        "UNDERPERFORMED"
+    } else {
+        "BASELINE"
+    };
+    let summary = format!(
+        "[{}] Clip {} on {} ({}): {} views, {:.1}% stayed-to-watch, {:.1}s AVD, {} likes, {} shares (score {:.0}/100)",
+        tier, saved.clip_id, saved.platform, saved.variant, saved.views, saved.stayed_pct, saved.avg_view_sec, saved.likes, saved.shares, retention_score
+    );
+    db::index_memory_fts("performance", &saved.channel_slug, &saved.clip_id, &format!("{tier} {}", saved.platform), &summary);
+    if tier == "WINNER" {
+        crate::agents::append_role_memory("title_maker", &summary);
+        crate::agents::append_role_memory("video_editor", &summary);
+    }
+    Ok(json!({"ok": true, "metric": saved, "retention_score": (retention_score * 10.0).round() / 10.0, "tier": tier}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
