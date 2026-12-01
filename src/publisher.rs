@@ -746,7 +746,7 @@ pub fn auto_schedule_clip(clip: &ClipRecord, posts_per_day: u32, jitter_min: u32
 /// Real Audience Performance Feedback Loop: score real viewer stats & feed wins/misses back into the Taste Vault + FTS5.
 pub fn record_performance_feedback(metric: &db::ClipMetric) -> Result<Value, String> {
     let saved = db::record_clip_metric(metric)?;
-    let retention_score = (saved.stayed_pct * 0.6 + (saved.avg_view_sec.min(60.0) / 60.0 * 100.0) * 0.4).clamp(0.0, 100.0);
+    let retention_score = (saved.stayed_pct * 0.6 + (saved.avg_view_sec.min(45.0) / 45.0 * 100.0) * 0.4).clamp(0.0, 100.0);
     let tier = if retention_score >= 70.0 && saved.views >= 1_000 {
         "WINNER"
     } else if retention_score < 45.0 && saved.views >= 200 {

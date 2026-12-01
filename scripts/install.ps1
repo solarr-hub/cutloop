@@ -10,6 +10,8 @@
 #>
 param(
     [switch]$NoLaunch,
+    [switch]$Desktop,
+    [switch]$CreateShortcut,
     [int]$Port = 8420
 )
 
@@ -19,7 +21,7 @@ Set-Location $RepoRoot
 
 Write-Host ""
 Write-Host "======================================================" -ForegroundColor Cyan
-Write-Host "   CutLoop v0.1 — Native Rust AI Video Studio Setup"   -ForegroundColor Cyan
+Write-Host "   CutLoop v1.0 — Native Rust AI Video Studio Setup"   -ForegroundColor Cyan
 Write-Host "======================================================" -ForegroundColor Cyan
 
 # 1. Check FFmpeg
@@ -64,12 +66,28 @@ if (-not (Test-Path $envFile)) {
     Write-Host "[OK] Created .env from .env.example" -ForegroundColor Green
 }
 
+if ($CreateShortcut) {
+    $ws = New-Object -ComObject WScript.Shell
+    $desk = [Environment]::GetFolderPath("Desktop")
+    $lnk = $ws.CreateShortcut((Join-Path $desk "CutLoop Studio.lnk"))
+    $lnk.TargetPath = $binPath
+    $lnk.Arguments = "--desktop --port $Port"
+    $lnk.WorkingDirectory = $RepoRoot.Path
+    $lnk.Description = "CutLoop — Native Rust AI Video Studio"
+    $lnk.Save()
+    Write-Host "[OK] Created Desktop shortcut: CutLoop Studio.lnk" -ForegroundColor Green
+}
+
 Write-Host ""
 Write-Host "[OK] CutLoop ready!" -ForegroundColor Green
 Write-Host "     Studio URL : http://127.0.0.1:$Port" -ForegroundColor White
-Write-Host "     Run binary : .\target\release\cutloop.exe --port $Port" -ForegroundColor Gray
+Write-Host "     Desktop App: .\target\release\cutloop.exe --desktop --port $Port" -ForegroundColor Gray
 Write-Host ""
 
 if (-not $NoLaunch) {
-    & $binPath --port $Port
+    if ($Desktop) {
+        & $binPath --desktop --port $Port
+    } else {
+        & $binPath --port $Port
+    }
 }

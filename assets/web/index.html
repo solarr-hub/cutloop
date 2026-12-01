@@ -10,6 +10,7 @@
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="stylesheet" href="/static/styles.css" />
   <link rel="stylesheet" href="/static/studio.css" />
+  <link rel="stylesheet" href="/static/sexy.css" />
 </head>
 <body>
   <section id="lockScreen" class="lock-screen hidden">
@@ -40,14 +41,19 @@
         <button class="nav-btn" data-tab="harvester">🌾 VOD Harvester</button>
         <button class="nav-btn" data-tab="review">👁️ Clip Review <span id="bClips" class="badge">0</span></button>
         <button class="nav-btn" data-tab="vault">🧠 Taste Vault</button>
+        <button class="nav-btn" data-tab="agents">🤖 Agent Teams</button>
+        <button class="nav-btn" data-tab="social">📅 Auto-Post &amp; Stats</button>
         <button class="nav-btn" data-tab="training">🧬 DPO &amp; LoRA <span id="bDpo" class="badge">0</span></button>
+        <button class="nav-btn" data-tab="remote">📱 Remote &amp; Cloud</button>
         <button class="nav-btn" data-tab="providers">⚙️ Providers</button>
       </nav>
       <div style="border-top:1px solid var(--border);padding-top:12px;display:flex;flex-direction:column;gap:8px;">
         <div id="liveDot" class="sub mono"><span class="dot dot-off"></span> Live feed: connecting…</div>
         <div id="gpuPill" class="sub mono">GPU: checking...</div>
+        <button id="openWizardBtn" class="btn btn-sm btn-primary" type="button">✨ Setup Wizard</button>
         <button id="helpBtn" class="btn btn-sm" type="button">⌨️ Shortcuts (?)</button>
         <button id="logoutBtn" class="btn btn-sm hidden" type="button">🔒 Lock Studio</button>
+        <a class="donate-pill" href="https://github.com/sponsors/solarr-hub" target="_blank" rel="noopener">💚 100% Free Open-Source · Donate</a>
       </div>
     </aside>
 
@@ -399,7 +405,11 @@
                     <button id="pubWebhook" class="btn btn-sm" type="button">🔗 Send webhook</button>
                     <button id="pubBuffer" class="btn btn-sm" type="button">🗓️ Queue in Buffer</button>
                     <button id="pubYoutube" class="btn btn-sm btn-purple" type="button">▶️ Upload to YouTube (private)</button>
+                    <button id="btnRate6D" class="btn btn-sm btn-primary" type="button">🎯 6D Viral AI Rating</button>
+                    <button id="btnPreflight" class="btn btn-sm" type="button">🛡️ Safe-Zone Pre-Flight</button>
+                    <button id="btnMotionReframe" class="btn btn-sm" type="button">🎥 Smart Motion Reframe</button>
                   </div>
+                  <div id="rating6DBox" style="margin-bottom:12px;"></div>
                   <div class="publish-grid">
                     <div>
                       <div class="sub" style="font-weight:700;margin-bottom:6px;">Thumbnail</div>
@@ -478,6 +488,218 @@
           </div>
         </section>
 
+        <!-- AGENT TEAMS, SKILLS & CONTENT TOOLS -->
+        <section id="tab-agents" class="view hidden">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head"><h3 class="card-title">🤖 Agent Team Presets &amp; Scaling</h3></div>
+              <p class="sub">Choose your squad preset, total agents, target channels, and optional per-role model overrides.</p>
+              <form id="agentTeamForm">
+                <div class="form-row">
+                  <div>
+                    <label class="fl" for="agPreset">Team Preset</label>
+                    <select id="agPreset">
+                      <option value="solo_creator">Solo Creator (1-2 Agents / 1-3 Ch)</option>
+                      <option value="growth_squad">Growth Squad (5 Agents / 3-10 Ch)</option>
+                      <option value="media_factory">Media Factory (12-100+ Agents / 10-40+ Ch)</option>
+                    </select>
+                  </div>
+                  <div><label class="fl" for="agCount">Agent Count</label><input id="agCount" class="input" type="number" min="1" max="256" value="5" /></div>
+                </div>
+                <div class="form-row">
+                  <div><label class="fl" for="agChannels">Target Channels</label><input id="agChannels" class="input" type="number" min="1" max="500" value="5" /></div>
+                  <div><label class="fl" for="agWorkers">Concurrent Workers</label><input id="agWorkers" class="input" type="number" min="1" max="256" value="2" /></div>
+                </div>
+                <div id="agRolesGrid" class="list" style="max-height:280px;margin:10px 0;"></div>
+                <button class="btn btn-primary" type="submit">💾 Save Agent Team</button>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h3 class="card-title">🧠 Content Agents (Niche Finder · Title · Description · Script)</h3></div>
+              <form id="nicheFinderForm" style="display:flex;gap:8px;margin-bottom:8px;">
+                <input id="nfInterests" class="input" placeholder="Niche Finder: e.g. drag racing, F1, gaming clips, how cars work" required />
+                <button class="btn btn-primary btn-sm" type="submit">🔍 Find Niches</button>
+              </form>
+              <form id="titleMakerForm" style="display:flex;gap:8px;margin-bottom:8px;">
+                <input id="tmTopic" class="input" placeholder="Title Maker: clip topic or hook idea" required />
+                <button class="btn btn-purple btn-sm" type="submit">✍️ 6 Titles + A/B</button>
+              </form>
+              <form id="descMakerForm" style="display:flex;gap:8px;margin-bottom:8px;">
+                <input id="dmTitle" class="input" placeholder="Description Maker: title" required />
+                <input id="dmNotes" class="input" placeholder="Notes / transcript (optional)" />
+                <button class="btn btn-sm" type="submit">📝 Descriptions</button>
+              </form>
+              <form id="scriptWriterForm" style="display:flex;gap:8px;margin-bottom:10px;">
+                <input id="swTopic" class="input" placeholder="Scriptwriter: 45s faceless Short topic" required />
+                <button class="btn btn-sm" type="submit">🎬 Write Script</button>
+              </form>
+              <pre id="agentToolOut" class="prebox mono" style="max-height:260px;">Run any specialist agent above to generate niches, CTR titles, platform descriptions, or scripts.</pre>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head"><h3 class="card-title">⚡ Self-Improving Skills (SKILL.md)</h3></div>
+              <div id="skillsList" class="list" style="max-height:200px;margin-bottom:10px;"></div>
+              <form id="addSkillForm">
+                <div class="form-row">
+                  <div><input id="skSlug" class="input" placeholder="slug (e.g. f1-pitstop-hook)" required /></div>
+                  <div><input id="skName" class="input" placeholder="Skill Name" required /></div>
+                </div>
+                <input id="skTriggers" class="input" placeholder="Trigger keywords (comma separated: f1, car, racing)" style="margin-bottom:8px;" />
+                <textarea id="skBody" class="input" rows="3" placeholder="Procedural editing/hook instructions..." required style="margin-bottom:8px;"></textarea>
+                <button class="btn btn-primary btn-sm" type="submit">＋ Save Skill</button>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h3 class="card-title">⏱️ Autonomous Heartbeat Schedules</h3></div>
+              <div id="schedulesList" class="list" style="max-height:220px;margin-bottom:10px;"></div>
+              <form id="addSchedForm" style="display:flex;gap:8px;flex-wrap:wrap;">
+                <select id="scKind" style="width:auto;">
+                  <option value="vault_consolidate">Nightly Vault Consolidation</option>
+                  <option value="niche_scout">Daily Niche &amp; Trend Scout</option>
+                  <option value="backup">Daily SQLite Backup</option>
+                </select>
+                <input id="scInterval" class="input" type="number" min="15" value="1440" style="width:110px;" />
+                <button class="btn btn-primary btn-sm" type="submit">＋ Add Schedule</button>
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <!-- UNLIMITED AUTO-POSTING & MAX STAT TRACKING -->
+        <section id="tab-social" class="view hidden">
+          <div class="kpi-grid">
+            <div class="card"><div class="sub">Total Tracked Views</div><div id="stViews" class="kpi-val">0</div><div class="sub">Across YT · TT · IG</div></div>
+            <div class="card"><div class="sub">Avg Stayed-to-Watch</div><div id="stStayed" class="kpi-val">0%</div><div class="sub">Calibrates AI Critic</div></div>
+            <div class="card"><div class="sub">Avg View Duration</div><div id="stAvd" class="kpi-val">0s</div><div class="sub">Retention feedback loop</div></div>
+            <div class="card"><div class="sub">Tracked Posts</div><div id="stTracked" class="kpi-val">0</div><div class="sub">Unlimited accounts</div></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head"><h3 class="card-title">🔗 Connect Unlimited Accounts (YT Shorts · TikTok · IG Reels)</h3></div>
+              <div id="socialAccList" class="list" style="max-height:180px;margin-bottom:10px;"></div>
+              <form id="addSocialAccForm">
+                <div class="form-row">
+                  <div><label class="fl">Channel</label><select id="saChannel"></select></div>
+                  <div>
+                    <label class="fl">Platform</label>
+                    <select id="saPlatform">
+                      <option value="youtube_shorts">YouTube Shorts (Data API v3)</option>
+                      <option value="tiktok">TikTok (Content Posting API v2)</option>
+                      <option value="instagram_reels">Instagram Reels (Meta Graph API)</option>
+                      <option value="webhook">Webhook / n8n / Zapier</option>
+                      <option value="buffer">Buffer</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="form-row">
+                  <div><input id="saName" class="input" placeholder="Account label (e.g. @CarClipsMain)" required /></div>
+                  <div><input id="saLimit" class="input" type="number" min="1" max="50" value="6" placeholder="Max posts/day" /></div>
+                </div>
+                <div class="form-row">
+                  <div><input id="saAccess" class="input" type="password" placeholder="OAuth Access Token (encrypted)" /></div>
+                  <div><input id="saRefresh" class="input" type="password" placeholder="OAuth Refresh Token (encrypted)" /></div>
+                </div>
+                <div class="form-row">
+                  <div><input id="saExtId" class="input" placeholder="IG User ID / Channel ID (optional)" /></div>
+                  <div><input id="saWebhook" class="input" placeholder="Webhook URL (optional)" /></div>
+                </div>
+                <button class="btn btn-primary btn-sm" type="submit">＋ Connect Account</button>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h3 class="card-title">📅 Auto-Post Queue &amp; Audience Performance Loop</h3></div>
+              <form id="autoSchedForm" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+                <select id="asClip" style="flex:1;"></select>
+                <input id="asPerDay" class="input" type="number" min="1" max="24" value="2" style="width:80px;" title="Posts per day" />
+                <button class="btn btn-purple btn-sm" type="submit">🚀 Auto-Schedule All Platforms</button>
+              </form>
+              <div id="pubSchedList" class="list" style="max-height:170px;margin-bottom:12px;"></div>
+              <div class="sub" style="font-weight:700;margin-bottom:6px;">📊 Log Real Video Stats (Teaches AI Critic What Actually Goes Viral!)</div>
+              <form id="recordStatForm">
+                <div class="form-row">
+                  <div><select id="msClip"></select></div>
+                  <div><select id="msPlatform"><option value="youtube_shorts">YouTube Shorts</option><option value="tiktok">TikTok</option><option value="instagram_reels">Instagram Reels</option></select></div>
+                </div>
+                <div class="form-row">
+                  <div><input id="msViews" class="input" type="number" placeholder="Views" required /></div>
+                  <div><input id="msStayed" class="input" type="number" step="0.1" placeholder="Stayed %" required /></div>
+                  <div><input id="msAvd" class="input" type="number" step="0.1" placeholder="Avg Sec" required /></div>
+                </div>
+                <div class="form-row">
+                  <div><input id="msLikes" class="input" type="number" placeholder="Likes" /></div>
+                  <div><input id="msShares" class="input" type="number" placeholder="Shares" /></div>
+                </div>
+                <button class="btn btn-primary btn-sm" type="submit">📈 Save Stats &amp; Train Critic</button>
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <!-- REMOTE PHONE ACCESS OUTSIDE WI-FI, CLOUD STORAGE & NICHE PACKS -->
+        <section id="tab-remote" class="view hidden">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head"><h3 class="card-title">📱 Phone Access Outside Wi-Fi (Cloudflare / Tailscale + QR)</h3></div>
+              <div id="remStatusText" class="item" style="margin-bottom:10px;">Loading remote status...</div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+                <button id="btnStartQuickTunnel" class="btn btn-primary btn-sm" type="button">🌐 Start Cloudflare Quick Tunnel</button>
+                <button id="btnStartTailscale" class="btn btn-purple btn-sm" type="button">🛡️ Use Tailscale</button>
+                <button id="btnStopTunnel" class="btn btn-sm" type="button">⏹ Stop Tunnel</button>
+                <button id="btnRevokeSessions" class="btn btn-sm" type="button">🔒 Revoke All Sessions</button>
+              </div>
+              <div id="remQrBox" style="text-align:center;"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h3 class="card-title">☁️ Cloud Storage Sync (Google Drive · OneDrive · Dropbox · S3)</h3></div>
+              <p class="sub">Link your Google Drive, OneDrive, Dropbox, S3/R2 (via <code>rclone</code>) or point directly to your synced desktop folder.</p>
+              <form id="cloudSyncForm" style="margin-bottom:12px;">
+                <div class="form-row">
+                  <div>
+                    <label class="fl">Cloud Provider</label>
+                    <select id="csProv">
+                      <option value="none">Disabled</option>
+                      <option value="local_folder">Desktop Sync Folder (Google Drive / OneDrive / Dropbox)</option>
+                      <option value="gdrive">Google Drive (rclone gdrive:)</option>
+                      <option value="onedrive">Microsoft OneDrive (rclone onedrive:)</option>
+                      <option value="dropbox">Dropbox (rclone dropbox:)</option>
+                      <option value="s3">S3 / Cloudflare R2 (rclone)</option>
+                    </select>
+                  </div>
+                  <div><label class="fl">Remote / Folder Path</label><input id="csRemote" class="input" placeholder="e.g. gdrive:CutLoop or C:\Users\...\OneDrive\CutLoop" /></div>
+                </div>
+                <button class="btn btn-primary btn-sm" type="submit">💾 Save Cloud Link</button>
+              </form>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
+                <button class="btn btn-sm" data-sync-scope="vault" type="button">🧠 Sync Taste Vault</button>
+                <button class="btn btn-sm" data-sync-scope="exports" type="button">🎬 Sync Rendered Clips</button>
+                <button class="btn btn-sm" data-sync-scope="backups" type="button">🗄️ Sync DB Backups</button>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;border-top:1px solid var(--border);padding-top:12px;">
+                <button id="btnExportDiag" class="btn btn-sm" type="button">🩺 Export Sanitized Diagnostics</button>
+                <button id="btnDesktopShutdown" class="btn btn-sm" type="button">⏻ Clean Studio Shutdown</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head"><h3 class="card-title">📦 1-Click Starter Niche Brain Packs</h3></div>
+              <div id="packsGrid" class="list"></div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h3 class="card-title">🖥️ Distributed Cluster Workers</h3></div>
+              <div id="workersListBox" class="list"></div>
+            </div>
+          </div>
+        </section>
+
         <!-- PROVIDERS & SECURITY -->
         <section id="tab-providers" class="view hidden">
           <div class="grid-2">
@@ -487,6 +709,8 @@
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
                   <button class="btn btn-sm" data-preset="ollama" type="button">Ollama (GPU)</button>
                   <button class="btn btn-sm" data-preset="cpu128" type="button">128GB RAM CPU</button>
+                  <button class="btn btn-sm" data-v1-preset="llamacpp_p40" type="button">llama.cpp (Tesla P40)</button>
+                  <button class="btn btn-sm" data-v1-preset="openrouter" type="button">OpenRouter (No GPU)</button>
                   <button class="btn btn-sm" data-preset="lmstudio" type="button">LM Studio</button>
                   <button class="btn btn-sm" data-preset="vllm_glm" type="button">vLLM (GLM-5.2/5.3)</button>
                   <button class="btn btn-sm" data-preset="openpipe" type="button">OpenPipe</button>
@@ -651,7 +875,63 @@
       </table>
     </div>
   </div>
+  <!-- GUIDED FIRST-RUN ONBOARDING WIZARD MODAL -->
+  <div id="onboardingModal" class="wizard-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="wizTitle">
+    <div class="wizard-card">
+      <div class="card-head" style="margin-bottom:12px;">
+        <div>
+          <h2 id="wizTitle" style="margin:0;">✨ CutLoop Hardware-Aware Setup Wizard</h2>
+          <div class="sub">100% Free &amp; Open-Source — Auto-tuned for your RAM, GPU/VRAM (incl. Tesla P40 &amp; 128 GB Servers), or OpenRouter Cloud.</div>
+        </div>
+        <button id="closeWizardBtn" class="btn btn-sm" type="button">Skip for now</button>
+      </div>
+      <div id="wizHwBox" style="margin-bottom:14px;"></div>
+      <label class="fl">Step 1 · Pick Your Hardware Tier (Click any card — yours is highlighted!)</label>
+      <div id="wizTiers" class="grid-2" style="margin-bottom:14px;gap:8px;"></div>
+      <form id="wizSaveForm">
+        <div class="form-row">
+          <div><label class="fl">Provider (ollama / lmstudio / llamacpp / vllm / openrouter)</label><input id="wizProv" class="input" required /></div>
+          <div><label class="fl">OpenAI-Compatible Base URL</label><input id="wizBaseUrl" class="input" required /></div>
+        </div>
+        <div class="form-row">
+          <div><label class="fl">Editor Brain Model</label><input id="wizEdModel" class="input" required /></div>
+          <div><label class="fl">VL Eyes Model (Sees Video Frames)</label><input id="wizVisModel" class="input" required /></div>
+        </div>
+        <div class="form-row">
+          <div><label class="fl">API Key (Optional — only for OpenRouter / Paid Teacher)</label><input id="wizApiKey" class="input" type="password" placeholder="Leave blank for 100% free local" /></div>
+          <div><label class="fl">Max Tokens (llama.cpp / Advanced)</label><input id="wizMaxTokens" class="input" type="number" min="256" max="65536" value="4096" /></div>
+        </div>
+        <div class="form-row">
+          <div>
+            <label class="fl">Agent Team Preset</label>
+            <select id="wizTeamPreset">
+              <option value="solo_creator">Solo Creator (1-2 Agents)</option>
+              <option value="growth_squad">Growth Squad (5 Agents)</option>
+              <option value="media_factory">Media Factory (12-100+ Agents)</option>
+            </select>
+          </div>
+          <div><label class="fl">Agents</label><input id="wizAgentCount" class="input" type="number" min="1" max="256" value="5" /></div>
+          <div><label class="fl">Target Channels</label><input id="wizTargetChannels" class="input" type="number" min="1" max="500" value="5" /></div>
+        </div>
+        <div class="form-row">
+          <div><label class="fl">Optional Studio Password (Required for Phone Tunnel)</label><input id="wizPass" class="input" type="password" placeholder="Min 8 chars (optional)" /></div>
+          <div>
+            <label class="fl">Unattended Auto-Updates (Ideal for Servers)</label>
+            <select id="wizAutoUpdate"><option value="false">Notify Only (Desktop)</option><option value="true">Auto-Update When Idle (Server)</option></select>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px;">
+          <button class="btn btn-primary" type="submit">🚀 Save &amp; Launch Studio</button>
+          <button id="wizPullBtn" class="btn btn-sm" type="button">⬇ Pull Editor Model via Ollama</button>
+          <button id="wizDemoBtn" class="btn btn-purple btn-sm" type="button">🎬 Try 30-Second Interactive Demo</button>
+          <span id="wizPullStatus" class="sub mono"></span>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   <script src="/static/app.js"></script>
+  <script src="/static/studio_v1.js"></script>
 </body>
 </html>
