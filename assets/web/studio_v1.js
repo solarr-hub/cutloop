@@ -37,9 +37,30 @@
     social: "Auto-Post, Buffer & Stats",
     remote: "Phone Remote & Cloud",
   };
+  // Mobile "More" sheet: the sidebar is hidden on phones, so the remaining sections live here.
+  const moreSheet = $("mobileMoreSheet");
+  const moreBtn = $("mobileMoreBtn");
+  const setMore = (open) => {
+    if (!moreSheet || !moreBtn) return;
+    moreSheet.classList.toggle("hidden", !open);
+    moreBtn.setAttribute("aria-expanded", String(open));
+  };
+  moreBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setMore(moreSheet.classList.contains("hidden"));
+  });
+  document.addEventListener("click", (e) => {
+    if (moreSheet && !moreSheet.classList.contains("hidden") && !moreSheet.contains(e.target)) setMore(false);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") setMore(false);
+  });
+
   document.querySelectorAll("[data-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const tab = btn.dataset.tab;
+      setMore(false);
+      moreBtn?.classList.toggle("active", !!moreSheet?.querySelector(`[data-tab="${tab}"]`));
       if (EXTRA_TITLES[tab]) {
         const pt = $("pageTitle");
         if (pt) pt.textContent = EXTRA_TITLES[tab];
@@ -323,6 +344,7 @@
       const grade = r.rating?.grade || "A";
       const score = r.rating?.overall_score ?? 85;
       $("onboardingModal").classList.add("hidden");
+      if ($("wizLaunchMsg")) $("wizLaunchMsg").textContent = "";
       showToast(`Demo clip ${cid} ready (6D Grade ${grade} · ${score}/100)!`);
       $("refreshBtn")?.click();
       document.querySelector('[data-tab="review"]')?.click();

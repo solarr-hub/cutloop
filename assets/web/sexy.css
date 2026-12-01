@@ -192,6 +192,41 @@ body {
     backdrop-filter: blur(18px);
     padding-bottom: max(6px, env(safe-area-inset-bottom));
   }
+  /* "More" sheet: every Studio section stays reachable on phones (the sidebar is hidden here). */
+  .mobile-more {
+    position: fixed;
+    left: 8px;
+    right: 8px;
+    bottom: calc(64px + env(safe-area-inset-bottom));
+    z-index: 40;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+    padding: 10px;
+    border-radius: 16px;
+    background: rgba(11, 16, 28, 0.97);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 -12px 32px rgba(0, 0, 0, 0.55);
+  }
+  .mmore {
+    min-height: 44px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+  }
+  .mmore.active {
+    border-color: var(--sky);
+    background: rgba(56, 189, 248, 0.14);
+  }
+}
+@media (min-width: 861px) {
+  .mobile-more { display: none !important; }
 }
 
 /* Detective Red-Pin & Crimson Yarn Evidence Board */

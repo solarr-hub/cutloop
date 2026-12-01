@@ -1096,8 +1096,18 @@
       <button class="mbtn" data-tab="harvester" type="button">🌾<span>VODs</span></button>
       <button class="mbtn" data-tab="review" type="button">👁️<span>Review</span></button>
       <button class="mbtn" data-tab="vault" type="button">🧠<span>Vault</span></button>
-      <button class="mbtn" data-tab="providers" type="button">⚙️<span>Setup</span></button>
+      <button id="mobileMoreBtn" class="mbtn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="mobileMoreSheet">☰<span>More</span></button>
     </nav>
+    <div id="mobileMoreSheet" class="mobile-more hidden" role="menu" aria-label="More Studio sections">
+      <button class="mmore" data-tab="agents" type="button" role="menuitem">🤖 Swarm &amp; Agents</button>
+      <button class="mmore" data-tab="board" type="button" role="menuitem">📌 Red-Pin Board</button>
+      <button class="mmore" data-tab="comfy" type="button" role="menuitem">🎨 AI Gen &amp; Niches</button>
+      <button class="mmore" data-tab="automations" type="button" role="menuitem">⚡ Workflows &amp; Power</button>
+      <button class="mmore" data-tab="social" type="button" role="menuitem">📅 Auto-Post &amp; Stats</button>
+      <button class="mmore" data-tab="training" type="button" role="menuitem">🧬 DPO &amp; LoRA</button>
+      <button class="mmore" data-tab="remote" type="button" role="menuitem">📱 Phone Remote</button>
+      <button class="mmore" data-tab="providers" type="button" role="menuitem">⚙️ Models &amp; Settings</button>
+    </div>
   </div>
 
   <div id="helpOverlay" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
