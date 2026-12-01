@@ -1362,6 +1362,35 @@ async fn api_provider_kv_slots() -> Response {
     ok(providers::provider_kv_status(vram_gb, ram_gb, gpu_name))
 }
 
+// ---------------------------------------------------------------------------
+// Buffer First-Class Integration: Channel Discovery & 1-Click Sync
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+struct BufferSyncReq {
+    #[serde(default)]
+    channel_slug: String,
+    #[serde(default)]
+    token: String,
+    #[serde(default = "default_true")]
+    save_token: bool,
+}
+
+async fn api_buffer_channels() -> Response {
+    match publisher::buffer_list_channels(None).await {
+        Ok(channels) => ok(json!({"ok": true, "channels": channels})),
+        Err(e) => bad(e),
+    }
+}
+
+async fn api_buffer_sync(Json(b): Json<BufferSyncReq>) -> Response {
+    let tok = if b.token.trim().is_empty() { None } else { Some(b.token.as_str()) };
+    match publisher::sync_buffer_channels_to_accounts(&b.channel_slug, tok, b.save_token).await {
+        Ok(v) => ok(v),
+        Err(e) => bad(e),
+    }
+}
+
 pub fn v1_routes() -> Router {
     Router::new()
         .route("/sw.js", get(service_worker_js))
@@ -1455,4 +1484,7 @@ pub fn v1_routes() -> Router {
         .route("/api/swarm/runs", get(api_swarm_runs))
         .route("/api/swarm/cursors", get(api_swarm_cursors))
         .route("/api/providers/kv-slots", get(api_provider_kv_slots))
+        // Buffer First-Class Channel Discovery & 1-Click Account Sync
+        .route("/api/social/buffer/channels", get(api_buffer_channels))
+        .route("/api/social/buffer/sync", post(api_buffer_sync))
 }

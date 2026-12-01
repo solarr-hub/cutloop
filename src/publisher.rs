@@ -461,40 +461,384 @@ pub async fn push_youtube(clip: &ClipRecord, pkg: &Value) -> Result<Value, Strin
     Ok(json!({"video_id": id, "url": format!("https://youtube.com/shorts/{id}"), "privacy": privacy}))
 }
 
+pub const BUFFER_GRAPHQL_URL: &str = "https://api.buffer.com/graphql";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BufferChannelInfo {
+    pub id: String,
+    pub name: String,
+    pub service: String,
+    pub organization_id: String,
+}
+
+/// Build the Buffer GraphQL `createPost` mutation variables for scheduling or queueing a Short/Reel/TikTok.
+pub fn build_buffer_create_post_payload(
+    channel_id: &str,
+    text: &str,
+    video_url: Option<&str>,
+    thumb_url: Option<&str>,
+    due_at_iso: Option<&str>,
+    title: Option<&str>,
+    service_hint: &str,
+) -> Value {
+    let mode = if due_at_iso.is_some_and(|d| !d.trim().is_empty()) {
+        "customScheduled"
+    } else {
+        "addToQueue"
+    };
+    let mut input = json!({
+        "channelId": channel_id,
+        "text": text,
+        "schedulingType": "automatic",
+        "mode": mode,
+    });
+    if let Some(due) = due_at_iso.filter(|d| !d.trim().is_empty()) {
+        input["dueAt"] = json!(due);
+    }
+    if let Some(vurl) = video_url.filter(|u| !u.trim().is_empty()) {
+        let mut vid = json!({"url": vurl});
+        if let Some(turl) = thumb_url.filter(|u| !u.trim().is_empty()) {
+            vid["thumbnail"] = json!(turl);
+        }
+        input["assets"] = json!({"videos": [vid]});
+    }
+    let svc = service_hint.to_lowercase();
+    if svc.contains("youtube") {
+        input["metadata"] = json!({
+            "youtube": {
+                "title": title.filter(|t| !t.trim().is_empty()).unwrap_or("New Short"),
+                "categoryId": "24",
+                "notifySubscribers": true
+            }
+        });
+    } else if svc.contains("instagram") {
+        input["metadata"] = json!({
+            "instagram": {
+                "type": "reel",
+                "shouldShareToFeed": true
+            }
+        });
+    }
+    json!({
+        "query": "mutation CreatePost($input: CreatePostInput!) { createPost(input: $input) { ... on PostActionSuccess { post { id status dueAt text } } ... on MutationError { message } } }",
+        "variables": { "input": input }
+    })
+}
+
+/// Parse Buffer GraphQL `channels` response (or legacy REST `/1/profiles.json` array) into normalized channels.
+pub fn parse_buffer_channels(v: &Value, org_id: &str) -> Vec<BufferChannelInfo> {
+    if let Some(arr) = v["data"]["channels"].as_array() {
+        return arr
+            .iter()
+            .filter_map(|c| {
+                let id = c["id"].as_str()?.trim();
+                if id.is_empty() {
+                    return None;
+                }
+                let name = c["displayName"]
+                    .as_str()
+                    .or_else(|| c["name"].as_str())
+                    .unwrap_or(id)
+                    .to_string();
+                let service = c["service"].as_str().unwrap_or("social").to_lowercase();
+                Some(BufferChannelInfo {
+                    id: id.to_string(),
+                    name,
+                    service,
+                    organization_id: org_id.to_string(),
+                })
+            })
+            .collect();
+    }
+    if let Some(arr) = v.as_array() {
+        return arr
+            .iter()
+            .filter_map(|p| {
+                let id = p["id"].as_str()?.trim();
+                if id.is_empty() {
+                    return None;
+                }
+                let name = p["formatted_username"]
+                    .as_str()
+                    .or_else(|| p["service_username"].as_str())
+                    .unwrap_or(id)
+                    .to_string();
+                let service = p["service"].as_str().unwrap_or("social").to_lowercase();
+                Some(BufferChannelInfo {
+                    id: id.to_string(),
+                    name,
+                    service,
+                    organization_id: "legacy".into(),
+                })
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+/// Discover all connected channels on a Buffer account via modern GraphQL API (`api.buffer.com/graphql`)
+/// with automatic fallback to legacy Buffer v1 REST (`/1/profiles.json`).
+pub async fn buffer_list_channels(token_override: Option<&str>) -> Result<Vec<BufferChannelInfo>, String> {
+    let s = load_settings();
+    let tok = token_override
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(s.buffer_access_token.trim());
+    if tok.is_empty() {
+        return Err("Provide a Buffer API token (or set BUFFER_ACCESS_TOKEN in .env)".into());
+    }
+    let c = http(25)?;
+    let org_q = json!({
+        "query": "query { account { id organizations { id name } } }"
+    });
+    if let Ok(resp) = c.post(BUFFER_GRAPHQL_URL).bearer_auth(tok).json(&org_q).send().await
+        && resp.status().is_success()
+        && let Ok(v) = resp.json::<Value>().await
+        && let Some(orgs) = v["data"]["account"]["organizations"].as_array()
+    {
+        let mut all = Vec::new();
+        for org in orgs {
+            let Some(oid) = org["id"].as_str() else { continue };
+            let ch_q = json!({
+                "query": "query GetChannels($input: ChannelsInput!) { channels(input: $input) { id name displayName service } }",
+                "variables": { "input": { "organizationId": oid } }
+            });
+            if let Ok(cr) = c.post(BUFFER_GRAPHQL_URL).bearer_auth(tok).json(&ch_q).send().await
+                && cr.status().is_success()
+                && let Ok(cv) = cr.json::<Value>().await
+            {
+                all.extend(parse_buffer_channels(&cv, oid));
+            }
+        }
+        if !all.is_empty() || !orgs.is_empty() {
+            return Ok(all);
+        }
+    }
+
+    // Fallback to legacy Buffer v1 REST API
+    let legacy = c
+        .get("https://api.bufferapp.com/1/profiles.json")
+        .query(&[("access_token", tok)])
+        .send()
+        .await
+        .map_err(|e| format!("Buffer API unreachable: {e}"))?;
+    let code = legacy.status().as_u16();
+    let body: Value = legacy.json().await.unwrap_or(json!({}));
+    if code >= 400 {
+        let msg = body["message"].as_str().or_else(|| body["error"].as_str()).unwrap_or("Unauthorized or invalid Buffer token");
+        return Err(format!("Buffer HTTP {code}: {msg}"));
+    }
+    Ok(parse_buffer_channels(&body, "legacy"))
+}
+
+/// 1-click import all connected Buffer channels into CutLoop's encrypted `social_accounts` table.
+pub async fn sync_buffer_channels_to_accounts(channel_slug: &str, token_override: Option<&str>, save_global_token: bool) -> Result<Value, String> {
+    let s = load_settings();
+    let tok = token_override
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(s.buffer_access_token.trim())
+        .to_string();
+    if tok.is_empty() {
+        return Err("Enter your Buffer API token first".into());
+    }
+    let channels = buffer_list_channels(Some(&tok)).await?;
+    if save_global_token && !tok.is_empty() {
+        let mut up = std::collections::HashMap::new();
+        up.insert("BUFFER_ACCESS_TOKEN".into(), tok.clone());
+        let _ = crate::config::save_env_updates(&up);
+    }
+    let slug = if channel_slug.trim().is_empty() {
+        "default"
+    } else {
+        channel_slug.trim()
+    };
+    let mut imported = Vec::new();
+    for ch in &channels {
+        let label = format!("Buffer · {} ({})", ch.name, ch.service);
+        let creds = json!({
+            "access_token": tok,
+            "buffer_channel_id": ch.id,
+            "service": ch.service,
+            "organization_id": ch.organization_id
+        });
+        let enc = crate::auth::encrypt_secret(&creds.to_string());
+        let acc = db::upsert_social_account(&db::SocialAccount {
+            id: format!("buf_{}", ch.id.chars().take(16).collect::<String>()),
+            channel_slug: slug.to_string(),
+            platform: "buffer".into(),
+            account_name: label,
+            external_id: ch.id.clone(),
+            credentials_enc: enc,
+            refresh_token_enc: String::new(),
+            rate_limit_per_day: 10,
+            enabled: true,
+            ..Default::default()
+        })?;
+        imported.push(json!({"id": acc.id, "name": acc.account_name, "service": ch.service, "buffer_channel_id": ch.id}));
+    }
+    Ok(json!({
+        "ok": true,
+        "imported_count": imported.len(),
+        "channels": imported
+    }))
+}
+
+fn buffer_media_url(clip: &ClipRecord, kind: &str) -> Option<String> {
+    if let Some(u) = signed_media_url(clip, kind, 7 * 86_400) {
+        return Some(u);
+    }
+    // Also check active remote tunnel URL with single-use media token for video
+    if kind == "video" {
+        let rem = crate::remote::remote_status();
+        if let Some(base) = rem["public_url"].as_str().filter(|u| u.starts_with("https://")) {
+            let tok = db::mint_one_time_token(&clip.export_path, 3_600.0);
+            return Some(format!("{}/public/once/{tok}", base.trim_end_matches('/')));
+        }
+    }
+    None
+}
+
+/// Push or schedule a clip to a specific Buffer Channel ID via GraphQL (`api.buffer.com/graphql`)
+/// with automatic legacy REST fallback.
+pub async fn push_buffer_channel(
+    token: &str,
+    channel_id: &str,
+    service_hint: &str,
+    clip: &ClipRecord,
+    pkg: &Value,
+    due_at_iso: Option<&str>,
+    dry_run: bool,
+) -> Result<Value, String> {
+    if token.trim().is_empty() {
+        return Err("Set BUFFER_ACCESS_TOKEN or add an access_token to your Buffer account".into());
+    }
+    if channel_id.trim().is_empty() {
+        return Err("Buffer channel ID is required (use Sync Buffer Channels or paste your Channel ID)".into());
+    }
+    let p_key = match service_hint.to_lowercase().as_str() {
+        "youtube" | "youtube_shorts" => "youtube_shorts",
+        "instagram" | "instagram_reels" => "instagram_reels",
+        _ => "tiktok",
+    };
+    let title = pkg["platforms"][p_key]["title"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&clip.title);
+    let text = pkg["platforms"][p_key]["caption"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(title);
+    let video_url = buffer_media_url(clip, "video");
+    let thumb_url = buffer_media_url(clip, "thumb");
+
+    let gql_payload = build_buffer_create_post_payload(
+        channel_id,
+        text,
+        video_url.as_deref(),
+        thumb_url.as_deref(),
+        due_at_iso,
+        Some(title),
+        service_hint,
+    );
+    if dry_run {
+        return Ok(json!({
+            "driver": "buffer",
+            "dry_run": true,
+            "channel_id": channel_id,
+            "service": service_hint,
+            "payload": gql_payload
+        }));
+    }
+
+    let c = http(60)?;
+    // 1. Primary: Modern Buffer GraphQL API (`https://api.buffer.com/graphql`)
+    if let Ok(resp) = c.post(BUFFER_GRAPHQL_URL).bearer_auth(token).json(&gql_payload).send().await {
+        let code = resp.status().as_u16();
+        let body: Value = resp.json().await.unwrap_or(json!({}));
+        if code < 400 && body["data"]["createPost"]["post"]["id"].as_str().is_some() {
+            return Ok(json!({
+                "driver": "buffer",
+                "api": "graphql",
+                "status": code,
+                "post": body["data"]["createPost"]["post"]
+            }));
+        }
+        // If Buffer GraphQL explicitly returned a domain error (not an auth fallback case), surface it clearly
+        if let Some(msg) = body["data"]["createPost"]["message"].as_str() {
+            return Err(format!("Buffer GraphQL error: {msg}"));
+        }
+    }
+
+    // 2. Fallback: Legacy Buffer REST v1 (`https://api.bufferapp.com/1/updates/create.json`)
+    let vurl = video_url.ok_or("Buffer needs PUBLIC_BASE_URL or an active HTTPS tunnel so Buffer can fetch the rendered video")?;
+    let mut form = vec![
+        ("access_token", token.to_string()),
+        ("profile_ids[]", channel_id.to_string()),
+        ("text", text.to_string()),
+        ("media[video]", vurl),
+        ("media[thumbnail]", thumb_url.unwrap_or_default()),
+        ("shorten", "false".into()),
+    ];
+    if let Some(due) = due_at_iso.filter(|d| !d.trim().is_empty()) {
+        form.push(("scheduled_at", due.to_string()));
+    }
+    let resp = c
+        .post("https://api.bufferapp.com/1/updates/create.json")
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| format!("Buffer request failed: {e}"))?;
+    let code = resp.status().as_u16();
+    let body: Value = resp.json().await.unwrap_or(json!({}));
+    if code >= 400 || body["success"].as_bool() == Some(false) {
+        return Err(format!("Buffer HTTP {code}: {}", body["message"].as_str().unwrap_or(&body.to_string())));
+    }
+    Ok(json!({"driver": "buffer", "api": "rest_v1", "status": code, "response": body}))
+}
+
 pub async fn push_buffer(clip: &ClipRecord, pkg: &Value, platforms: &[String]) -> Result<Value, String> {
     let s = load_settings();
     if s.buffer_access_token.is_empty() {
-        return Err("Set BUFFER_ACCESS_TOKEN to push via Buffer".into());
+        return Err("Set BUFFER_ACCESS_TOKEN (or connect a Buffer account in Auto-Post) to push via Buffer".into());
     }
-    let video_url = signed_media_url(clip, "video", 7 * 86_400).ok_or("Buffer needs PUBLIC_BASE_URL so it can fetch the rendered video")?;
-    let thumb_url = signed_media_url(clip, "thumb", 7 * 86_400).unwrap_or_default();
     let profile = load_channel_profile(&clip.channel_slug);
     let mut results = Vec::new();
     for p in platforms {
         let Some(pid) = profile["publishing"]["buffer_profile_ids"][p.as_str()].as_str().filter(|x| !x.is_empty()) else {
-            results.push(json!({"platform": p, "ok": false, "error": "No publishing.buffer_profile_ids entry in PROFILE.yaml"}));
+            results.push(json!({"platform": p, "ok": false, "error": "No publishing.buffer_profile_ids entry in PROFILE.yaml (tip: use Sync Buffer Channels in Auto-Post tab!)"}));
             continue;
         };
-        let text = pkg["platforms"][p.as_str()]["caption"].as_str().unwrap_or("").to_string();
-        let form = vec![
-            ("access_token", s.buffer_access_token.clone()),
-            ("profile_ids[]", pid.to_string()),
-            ("text", text),
-            ("media[video]", video_url.clone()),
-            ("media[thumbnail]", thumb_url.clone()),
-            ("shorten", "false".into()),
-        ];
-        let resp = http(60)?.post("https://api.bufferapp.com/1/updates/create.json").form(&form).send().await;
-        match resp {
-            Ok(r) => {
-                let code = r.status().as_u16();
-                let body: Value = r.json().await.unwrap_or(json!({}));
-                results.push(json!({"platform": p, "ok": code < 400 && body["success"].as_bool().unwrap_or(code < 400), "status": code, "response": body}));
-            }
-            Err(e) => results.push(json!({"platform": p, "ok": false, "error": e.to_string()})),
+        match push_buffer_channel(&s.buffer_access_token, pid, p, clip, pkg, None, false).await {
+            Ok(res) => results.push(json!({"platform": p, "ok": true, "response": res})),
+            Err(e) => results.push(json!({"platform": p, "ok": false, "error": e})),
         }
     }
     Ok(json!({"results": results}))
+}
+
+pub async fn push_buffer_account(
+    acc: &db::SocialAccount,
+    clip: &ClipRecord,
+    pkg: &Value,
+    due_at_iso: Option<&str>,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let raw_creds = crate::auth::decrypt_secret(&acc.credentials_enc).unwrap_or_default();
+    let creds: Value = serde_json::from_str(&raw_creds).unwrap_or_else(|_| json!({}));
+    let s = load_settings();
+    let tok = creds["access_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(s.buffer_access_token.trim());
+    let ch_id = creds["buffer_channel_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(acc.external_id.trim());
+    let svc = creds["service"].as_str().unwrap_or(&acc.platform);
+    push_buffer_channel(tok, ch_id, svc, clip, pkg, due_at_iso, dry_run).await
 }
 
 // ---------------------------------------------------------------------------
@@ -532,7 +876,7 @@ pub async fn push_to_account(acc: &db::SocialAccount, clip: &ClipRecord, pkg: &V
             }
             Ok(json!({"status": code, "response": text.chars().take(400).collect::<String>()}))
         }
-        "buffer" => push_buffer(clip, pkg, std::slice::from_ref(&acc.platform)).await,
+        "buffer" => push_buffer_account(acc, clip, pkg, None, false).await,
         other => Err(format!("Unsupported social account platform '{other}'")),
     }
 }
@@ -878,5 +1222,41 @@ mod tests {
         write_zip(&z, &[("a.txt".into(), a)]).unwrap();
         let bytes = std::fs::read(&z).unwrap();
         assert_eq!(&bytes[0..2], b"PK");
+    }
+
+    #[test]
+    fn buffer_graphql_payload_and_channel_parsing() {
+        let p = build_buffer_create_post_payload(
+            "ch_123",
+            "Watch this turbo launch #cars",
+            Some("https://example.com/v.mp4"),
+            Some("https://example.com/t.jpg"),
+            Some("2026-12-05T15:00:00Z"),
+            Some("Twin-Turbo Launch"),
+            "youtube",
+        );
+        assert_eq!(p["variables"]["input"]["channelId"], "ch_123");
+        assert_eq!(p["variables"]["input"]["mode"], "customScheduled");
+        assert_eq!(p["variables"]["input"]["dueAt"], "2026-12-05T15:00:00Z");
+        assert_eq!(p["variables"]["input"]["assets"]["videos"][0]["url"], "https://example.com/v.mp4");
+        assert_eq!(p["variables"]["input"]["metadata"]["youtube"]["title"], "Twin-Turbo Launch");
+
+        let q = build_buffer_create_post_payload("ch_ig", "Reel caption", None, None, None, None, "instagram");
+        assert_eq!(q["variables"]["input"]["mode"], "addToQueue");
+        assert_eq!(q["variables"]["input"]["metadata"]["instagram"]["type"], "reel");
+
+        let gql_resp = json!({
+            "data": {
+                "channels": [
+                    {"id": "buf_yt", "displayName": "Car Lab", "service": "youtube"},
+                    {"id": "buf_tt", "name": "@carlab", "service": "tiktok"}
+                ]
+            }
+        });
+        let parsed = parse_buffer_channels(&gql_resp, "org_1");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "buf_yt");
+        assert_eq!(parsed[0].service, "youtube");
+        assert_eq!(parsed[1].name, "@carlab");
     }
 }

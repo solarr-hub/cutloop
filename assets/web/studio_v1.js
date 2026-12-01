@@ -1298,6 +1298,34 @@
   $("btnSwarmSpeedRun")?.addEventListener("click", () => runSwarmDemo(false));
   $("btnSwarmUrgent")?.addEventListener("click", () => runSwarmDemo(true));
 
+  // Buffer 1-Click Channel Importer
+  $("bufferSyncForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = $("btnBufferSync");
+    const st = $("bufferSyncStatus");
+    if (btn) btn.disabled = true;
+    if (st) st.textContent = "Connecting to Buffer GraphQL API & importing channels...";
+    try {
+      const r = await api("/api/social/buffer/sync", {
+        method: "POST",
+        body: JSON.stringify({
+          channel_slug: $("saChannel")?.value || "",
+          token: $("bufSyncToken")?.value.trim() || "",
+          save_token: true,
+        }),
+      });
+      if ($("bufSyncToken")) $("bufSyncToken").value = "";
+      if (st) st.textContent = `✓ Imported ${r.imported_count} Buffer channel(s) into Connected Accounts!`;
+      showToast(`Imported ${r.imported_count} Buffer channels!`);
+      loadSocialTab();
+    } catch (err) {
+      if (st) st.textContent = err.message;
+      showToast(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
   // Subscribe to live 10-cursor SSE events so the waveform slice bar animates in real time
   if (typeof EventSource !== "undefined") {
     try {

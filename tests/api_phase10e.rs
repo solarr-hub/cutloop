@@ -115,4 +115,39 @@ async fn phase10e_dual_mode_swarm_mapreduce_and_shared_kv_slots() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(par["decision"]["effective_mode"], "channel_parallel");
+
+    // 7. Verify Buffer account creation + dry-run durable workflow dispatch through Buffer driver
+    let (st, acc) = req_json(
+        &app,
+        "POST",
+        "/api/social/accounts",
+        Some(json!({
+            "channel_slug": "swarm-lab",
+            "platform": "buffer",
+            "account_name": "Buffer Test YT",
+            "external_id": "buf_ch_999",
+            "credentials": {"access_token": "tok_test_buffer", "service": "youtube"}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(acc["ok"], true);
+
+    let (st, wf) = req_json(
+        &app,
+        "POST",
+        "/api/workflows/run",
+        Some(json!({
+            "workflow_id": "default-shorts-pipeline",
+            "clip_id": clip_id,
+            "dry_run": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let outcomes = wf["context"]["publish_outcomes"].as_array().unwrap();
+    assert!(
+        outcomes.iter().any(|o| o["result"]["driver"] == "buffer" && o["result"]["dry_run"] == true),
+        "Buffer account should route through Buffer GraphQL driver in dry-run: {outcomes:?}"
+    );
 }

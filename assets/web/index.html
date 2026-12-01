@@ -747,7 +747,7 @@
                 <h3 class="card-title">⚡ Durable Workflow Engine &amp; Chrome Auto-Scheduler</h3>
                 <span id="wfChromeBadge" class="tag">Chrome --</span>
               </div>
-              <p class="sub">SQLite-checkpointed pipeline (<code>HookGate → TitleTagAgent → SafeZone → Dedupe → SchedulePost → MetricsSync24h</code>) with automatic fallback: <strong>Chrome CDP → Zernio → Official API → Mobile Export Pack</strong>.</p>
+              <p class="sub">SQLite-checkpointed pipeline (<code>HookGate → TitleTagAgent → SafeZone → Dedupe → SchedulePost → MetricsSync24h</code>) with automatic fallback: <strong>Chrome CDP → Buffer → Zernio → Official API → Mobile Export Pack</strong>.</p>
               <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
                 <button id="btnOpenLoginBrowser" class="btn btn-primary btn-sm" type="button">🌐 Open Studio Browser to Log In (YT / IG / TikTok)</button>
                 <button id="btnRunWfDry" class="btn btn-sm" type="button">🧪 Dry-Run Selected Clip</button>
@@ -804,7 +804,15 @@
 
           <div class="grid-2">
             <div class="card">
-              <div class="card-head"><h3 class="card-title">🔗 Connect Unlimited Accounts (YT Shorts · TikTok · IG Reels)</h3></div>
+              <div class="card-head"><h3 class="card-title">🔗 Connect Unlimited Accounts (YT Shorts · TikTok · IG Reels · Buffer)</h3></div>
+              <div style="padding:10px 12px;border-radius:10px;background:rgba(14,165,233,0.08);border:1px solid rgba(56,189,248,0.28);margin-bottom:10px;">
+                <div style="font-size:12px;font-weight:700;margin-bottom:6px;">⚡ Buffer 1-Click Channel Sync (GraphQL API · Auto-Schedules YT / TikTok / IG / X / LinkedIn)</div>
+                <form id="bufferSyncForm" style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <input id="bufSyncToken" class="input" type="password" style="flex:1;min-width:180px;" placeholder="Paste Buffer API Token (or leave blank to use saved BUFFER_ACCESS_TOKEN)" />
+                  <button id="btnBufferSync" class="btn btn-primary btn-sm" type="submit">🔄 Import All Buffer Channels</button>
+                </form>
+                <div id="bufferSyncStatus" class="sub" style="margin-top:4px;">Connects all your Buffer channels into CutLoop's encrypted auto-posting &amp; workflow queue in 1 click.</div>
+              </div>
               <div id="socialAccList" class="list" style="max-height:180px;margin-bottom:10px;"></div>
               <form id="addSocialAccForm">
                 <div class="form-row">
@@ -815,8 +823,8 @@
                       <option value="youtube_shorts">YouTube Shorts (Data API v3)</option>
                       <option value="tiktok">TikTok (Content Posting API v2)</option>
                       <option value="instagram_reels">Instagram Reels (Meta Graph API)</option>
+                      <option value="buffer">Buffer (GraphQL &amp; Queue Auto-Scheduler)</option>
                       <option value="webhook">Webhook / n8n / Zapier</option>
-                      <option value="buffer">Buffer</option>
                     </select>
                   </div>
                 </div>
@@ -825,11 +833,11 @@
                   <div><input id="saLimit" class="input" type="number" min="1" max="50" value="6" placeholder="Max posts/day" /></div>
                 </div>
                 <div class="form-row">
-                  <div><input id="saAccess" class="input" type="password" placeholder="OAuth Access Token (encrypted)" /></div>
+                  <div><input id="saAccess" class="input" type="password" placeholder="OAuth / Buffer API Token (encrypted)" /></div>
                   <div><input id="saRefresh" class="input" type="password" placeholder="OAuth Refresh Token (encrypted)" /></div>
                 </div>
                 <div class="form-row">
-                  <div><input id="saExtId" class="input" placeholder="IG User ID / Channel ID (optional)" /></div>
+                  <div><input id="saExtId" class="input" placeholder="IG User ID / Buffer Channel ID (optional)" /></div>
                   <div><input id="saWebhook" class="input" placeholder="Webhook URL (optional)" /></div>
                 </div>
                 <button class="btn btn-primary btn-sm" type="submit">＋ Connect Account</button>

@@ -1229,7 +1229,7 @@ pub fn list_publications(clip_id: &str) -> Vec<Value> {
 // v1.0 Tables: Social Accounts, Auto-Post Schedule, Clip Metrics, Agents, FTS5, Schedules, Workers
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SocialAccount {
     pub id: String,
     pub channel_slug: String,

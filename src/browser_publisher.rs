@@ -357,7 +357,8 @@ pub fn build_mobile_ready_pack(clip: &ClipRecord, pkg: &Value, platform: &str) -
     })
 }
 
-/// Execute the configured driver fallback chain (`chrome_cdp -> zernio -> official_api -> mobile_pack`).
+/// Execute the configured driver fallback chain (`chrome_cdp -> buffer -> zernio -> official_api -> mobile_pack`).
+/// Accounts with `platform == "buffer"` automatically route to Buffer first.
 pub async fn publish_with_fallback(
     acc: &SocialAccount,
     clip: &ClipRecord,
@@ -371,9 +372,19 @@ pub async fn publish_with_fallback(
     let cdp_fails = rl["consecutive_cdp_failures"].as_i64().unwrap_or(0);
     let mut attempts = Vec::new();
 
+    if acc.platform == "buffer" {
+        match publisher::push_buffer_account(acc, clip, pkg, Some(schedule_iso), dry_run).await {
+            Ok(v) => return Ok(v),
+            Err(e) => attempts.push(json!({"driver": "buffer", "error": e})),
+        }
+    }
+
     for driver in drivers {
         match driver.as_str() {
             "chrome_cdp" => {
+                if acc.platform == "buffer" {
+                    continue;
+                }
                 if cdp_fails >= 2 {
                     attempts.push(json!({"driver": "chrome_cdp", "skipped": "Auto-failed over after 2 consecutive selector/login failures"}));
                     continue;
@@ -384,6 +395,15 @@ pub async fn publish_with_fallback(
                         db::record_cdp_failure(&acc.id, &e, false);
                         attempts.push(json!({"driver": "chrome_cdp", "error": e}));
                     }
+                }
+            }
+            "buffer" => {
+                if acc.platform == "buffer" {
+                    continue;
+                }
+                match publisher::push_buffer_account(acc, clip, pkg, Some(schedule_iso), dry_run).await {
+                    Ok(v) => return Ok(v),
+                    Err(e) => attempts.push(json!({"driver": "buffer", "error": e})),
                 }
             }
             "zernio" => match publish_via_zernio(acc, clip, pkg, schedule_iso).await {

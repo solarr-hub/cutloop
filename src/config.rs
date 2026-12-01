@@ -392,7 +392,7 @@ pub fn settings_from_map(env_map: &HashMap<String, String>) -> Settings {
         llamacpp_gpu_layers: get("LLAMACPP_GPU_LAYERS", "99").parse::<i32>().unwrap_or(99).clamp(-1, 999),
         zernio_api_key: get("ZERNIO_API_KEY", ""),
         zernio_base_url: get("ZERNIO_BASE_URL", "https://api.zernio.com/v1"),
-        publish_driver_chain: get("PUBLISH_DRIVER_CHAIN", "chrome_cdp,zernio,official_api,mobile_pack"),
+        publish_driver_chain: get("PUBLISH_DRIVER_CHAIN", "chrome_cdp,buffer,zernio,official_api,mobile_pack"),
         chrome_binary_path: get("CHROME_BINARY_PATH", ""),
         chrome_dry_run: get_bool("CHROME_DRY_RUN", false),
         comfyui_base_url: get("COMFYUI_BASE_URL", "http://127.0.0.1:8188"),

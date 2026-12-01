@@ -14,6 +14,9 @@ All notable changes to **CutLoop** are documented in this file.
 - **Shared-Weights Multi-Slot KV Concurrency (`src/providers.rs`):**
   - Single-weight multi-slot KV routing for `llama.cpp` (`--parallel` + `--cont-batching`), `vLLM` (continuous batching + optional per-channel LoRA adapters via `VLLM_CHANNEL_LORA_MAP`), and `Ollama` (`OLLAMA_NUM_PARALLEL`), with `MAX_KV_SLOTS` enforcement and hardware-aware safe slot recommendations in `GET /api/onboarding/hardware` (capping 8–12 GB GPUs while unlocking 8–10 parallel 30B slots on 48 GB Dual Tesla P40 and 128 GB+ RAM rigs).
 - **Web Studio Controls:** Execution Mode (`Auto` / `Channel-Parallel` / `Clip-Swarm`) toggle, Max Swarm Agents per Clip (1–10) slider, Shared-Weights KV slot badge & launch command card, and live 10-cursor Swarm Slice Partition Bar.
+- **First-Class Buffer Support (`src/publisher.rs`, `src/browser_publisher.rs`, `src/workflows.rs`):**
+  - Full **Buffer GraphQL API (`https://api.buffer.com/graphql`)** integration (`createPost` with `customScheduled` / `addToQueue`, video + thumbnail assets, YouTube Shorts & Instagram Reels metadata, active HTTPS tunnel `/public/once/{token}` media URLs) with automatic legacy REST v1 fallback.
+  - **1-Click Buffer Channel Sync** (`POST /api/social/buffer/sync`, `GET /api/social/buffer/channels`) importing all connected Buffer channels directly into CutLoop's encrypted Social Accounts, plus native `"buffer"` driver support in the Durable Workflow fallback chain (`chrome_cdp → buffer → zernio → official_api → mobile_pack`).
 
 ## [1.2.0] - 2026-12-01
 

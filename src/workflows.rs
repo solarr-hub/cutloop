@@ -23,7 +23,7 @@ pub const DEFAULT_STEPS: &[&str] = &[
 pub fn ensure_default_workflow() {
     if db::list_workflow_defs().is_empty() {
         let steps = json!(DEFAULT_STEPS);
-        let drivers = json!(["chrome_cdp", "zernio", "official_api", "mobile_pack"]);
+        let drivers = json!(["chrome_cdp", "buffer", "zernio", "official_api", "mobile_pack"]);
         let _ = db::save_workflow_def(
             "default-shorts-pipeline",
             "Default Viral Shorts Auto-Publish Pipeline",
