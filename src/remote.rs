@@ -58,6 +58,18 @@ pub fn detect_tailscale_url(port: u16) -> Option<String> {
     Some(format!("http://{ip}:{port}"))
 }
 
+/// Authority (`host[:port]`) of the currently active tunnel URL, if any (cheap — no subprocesses).
+pub fn active_tunnel_authority() -> Option<String> {
+    let g = TUNNEL.lock().unwrap_or_else(|p| p.into_inner());
+    g.public_url.as_deref().filter(|_| g.running).and_then(crate::util::url_authority)
+}
+
+/// True while a Cloudflare tunnel (`cloudflared`) is forwarding traffic to this Studio.
+pub fn cloudflare_tunnel_active() -> bool {
+    let g = TUNNEL.lock().unwrap_or_else(|p| p.into_inner());
+    g.running && g.mode.starts_with("cloudflare")
+}
+
 pub fn remote_status() -> Value {
     let s = load_settings();
     let tailscale_url = detect_tailscale_url(s.port);

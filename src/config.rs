@@ -14,6 +14,9 @@ pub struct Settings {
     pub session_secret: String,
     /// Trust `X-Forwarded-For` / `CF-Connecting-IP` headers (only behind a reverse proxy / tunnel).
     pub trust_proxy: bool,
+    /// Extra hostnames allowed in passwordless mode (comma list). Domain names are refused by
+    /// default without a password to block DNS-rebinding attacks on the local Studio.
+    pub allowed_hosts: Vec<String>,
     pub editor_provider: String,
     pub editor_base_url: String,
     pub editor_api_key: String,
@@ -318,6 +321,7 @@ pub fn settings_from_map(env_map: &HashMap<String, String>) -> Settings {
         password_hash: get("CUTLOOP_PASSWORD_HASH", ""),
         session_secret: get("CUTLOOP_SESSION_SECRET", ""),
         trust_proxy: get_bool("CUTLOOP_TRUST_PROXY", false),
+        allowed_hosts: get("CUTLOOP_ALLOWED_HOSTS", "").split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect(),
         editor_provider: get("EDITOR_PROVIDER", "ollama"),
         editor_base_url: get("EDITOR_BASE_URL", "http://127.0.0.1:11434/v1"),
         editor_api_key: get("EDITOR_API_KEY", "ollama"),

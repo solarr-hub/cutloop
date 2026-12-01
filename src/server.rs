@@ -100,11 +100,57 @@ pub fn is_public_path(path: &str) -> bool {
         || path.starts_with("/public/")
 }
 
+/// Is `host` (a `Host` header or Origin authority) one we serve without a password?
+/// Domain names are refused unless explicitly allowed, which blocks DNS-rebinding attacks
+/// where a malicious website resolves its own domain to 127.0.0.1 to drive the local API.
+pub fn host_is_trusted(host: &str, s: &crate::config::Settings) -> bool {
+    if host.is_empty() || crate::util::is_local_or_ip_host(host) {
+        return true;
+    }
+    let bare = crate::util::host_without_port(host);
+    if s.allowed_hosts.iter().any(|h| crate::util::host_without_port(h) == bare) {
+        return true;
+    }
+    let base = crate::util::url_authority(&s.public_base_url).map(|a| crate::util::host_without_port(&a));
+    let tunnel = crate::remote::active_tunnel_authority().map(|a| crate::util::host_without_port(&a));
+    base.as_deref() == Some(bare.as_str()) || tunnel.as_deref() == Some(bare.as_str())
+}
+
+/// Passwordless-mode request filter: DNS-rebinding (Host) + cross-site form / fetch (Origin).
+/// With a password set, sessions are host-bound `SameSite=Lax` cookies, which already defeat both.
+pub fn open_mode_violation(method: &axum::http::Method, headers: &HeaderMap, s: &crate::config::Settings) -> Option<&'static str> {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_ascii_lowercase();
+    if !host_is_trusted(&host, s) {
+        return Some("Blocked: unknown Host header (DNS-rebinding protection). Set a Studio password or add the hostname to CUTLOOP_ALLOWED_HOSTS.");
+    }
+    let unsafe_method = !matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
+    if unsafe_method
+        && let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
+        && !crate::util::url_authority(origin).is_some_and(|a| !host.is_empty() && a == host)
+    {
+        return Some("Blocked: cross-site request (Origin does not match this Studio).");
+    }
+    None
+}
+
 async fn guard(mut req: Request, next: Next) -> Response {
+    let s = load_settings();
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
-    let ip = client_ip(req.headers(), peer, load_settings().trust_proxy);
+    // Behind our own `cloudflared` tunnel every request arrives from loopback; use Cloudflare's
+    // client IP so one internet attacker cannot lock the owner out of the login form.
+    let cf_ip = (!s.trust_proxy && peer.is_some_and(|p| p.ip().is_loopback()) && crate::remote::cloudflare_tunnel_active())
+        .then(|| req.headers().get("cf-connecting-ip").and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string()))
+        .flatten()
+        .filter(|v| v.parse::<std::net::IpAddr>().is_ok());
+    let ip = cf_ip.unwrap_or_else(|| client_ip(req.headers(), peer, s.trust_proxy));
     req.extensions_mut().insert(ClientIp(ip));
     let path = req.uri().path().to_string();
+    if !is_password_enabled()
+        && let Some(why) = open_mode_violation(req.method(), req.headers(), &s)
+    {
+        tracing::warn!(path = %path, "{why}");
+        return err_resp(StatusCode::FORBIDDEN, why);
+    }
     if !is_public_path(&path) && !verify_headers_session(req.headers()) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
@@ -406,7 +452,9 @@ async fn api_ref_url(Json(body): Json<RefUrlReq>) -> ApiResult {
     if body.url.trim().is_empty() || body.channel_slug.trim().is_empty() {
         return Err(bad("channel_slug and url are required"));
     }
-    let job = jobs::enqueue("reference_clone", &slugify(&body.channel_slug), "", json!({"channel_slug": body.channel_slug, "url": body.url, "label": body.label, "apply_to_profile": body.apply_to_profile}))
+    // Never let a "URL" reach yt-dlp as a command-line option (e.g. `--exec=...`).
+    let url = crate::util::validate_remote_media_url(&body.url).map_err(bad)?;
+    let job = jobs::enqueue("reference_clone", &slugify(&body.channel_slug), "", json!({"channel_slug": body.channel_slug, "url": url, "label": body.label, "apply_to_profile": body.apply_to_profile}))
         .await
         .map_err(bad)?;
     accepted(json!({"ok": true, "job": job}))
@@ -1120,12 +1168,9 @@ fn harvest_payload(vod_id: &str, min: Option<f64>, max: Option<f64>, top_k: Opti
 }
 
 async fn api_vod_url(Json(b): Json<VodUrlReq>) -> ApiResult {
-    let url = b.url.trim();
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err(bad("Paste a full http(s) VOD / stream URL"));
-    }
+    let url = crate::util::validate_remote_media_url(&b.url).map_err(|e| bad(format!("{e} (full http(s) VOD / stream URL)")))?;
     ensure_channel_vault(&b.channel_slug, &b.channel_slug, "General", "vod_clip", &[], "full_action");
-    let vod = harvester::create_vod(&b.channel_slug, url, "", &b.title).map_err(bad)?;
+    let vod = harvester::create_vod(&b.channel_slug, &url, "", &b.title).map_err(bad)?;
     let job = jobs::enqueue("vod_harvest", &vod.channel_slug, "", harvest_payload(&vod.id, b.min_sec, b.max_sec, b.top_k, b.use_transcript)).await.map_err(bad)?;
     accepted(json!({"ok": true, "vod": vod, "job": job}))
 }
@@ -1303,8 +1348,16 @@ async fn api_publish_push(AxPath(clip_id): AxPath<String>, Json(b): Json<PushReq
 // Router
 // ---------------------------------------------------------------------------
 
+/// Default request-body cap: JSON routes never buffer more than 2 MB into RAM.
+pub const JSON_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Large streaming-upload cap (`MAX_UPLOAD_MB`, default 8 GB) for multipart upload routes only.
+pub fn upload_body_limit() -> DefaultBodyLimit {
+    DefaultBodyLimit::max((load_settings().max_upload_mb as usize).saturating_mul(1024 * 1024))
+}
+
 pub fn build_router() -> Router {
-    let max_upload = (load_settings().max_upload_mb as usize).saturating_mul(1024 * 1024);
+
     Router::new()
         .route("/", get(index_html))
         .route("/static/{*path}", get(static_asset))
@@ -1324,9 +1377,9 @@ pub fn build_router() -> Router {
         .route("/api/channels", get(api_list_channels).post(api_create_channel))
         .route("/api/channels/{slug}/profile", put(api_update_profile))
         .route("/api/references/url", post(api_ref_url))
-        .route("/api/references/upload", post(api_ref_upload))
+        .route("/api/references/upload", post(api_ref_upload).layer(upload_body_limit()))
         .route("/api/clips", get(api_list_clips))
-        .route("/api/clips/import", post(api_import_clip))
+        .route("/api/clips/import", post(api_import_clip).layer(upload_body_limit()))
         .route("/api/clips/{id}", get(api_get_clip))
         .route("/api/clips/{id}/critique", post(api_critique))
         .route("/api/clips/{id}/versions", get(api_versions))
@@ -1351,11 +1404,11 @@ pub fn build_router() -> Router {
         .route("/api/providers", get(api_get_providers).post(api_save_providers))
         .route("/api/providers/test", post(api_test_provider))
         .route("/api/assets", get(api_assets).delete(api_asset_delete))
-        .route("/api/assets/upload", post(api_asset_upload))
+        .route("/api/assets/upload", post(api_asset_upload).layer(upload_body_limit()))
         .route("/api/assets/file", get(api_asset_file))
         .route("/api/vods", get(api_vods))
         .route("/api/vods/url", post(api_vod_url))
-        .route("/api/vods/upload", post(api_vod_upload))
+        .route("/api/vods/upload", post(api_vod_upload).layer(upload_body_limit()))
         .route("/api/vods/{id}", get(api_vod))
         .route("/api/vods/{id}/render", post(api_vod_render))
         .route("/api/publish/{id}", get(api_publish_get).put(api_publish_save))
@@ -1365,7 +1418,7 @@ pub fn build_router() -> Router {
         .route("/api/publish/{id}/push", post(api_publish_push))
         .merge(crate::server_v1::v1_routes())
         .layer(middleware::from_fn(guard))
-        .layer(DefaultBodyLimit::max(max_upload))
+        .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT))
 }
 
 #[cfg(test)]

@@ -1714,20 +1714,28 @@ pub fn mint_one_time_token(file_path: &str, ttl_sec: f64) -> String {
     tok
 }
 
+/// Seconds a claimed one-time link keeps working (platform fetchers retry / send HEAD first).
+pub const ONE_TIME_GRACE_SEC: i64 = 120;
+
+/// Atomically claim a single-use media token. The first fetch stamps `used` with the claim time;
+/// re-fetches are allowed only inside a short grace window, then the link is dead for good.
+/// `revoke_one_time_token` sets `used=1` (a 1970 timestamp), so revoked links never pass.
+pub fn consume_one_time_token_on(conn: &Connection, token: &str, now: f64) -> Option<String> {
+    let now_i = now as i64;
+    conn.query_row(
+        "UPDATE one_time_tokens SET used = CASE WHEN used = 0 THEN ?2 ELSE used END
+         WHERE token = ?1 AND expires_at > ?3 AND (used = 0 OR used > ?2 - ?4)
+         RETURNING file_path",
+        params![token, now_i, now, ONE_TIME_GRACE_SEC],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
 pub fn consume_one_time_token(token: &str) -> Option<String> {
-    let c = conn();
-    let now = now_f64();
-    let row: Option<(String, f64, i64)> = c
-        .query_row("SELECT file_path,expires_at,used FROM one_time_tokens WHERE token=?1", params![token], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .optional()
-        .ok()
-        .flatten();
-    match row {
-        Some((path, exp, used)) if used == 0 && exp > now => Some(path),
-        _ => None,
-    }
+    consume_one_time_token_on(&conn(), token, now_f64())
 }
 
 pub fn revoke_one_time_token(token: &str) {
@@ -2582,6 +2590,24 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         migrate(&c).unwrap();
         c
+    }
+
+    #[test]
+    fn one_time_tokens_are_single_use_with_short_grace() {
+        let c = mem();
+        let ins = |tok: &str, exp: f64| {
+            c.execute("INSERT INTO one_time_tokens (token,file_path,expires_at,used) VALUES (?1,'/v.mp4',?2,0)", params![tok, exp]).unwrap();
+        };
+        ins("live", 10_000.0);
+        assert_eq!(consume_one_time_token_on(&c, "live", 1_000.0).as_deref(), Some("/v.mp4"), "first fetch claims");
+        assert!(consume_one_time_token_on(&c, "live", 1_000.0 + 60.0).is_some(), "retry inside grace window");
+        assert!(consume_one_time_token_on(&c, "live", 1_000.0 + ONE_TIME_GRACE_SEC as f64 + 1.0).is_none(), "replay after grace is refused");
+        ins("old", 500.0);
+        assert!(consume_one_time_token_on(&c, "old", 1_000.0).is_none(), "expired token refused");
+        ins("rev", 10_000.0);
+        c.execute("UPDATE one_time_tokens SET used=1 WHERE token='rev'", []).unwrap();
+        assert!(consume_one_time_token_on(&c, "rev", 1_000.0).is_none(), "revoked token refused");
+        assert!(consume_one_time_token_on(&c, "missing' OR 1=1 --", 1_000.0).is_none(), "SQLi string is just a miss");
     }
 
     #[test]

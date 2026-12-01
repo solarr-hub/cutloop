@@ -103,6 +103,11 @@ docker compose up -d --build
 
 ---
 
+## Security Model
+- **Passwordless local mode** (default) answers only requests addressed to `localhost` / IP literals and rejects cross-site `POST`s, so a malicious website cannot drive your Studio via DNS rebinding or hidden forms. Reaching it by hostname needs a password or `CUTLOOP_ALLOWED_HOSTS=my-pc.lan`.
+- **Password mode** (`cutloop set-password`) adds PBKDF2-SHA256 login, `HttpOnly` + `SameSite=Lax` session cookies (`Secure` behind HTTPS), 5-attempt lockout and server-side **Revoke All Sessions**. Public Cloudflare tunnels refuse to start until a password is set; behind your own tunnel the lockout uses Cloudflare's real client IP.
+- Remote media URLs are validated before reaching `yt-dlp`; JSON request bodies are capped at 2 MB (uploads keep `MAX_UPLOAD_MB`); one-time public media links die 2 minutes after first use.
+
 ## Built-In Auto-Updater (Zero-Hassle Server & Desktop Updates)
 CutLoop checks GitHub Releases automatically and updates itself safely in-place:
 - **In the Web Studio:** A **`⬆ Update vX.Y.Z`** badge appears in the top bar whenever a new release ships. Go to **Providers → Auto-Updater** to click **Update & Restart** or toggle **Unattended Auto-Update** (`AUTO_UPDATE=true`, ideal for headless servers — waits until `0` active renders are running before swapping and restarting!).

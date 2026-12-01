@@ -297,3 +297,50 @@ async fn telemetry_endpoint_has_learning_curves_and_models() {
     assert!(v["learning_curves"].is_object());
     assert!(v["models"]["endpoints"].is_array());
 }
+
+#[tokio::test]
+async fn open_mode_blocks_dns_rebinding_and_cross_site_posts() {
+    let app = init();
+    // DNS rebinding: a foreign domain pointed at 127.0.0.1 must not reach the passwordless API.
+    let r = send(&app, get_with("/api/providers", &[("host", "evil.example:8420")])).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    for ok_host in ["127.0.0.1:8420", "localhost:8420", "[::1]:8420"] {
+        assert_eq!(send(&app, get_with("/api/system", &[("host", ok_host)])).await.status(), StatusCode::OK, "{ok_host}");
+    }
+    // Cross-site POST (form or fetch) with a foreign Origin is refused; same-origin is fine.
+    let mut req = json_req("POST", "/api/channels", &json!({"display_name": "CSRF Chan"}));
+    req.headers_mut().insert("host", "127.0.0.1:8420".parse().unwrap());
+    req.headers_mut().insert("origin", "https://evil.example".parse().unwrap());
+    assert_eq!(send(&app, req).await.status(), StatusCode::FORBIDDEN);
+    let mut req = json_req("POST", "/api/channels", &json!({"display_name": "Same Origin Chan"}));
+    req.headers_mut().insert("host", "127.0.0.1:8420".parse().unwrap());
+    req.headers_mut().insert("origin", "http://127.0.0.1:8420".parse().unwrap());
+    assert_eq!(send(&app, req).await.status(), StatusCode::OK);
+    let mut req = json_req("POST", "/api/channels", &json!({"display_name": "Null Origin"}));
+    req.headers_mut().insert("origin", "null".parse().unwrap());
+    assert_eq!(send(&app, req).await.status(), StatusCode::FORBIDDEN, "sandboxed iframes send Origin: null");
+}
+
+#[tokio::test]
+async fn ytdlp_option_injection_urls_are_rejected() {
+    let app = init();
+    for url in ["--exec=calc.exe", "-o/tmp/x", "file:///etc/passwd", "https://-evil"] {
+        let r = send(&app, json_req("POST", "/api/references/url", &json!({"channel_slug": "x", "url": url}))).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "reference url {url}");
+        let r = send(&app, json_req("POST", "/api/vods/url", &json!({"channel_slug": "x", "url": url}))).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "vod url {url}");
+    }
+}
+
+#[tokio::test]
+async fn json_routes_cap_request_bodies() {
+    let app = init();
+    let big = format!("{{\"display_name\":\"{}\"}}", "a".repeat(3 * 1024 * 1024));
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/channels")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(big))
+        .unwrap();
+    assert_eq!(send(&app, req).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}

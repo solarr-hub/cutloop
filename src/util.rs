@@ -65,6 +65,79 @@ pub fn absolute(p: &Path) -> PathBuf {
     std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// Validate a user-supplied remote media URL before it reaches `yt-dlp` (or any CLI tool).
+/// Rejects option injection (`--exec=...`), non-http(s) schemes, whitespace and control chars.
+pub fn validate_remote_media_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err("Paste a full http(s):// URL".into());
+    }
+    if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("URL contains invalid characters".into());
+    }
+    let rest = &url[url.find("://").map(|i| i + 3).unwrap_or(0)..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with('-') {
+        return Err("URL is missing a valid host".into());
+    }
+    Ok(url.to_string())
+}
+
+/// `host:port` / `[v6]:port` → bare host (lowercased).
+pub fn host_without_port(host: &str) -> String {
+    let h = host.trim();
+    if let Some(rest) = h.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("").to_ascii_lowercase();
+    }
+    match h.rsplit_once(':') {
+        Some((name, port)) if !name.contains(':') && port.chars().all(|c| c.is_ascii_digit()) => name.to_ascii_lowercase(),
+        _ => h.to_ascii_lowercase(),
+    }
+}
+
+/// Hosts that can never be a DNS-rebinding vector: `localhost`, `*.localhost` and IP literals.
+pub fn is_local_or_ip_host(host: &str) -> bool {
+    let h = host_without_port(host);
+    h == "localhost" || h.ends_with(".localhost") || h.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Authority (`host[:port]`) of an `Origin` header or URL, lowercased. `None` for `null` / junk.
+pub fn url_authority(url: &str) -> Option<String> {
+    let rest = url.trim().split_once("://")?.1;
+    let auth = rest.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+    (!auth.is_empty()).then_some(auth)
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn remote_media_urls_block_option_injection() {
+        assert!(validate_remote_media_url("https://www.youtube.com/watch?v=abc").is_ok());
+        assert!(validate_remote_media_url("  http://twitch.tv/videos/1  ").is_ok());
+        for bad in ["--exec=calc.exe", "-o /tmp/x", "file:///etc/passwd", "https://", "https://-x.com", "https://a.com/x y", "https://a.com/\n--exec", "ftp://a.com"] {
+            assert!(validate_remote_media_url(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn host_classification_for_rebinding_guard() {
+        assert_eq!(host_without_port("LocalHost:8420"), "localhost");
+        assert_eq!(host_without_port("[::1]:8420"), "::1");
+        assert_eq!(host_without_port("example.com"), "example.com");
+        for ok in ["127.0.0.1:8420", "localhost", "[::1]:8420", "192.0.2.10:8420", "studio.localhost:8420"] {
+            assert!(is_local_or_ip_host(ok), "{ok}");
+        }
+        for bad in ["evil.example:8420", "localhost.evil.example", "127.0.0.1.nip.io"] {
+            assert!(!is_local_or_ip_host(bad), "{bad}");
+        }
+        assert_eq!(url_authority("https://Evil.Example:8443/x").as_deref(), Some("evil.example:8443"));
+        assert_eq!(url_authority("null"), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
