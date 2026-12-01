@@ -19,7 +19,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             bin_name: cutloop.exe
             asset_name: cutloop-windows-x86_64.exe
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             bin_name: cutloop
             asset_name: cutloop-linux-x86_64
