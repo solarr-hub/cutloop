@@ -16,6 +16,7 @@ pub mod collab_timeline;
 pub mod comfy;
 pub mod config;
 pub mod db;
+pub mod desktop;
 pub mod events;
 pub mod harvester;
 pub mod jobs;

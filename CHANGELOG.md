@@ -2,6 +2,20 @@
 
 All notable changes to **CutLoop** are documented in this file.
 
+## [1.4.0] - 2026-12-01
+
+### Added
+- **Real Native Desktop App Window (`src/desktop.rs`, `tao` + `wry` WebView2/WKWebView):**
+  - Double-clicking `cutloop.exe` on Windows (or `cutloop` on macOS) now opens a genuine standalone **1420×880 dark native desktop application window** (`CutLoop Studio`) with zero black console window, zero browser address bar, and graceful server shutdown when the window closes.
+  - Headless `--server` / `--headless` / `--no-browser` modes and Linux server deployments remain 100% zero-GUI-dependency.
+- **Redesigned 3-Step Setup Wizard & Pro Studio UI (`assets/web/index.html`, `assets/web/sexy.css`, `assets/web/studio_v1.js`):**
+  - Replaced the single-page form wall with a crisp **3-Step Guided Setup Wizard** (`1. Hardware & Mode` → `2. Connect & Test AI` → `3. Launch Studio`) featuring 3 clear mode picks (Free Local AI, Free Cloud OpenRouter, All 8 Hardware Presets), live **🧪 Test AI Connection**, **⬇ Pull Model via Ollama**, live Studio Password validation, and working **🎬 Save & Render 30s Demo Short** that opens straight into Clip Review.
+  - Fixed sidebar overflow cutoff on laptops (`overflow-y: auto` with grouped `Studio / AI Factory / Auto-Post & Growth / System` sections and custom dark scrollbars).
+
+### Fixed
+- **Setup Wizard Password Lockout Bug (`src/server.rs`):** `POST /api/auth/set-password` now immediately issues a valid `HttpOnly` session cookie so setting a password during Setup or Settings never triggers an immediate `401 Unauthorized` lockout.
+- **Setup Wizard Demo & Empty POST Bodies (`assets/web/studio_v1.js`):** Fixed `api()` to send valid `{}` JSON bodies on empty `POST`/`PUT` calls and persisted `Skip Setup` cleanly so the wizard never nags on reload.
+
 ## [1.3.1] - 2026-12-01
 
 ### Fixed

@@ -189,10 +189,28 @@ async fn auth_logout() -> Response {
     resp
 }
 
-async fn auth_set_password(Json(body): Json<LoginReq>) -> ApiResult {
+async fn auth_set_password(headers: HeaderMap, Json(body): Json<LoginReq>) -> Response {
     let pw = body.password;
-    tokio::task::spawn_blocking(move || set_password(&pw)).await.map_err(|e| bad(e.to_string()))?.map_err(bad)?;
-    ok(json!({"ok": true, "password_enabled": true}))
+    let res = tokio::task::spawn_blocking(move || set_password(&pw)).await;
+    match res {
+        Ok(Ok(())) => {
+            // Immediately issue a valid session cookie so setting a password in the Setup Wizard
+            // or Settings never locks the active user out on the very next request!
+            let secure = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https");
+            let cookie = format!(
+                "{COOKIE_NAME}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SEC}{}",
+                create_session_token(),
+                if secure { "; Secure" } else { "" }
+            );
+            let mut resp = Json(json!({"ok": true, "password_enabled": true, "authenticated": true})).into_response();
+            if let Ok(val) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().insert(header::SET_COOKIE, val);
+            }
+            resp
+        }
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 // ---------------------------------------------------------------------------

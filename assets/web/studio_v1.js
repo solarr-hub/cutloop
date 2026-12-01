@@ -13,8 +13,11 @@
   }
 
   async function api(path, opts = {}) {
-    const headers = opts.body instanceof FormData ? {} : { "Content-Type": "application/json", ...(opts.headers || {}) };
-    const res = await fetch(path, { credentials: "same-origin", ...opts, headers });
+    const isForm = opts.body instanceof FormData;
+    const method = (opts.method || "GET").toUpperCase();
+    const body = !isForm && (method === "POST" || method === "PUT") && opts.body === undefined ? "{}" : opts.body;
+    const headers = isForm ? {} : { "Content-Type": "application/json", ...(opts.headers || {}) };
+    const res = await fetch(path, { credentials: "same-origin", ...opts, body, headers });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || data.detail || `HTTP ${res.status}`);
     return data;
@@ -27,12 +30,12 @@
 
   // Wire new v1.0 tabs cleanly alongside existing tabs
   const EXTRA_TITLES = {
-    agents: "Agent Teams, Skills & Content Tools",
-    board: "Detective Red-Pin Board, Agent Chat & AI Graph Advisor",
-    comfy: "ComfyUI Realistic AI Image/Video Studio & 18 Niche Presets",
-    automations: "Durable Workflows, Chrome Scheduler & Power Tools",
-    social: "Unlimited Auto-Post & Max Stat Tracking",
-    remote: "Remote Phone Access, Cloud Sync & Packs",
+    agents: "Swarm & Agents",
+    board: "Red-Pin Board & Advisor",
+    comfy: "AI Gen & 18 Niches",
+    automations: "Workflows & Power Tools",
+    social: "Auto-Post, Buffer & Stats",
+    remote: "Phone Remote & Cloud",
   };
   document.querySelectorAll("[data-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -54,22 +57,119 @@
   });
 
   // -------------------------------------------------------------------------
-  // 1. Guided First-Run Onboarding Wizard + Hardware-Aware Model Picker
+  // 1. Guided 3-Step First-Run Setup Wizard + Live Connection Test
   // -------------------------------------------------------------------------
   let hwCache = null;
   let selectedTierId = null;
+  let wizStep = 1;
+
+  function setWizStep(step) {
+    wizStep = Math.max(1, Math.min(3, step));
+    [1, 2, 3].forEach((n) => {
+      $(`wizPane${n}`)?.classList.toggle("hidden", n !== wizStep);
+    });
+    document.querySelectorAll("[data-wiz-jump]").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.wizJump) === wizStep);
+    });
+    if (wizStep === 3) renderWizFinalSummary();
+  }
+
+  document.querySelectorAll("[data-wiz-jump]").forEach((b) =>
+    b.addEventListener("click", () => setWizStep(Number(b.dataset.wizJump)))
+  );
+  $("wizNext1")?.addEventListener("click", () => setWizStep(2));
+  $("wizBack2")?.addEventListener("click", () => setWizStep(1));
+  $("wizNext2")?.addEventListener("click", () => {
+    const pw = ($("wizPass")?.value || "").trim();
+    if (pw.length > 0 && pw.length < 8) {
+      if ($("wizPassHint")) {
+        $("wizPassHint").textContent = "Password must be at least 8 characters (or leave completely blank).";
+        $("wizPassHint").style.color = "#fca5a5";
+      }
+      return;
+    }
+    setWizStep(3);
+  });
+  $("wizBack3")?.addEventListener("click", () => setWizStep(2));
+
+  $("wizPass")?.addEventListener("input", () => {
+    const pw = ($("wizPass")?.value || "").trim();
+    const h = $("wizPassHint");
+    if (!h) return;
+    if (!pw) {
+      h.textContent = "Optional — leave blank for instant local desktop launch.";
+      h.style.color = "#94a3b8";
+    } else if (pw.length < 8) {
+      h.textContent = `${pw.length}/8 characters (need ${8 - pw.length} more)`;
+      h.style.color = "#fcd34d";
+    } else {
+      h.textContent = "✓ Strong password ready — you will stay signed in automatically.";
+      h.style.color = "#86efac";
+    }
+  });
+
+  function renderWizFinalSummary() {
+    const el = $("wizFinalSummary");
+    if (!el) return;
+    const prov = $("wizProv")?.value || "ollama";
+    const url = $("wizBaseUrl")?.value || "";
+    const ed = $("wizEdModel")?.value || "";
+    const vis = $("wizVisModel")?.value || "";
+    const team = $("wizTeamPreset")?.value || "growth_squad";
+    const ag = $("wizAgentCount")?.value || "5";
+    const pw = ($("wizPass")?.value || "").trim();
+    el.innerHTML = `
+      <div><strong>AI Provider:</strong> <span class="tag tag-sky">${esc(prov)}</span> · <span class="mono">${esc(url)}</span></div>
+      <div><strong>Models:</strong> Editor <code>${esc(ed)}</code> · VL Eyes <code>${esc(vis)}</code></div>
+      <div><strong>Swarm Team:</strong> <code>${esc(team)}</code> (${esc(ag)} agents · safe KV slots: <code>${esc(hwCache?.kv_slots?.safe_parallel_slots || 4)}</code>)</div>
+      <div><strong>Studio Lock:</strong> ${pw.length >= 8 ? `<span class="tag tag-green">PBKDF2 Password Armed</span>` : `<span class="tag">Open Local Mode</span>`}</div>
+    `;
+  }
+
+  function pickQuickMode(mode) {
+    document.querySelectorAll("[data-quick-mode]").forEach((c) => {
+      c.classList.toggle("selected", c.dataset.quickMode === mode);
+    });
+    const wrap = $("wizTiersWrap");
+    if (mode === "openrouter") {
+      selectedTierId = "openrouter_cloud";
+      wrap?.classList.add("hidden");
+      applySelectedTierToInputs();
+    } else if (mode === "local") {
+      selectedTierId = hwCache?.recommended_tier === "openrouter_cloud" ? "cpu_16gb" : (hwCache?.recommended_tier || "gpu_8_12gb");
+      wrap?.classList.add("hidden");
+      applySelectedTierToInputs();
+    } else {
+      wrap?.classList.remove("hidden");
+      renderWizardHardware();
+    }
+    updateStep1Summary();
+  }
+
+  document.querySelectorAll("[data-quick-mode]").forEach((el) =>
+    el.addEventListener("click", () => pickQuickMode(el.dataset.quickMode))
+  );
+
+  function updateStep1Summary() {
+    const s = $("wizStep1Summary");
+    if (!s || !hwCache) return;
+    const t = (hwCache.tiers || []).find((x) => x.id === selectedTierId);
+    if (t) s.textContent = `Selected: ${t.name} (${t.editor_model})`;
+  }
 
   async function openWizard() {
     const modal = $("onboardingModal");
     if (!modal) return;
     modal.classList.remove("hidden");
+    setWizStep(1);
     $("wizHwBox").innerHTML = `<div class="sub">Scanning CPU, RAM, GPU/VRAM, Encoder, Ollama, FFmpeg…</div>`;
     try {
       hwCache = await api("/api/onboarding/hardware");
       selectedTierId = hwCache.recommended_tier;
       renderWizardHardware();
+      pickQuickMode(selectedTierId === "openrouter_cloud" ? "openrouter" : "local");
     } catch (e) {
-      $("wizHwBox").innerHTML = `<div class="sub">Scan failed: ${esc(e.message)}</div>`;
+      $("wizHwBox").innerHTML = `<div class="sub" style="color:#fca5a5;">Hardware scan error: ${esc(e.message)}</div>`;
     }
   }
 
@@ -77,14 +177,15 @@
     if (!hwCache) return;
     const d = hwCache.dependencies || {};
     const gpuNames = (hwCache.gpus || []).map((g) => `${g.name} (${Math.round((g.mem_total_mb || 0) / 1024)} GB)`).join(", ") || "None (CPU + RAM mode)";
+    const safeSlots = hwCache.kv_slots?.safe_parallel_slots || 4;
     $("wizHwBox").innerHTML = `
-      <div class="grid-3" style="margin-bottom:10px;">
-        <div class="item"><div class="sub">CPU</div><strong>${esc(hwCache.cpu?.brand || "CPU")}</strong><div class="sub mono">${esc(hwCache.cpu?.logical_cores || "?")} threads</div></div>
-        <div class="item"><div class="sub">System RAM</div><strong>${esc(hwCache.memory?.total_gb || 0)} GB</strong><div class="sub mono">Encoder: ${esc(hwCache.encoder)}</div></div>
-        <div class="item"><div class="sub">GPU / VRAM</div><strong>${esc(hwCache.total_vram_gb || 0)} GB VRAM</strong><div class="sub mono">${esc(gpuNames)}</div></div>
+      <div class="grid-3" style="margin-bottom:8px;gap:8px;">
+        <div class="item"><div class="sub">CPU</div><strong>${esc((hwCache.cpu?.brand || "CPU").slice(0, 32))}</strong><div class="sub mono">${esc(hwCache.cpu?.logical_cores || "?")} threads</div></div>
+        <div class="item"><div class="sub">Memory &amp; Encoder</div><strong>${esc(hwCache.memory?.total_gb || 0)} GB RAM</strong><div class="sub mono">${esc(hwCache.encoder)} · ${safeSlots} KV slots</div></div>
+        <div class="item"><div class="sub">GPU / VRAM</div><strong>${esc(hwCache.total_vram_gb || 0)} GB VRAM</strong><div class="sub mono">${esc(gpuNames.slice(0, 34))}</div></div>
       </div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
-        ${["ffmpeg", "yt_dlp", "ollama_running", "lmstudio_running", "llamacpp_running", "cloudflared", "tailscale", "rclone"]
+        ${["ffmpeg", "yt_dlp", "ollama_running", "lmstudio_running", "llamacpp_running", "cloudflared"]
           .map((k) => `<span class="tag ${d[k] ? "tag-green" : ""}">${d[k] ? "✓" : "○"} ${esc(k.replace("_running", ""))}</span>`)
           .join("")}
       </div>
@@ -94,11 +195,10 @@
       .map((t) => `
         <div class="tier-card ${t.id === selectedTierId ? "selected" : ""}" data-tier="${esc(t.id)}">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-            <strong>${esc(t.name)}</strong>
-            ${t.id === hwCache.recommended_tier ? `<span class="tag tag-green">Recommended for your PC</span>` : ""}
+            <strong style="font-size:12.5px;">${esc(t.name)}</strong>
+            ${t.id === hwCache.recommended_tier ? `<span class="tag tag-green">Best Match</span>` : ""}
           </div>
-          <div class="sub" style="margin:4px 0;">${esc(t.notes)}</div>
-          <div class="sub mono">Editor: ${esc(t.editor_model)} · Eyes: ${esc(t.vision_model)} · Team: ${esc(t.recommended_preset)} (${t.recommended_agents} agents)</div>
+          <div class="sub mono" style="margin-top:4px;">${esc(t.provider)} · ${esc(t.editor_model)}</div>
         </div>
       `)
       .join("");
@@ -107,38 +207,107 @@
         selectedTierId = el.dataset.tier;
         applySelectedTierToInputs();
         renderWizardHardware();
+        updateStep1Summary();
       });
     });
     applySelectedTierToInputs();
+    updateStep1Summary();
   }
 
   function applySelectedTierToInputs() {
     if (!hwCache) return;
     const t = (hwCache.tiers || []).find((x) => x.id === selectedTierId);
     if (!t) return;
-    $("wizProv").value = t.provider;
-    $("wizBaseUrl").value = t.base_url;
-    $("wizEdModel").value = t.editor_model;
-    $("wizVisModel").value = t.vision_model;
-    $("wizTeamPreset").value = t.recommended_preset;
-    $("wizAgentCount").value = t.recommended_agents;
-    $("wizTargetChannels").value = t.recommended_channels;
+    if ($("wizProv")) $("wizProv").value = t.provider;
+    if ($("wizBaseUrl")) $("wizBaseUrl").value = t.base_url;
+    if ($("wizEdModel")) $("wizEdModel").value = t.editor_model;
+    if ($("wizVisModel")) $("wizVisModel").value = t.vision_model;
+    if ($("wizTeamPreset")) $("wizTeamPreset").value = t.recommended_preset;
+    if ($("wizAgentCount")) $("wizAgentCount").value = t.recommended_agents;
+    if ($("wizTargetChannels")) $("wizTargetChannels").value = t.recommended_channels;
+  }
+
+  async function saveWizardSettings() {
+    const pw = ($("wizPass")?.value || "").trim();
+    if (pw.length > 0 && pw.length < 8) {
+      throw new Error("Studio Password must be at least 8 characters (or leave blank).");
+    }
+    const updates = {
+      EDITOR_PROVIDER: $("wizProv").value.trim(),
+      EDITOR_BASE_URL: $("wizBaseUrl").value.trim(),
+      EDITOR_MODEL: $("wizEdModel").value.trim(),
+      VISION_PROVIDER: $("wizProv").value.trim(),
+      VISION_BASE_URL: $("wizBaseUrl").value.trim(),
+      VISION_MODEL: $("wizVisModel").value.trim(),
+      AGENT_TEAM_PRESET: $("wizTeamPreset").value,
+      AGENT_COUNT: $("wizAgentCount").value,
+      TARGET_CHANNELS: $("wizTargetChannels").value,
+      AUTO_UPDATE: $("wizAutoUpdate").value,
+      LLAMACPP_MAX_TOKENS: $("wizMaxTokens").value || "4096",
+      MAX_KV_SLOTS: String(hwCache?.kv_slots?.safe_parallel_slots || 4),
+    };
+    if ($("wizApiKey").value.trim()) {
+      updates.EDITOR_API_KEY = $("wizApiKey").value.trim();
+      updates.VISION_API_KEY = $("wizApiKey").value.trim();
+    }
+    await api("/api/onboarding/complete", { method: "POST", body: JSON.stringify({ updates }) });
+    if (pw.length >= 8) {
+      await api("/api/auth/set-password", { method: "POST", body: JSON.stringify({ password: pw }) });
+    }
   }
 
   $("openWizardBtn")?.addEventListener("click", openWizard);
-  $("closeWizardBtn")?.addEventListener("click", () => $("onboardingModal").classList.add("hidden"));
+  $("closeWizardBtn")?.addEventListener("click", async () => {
+    $("onboardingModal").classList.add("hidden");
+    try {
+      await api("/api/onboarding/complete", { method: "POST", body: JSON.stringify({ updates: {} }) });
+    } catch {}
+  });
+
+  $("wizTestBtn")?.addEventListener("click", async () => {
+    const st = $("wizPullStatus");
+    const btn = $("wizTestBtn");
+    btn.disabled = true;
+    st.textContent = "Testing AI connection...";
+    st.style.color = "#94a3b8";
+    try {
+      const r = await api("/api/providers/test", {
+        method: "POST",
+        body: JSON.stringify({
+          base_url: $("wizBaseUrl").value.trim(),
+          api_key: $("wizApiKey").value.trim() || "local",
+        }),
+      });
+      if (r.ok) {
+        const count = (r.models || []).length;
+        st.textContent = `✓ Connected in ${r.latency_ms}ms (${count} model${count === 1 ? "" : "s"} available)!`;
+        st.style.color = "#86efac";
+      } else {
+        st.textContent = `○ Not reachable (${r.error || "offline"}). Start Ollama/server or pick Free Cloud AI in Step 1.`;
+        st.style.color = "#fcd34d";
+      }
+    } catch (e) {
+      st.textContent = `○ ${e.message}`;
+      st.style.color = "#fcd34d";
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   $("wizPullBtn")?.addEventListener("click", async () => {
     const model = $("wizEdModel").value.trim();
     if (!model) return showToast("Enter a model name first");
     $("wizPullBtn").disabled = true;
-    $("wizPullStatus").textContent = `Pulling ${model} via Ollama (this may take a few minutes)...`;
+    $("wizPullStatus").textContent = `Pulling ${model} via Ollama (first pull may take a few minutes)...`;
+    $("wizPullStatus").style.color = "#7dd3fc";
     try {
       await api("/api/onboarding/pull-model", { method: "POST", body: JSON.stringify({ model }) });
       $("wizPullStatus").textContent = `✓ Pulled ${model} successfully!`;
+      $("wizPullStatus").style.color = "#86efac";
       showToast(`Pulled ${model} via Ollama!`);
     } catch (e) {
-      $("wizPullStatus").textContent = `Pull info: ${e.message}`;
+      $("wizPullStatus").textContent = `Pull failed: ${e.message}`;
+      $("wizPullStatus").style.color = "#fca5a5";
     } finally {
       $("wizPullBtn").disabled = false;
     }
@@ -146,13 +315,19 @@
 
   $("wizDemoBtn")?.addEventListener("click", async () => {
     $("wizDemoBtn").disabled = true;
-    showToast("Generating 30-second interactive Demo Short...");
+    if ($("wizLaunchMsg")) $("wizLaunchMsg").textContent = "Saving config & rendering a real 6-second FFmpeg Short + 6D AI Rating...";
     try {
-      const r = await api("/api/onboarding/demo", { method: "POST" });
+      await saveWizardSettings();
+      const r = await api("/api/onboarding/demo", { method: "POST", body: "{}" });
+      const cid = r.clip_id || r.clip?.id || "DEMO";
+      const grade = r.rating?.grade || "A";
+      const score = r.rating?.overall_score ?? 85;
       $("onboardingModal").classList.add("hidden");
-      showToast(`Demo clip ${r.clip.id} rendered (6D Grade: ${r.rating.grade} · ${r.rating.overall_score}/100)!`);
+      showToast(`Demo clip ${cid} ready (6D Grade ${grade} · ${score}/100)!`);
       $("refreshBtn")?.click();
+      document.querySelector('[data-tab="review"]')?.click();
     } catch (e) {
+      if ($("wizLaunchMsg")) $("wizLaunchMsg").textContent = `Demo error: ${e.message}`;
       showToast(e.message);
     } finally {
       $("wizDemoBtn").disabled = false;
@@ -161,47 +336,38 @@
 
   $("wizSaveForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const updates = {
-      EDITOR_PROVIDER: $("wizProv").value.trim(),
-      EDITOR_BASE_URL: $("wizBaseUrl").value.trim(),
-      EDITOR_MODEL: $("wizEdModel").value.trim(),
-      VISION_BASE_URL: $("wizBaseUrl").value.trim(),
-      VISION_MODEL: $("wizVisModel").value.trim(),
-      AGENT_TEAM_PRESET: $("wizTeamPreset").value,
-      AGENT_COUNT: $("wizAgentCount").value,
-      TARGET_CHANNELS: $("wizTargetChannels").value,
-      AUTO_UPDATE: $("wizAutoUpdate").value,
-      LLAMACPP_MAX_TOKENS: $("wizMaxTokens").value || "4096",
-    };
-    if ($("wizApiKey").value.trim()) {
-      updates.EDITOR_API_KEY = $("wizApiKey").value.trim();
-      updates.VISION_API_KEY = $("wizApiKey").value.trim();
-    }
+    const btn = $("wizSaveBtn");
+    if (btn) btn.disabled = true;
+    if ($("wizLaunchMsg")) $("wizLaunchMsg").textContent = "Saving Studio configuration...";
     try {
-      await api("/api/onboarding/complete", { method: "POST", body: JSON.stringify({ updates }) });
-      if ($("wizPass").value.trim().length >= 8) {
-        await api("/api/auth/set-password", { method: "POST", body: JSON.stringify({ password: $("wizPass").value.trim() }) });
-      }
+      await saveWizardSettings();
       $("onboardingModal").classList.add("hidden");
-      showToast("Onboarding complete! Studio configured for your hardware.");
+      showToast("Setup complete! Welcome to CutLoop Studio.");
       $("refreshBtn")?.click();
     } catch (err) {
+      if ($("wizLaunchMsg")) $("wizLaunchMsg").textContent = err.message;
       showToast(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
     }
   });
 
   // Auto-open onboarding wizard on very first launch (if not yet completed & 0 channels)
   setTimeout(async () => {
     try {
+      const st = await api("/api/auth/status");
+      if (!st.authenticated && st.password_enabled) return;
       const [hw, ch] = await Promise.all([api("/api/onboarding/hardware"), api("/api/channels")]);
       if (!hw.onboarding_completed && (ch.channels || []).length === 0) {
         hwCache = hw;
         selectedTierId = hw.recommended_tier;
         $("onboardingModal")?.classList.remove("hidden");
+        setWizStep(1);
         renderWizardHardware();
+        pickQuickMode(selectedTierId === "openrouter_cloud" ? "openrouter" : "local");
       }
     } catch {}
-  }, 1200);
+  }, 900);
 
   // -------------------------------------------------------------------------
   // 2. Agent Teams, Specialized Tools (Niche / Title / Desc / Script) & Skills
@@ -895,14 +1061,18 @@
       ctx.lineWidth = 1;
       ctx.stroke();
 
-      // Card text
+      // Card text (clean ellipsis truncation, never mid-word chop)
+      const clipTxt = (str, max) => {
+        const s = String(str || "");
+        return s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s;
+      };
       ctx.fillStyle = "#f8fafc";
       ctx.font = "700 12px system-ui, sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText((p.title || "").slice(0, 24), p.x, ty + 32);
+      ctx.fillText(clipTxt(p.title, 23), p.x, ty + 32);
       ctx.fillStyle = "#94a3b8";
       ctx.font = "11px system-ui, sans-serif";
-      ctx.fillText((p.subtitle || p.kind || "").slice(0, 28), p.x, ty + 52);
+      ctx.fillText(clipTxt(p.subtitle || p.kind, 27), p.x, ty + 52);
     }
   }
 

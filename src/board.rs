@@ -213,9 +213,11 @@ pub async fn analyze_graphs_and_recommend_titles(channel_slug: &str) -> Value {
                 .rev()
                 .take(3)
                 .map(|(v, s, id, old_t)| {
-                    let short_core: String = old_t.chars().take(42).collect();
-                    let rec = if old_t.to_lowercase().starts_with("why") || old_t.to_lowercase().starts_with("wait") {
-                        format!("Nobody Expected This: {short_core}…")
+                    let cleaned = old_t.trim_start_matches("Demo:").trim_start_matches("demo:").trim();
+                    let short_core: String = cleaned.chars().take(40).collect();
+                    let low = cleaned.to_lowercase();
+                    let rec = if low.starts_with("why ") || low.starts_with("wait ") || low.starts_with("how ") {
+                        format!("The Hidden Reason {short_core} (0:03 Twist)")
                     } else {
                         format!("Why {short_core} Actually Worked (0:03 Twist)")
                     };

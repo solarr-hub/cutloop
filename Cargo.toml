@@ -1,6 +1,6 @@
 [package]
 name = "cutloop"
-version = "1.3.1"
+version = "1.4.0"
 edition = "2024"
 license = "MIT"
 description = "Blazing-fast, 100% Rust, local-first multi-channel AI Video Studio with Obsidian-compatible Taste Vault, Reference Short Cloning, and DPO/LoRA self-learning."
@@ -71,6 +71,11 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 # Pure-Rust native WebSocket client for dedicated-profile Chrome CDP auto-scheduling
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
 futures-util = "0.3"
+
+# Real native OS desktop app window (WebView2 on Windows, WKWebView on macOS) — zero browser chrome!
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+tao = "0.30"
+wry = "0.47"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

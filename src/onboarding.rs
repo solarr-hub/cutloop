@@ -347,7 +347,7 @@ pub async fn run_interactive_demo() -> Result<Value, String> {
     }
 
     let clip_id = format!("DEMO-{}", uuid::Uuid::new_v4().simple().to_string()[..6].to_uppercase());
-    let title = "Demo: Why 1000HP Turbos Scream at Launch";
+    let title = "Why 1000HP Turbos Scream at Launch";
     let plan = default_plan("vod_clip", &prof, &demo_src.to_string_lossy(), title, "full_action");
     let out_dir = crate::config::exports_dir().join("demo-studio");
     let _ = std::fs::create_dir_all(&out_dir);
@@ -359,7 +359,7 @@ pub async fn run_interactive_demo() -> Result<Value, String> {
         channel_slug: "demo-studio".into(),
         pipeline: "vod_clip".into(),
         title: title.into(),
-        status: "ready".into(),
+        status: "pending".into(),
         version: 1,
         source_path: demo_src.to_string_lossy().to_string(),
         export_path: out_mp4.to_string_lossy().to_string(),

@@ -36,27 +36,33 @@
         </div>
       </div>
       <nav class="nav">
+        <div class="nav-group">Studio</div>
         <button class="nav-btn active" data-tab="overview">⚡ Overview</button>
         <button class="nav-btn" data-tab="channels">🎬 Channels &amp; Audio <span id="bChannels" class="badge">0</span></button>
         <button class="nav-btn" data-tab="harvester">🌾 VOD Harvester</button>
         <button class="nav-btn" data-tab="review">👁️ Clip Review <span id="bClips" class="badge">0</span></button>
         <button class="nav-btn" data-tab="vault">🧠 Taste Vault</button>
-        <button class="nav-btn" data-tab="agents">🤖 Agent Teams</button>
+        <div class="nav-group">AI Factory</div>
+        <button class="nav-btn" data-tab="agents">🤖 Swarm &amp; Agents</button>
         <button class="nav-btn" data-tab="board">📌 Red-Pin Board &amp; Advisor</button>
         <button class="nav-btn" data-tab="comfy">🎨 AI Gen &amp; 18 Niches</button>
+        <div class="nav-group">Auto-Post &amp; Growth</div>
         <button class="nav-btn" data-tab="automations">⚡ Workflows &amp; Power</button>
-        <button class="nav-btn" data-tab="social">📅 Auto-Post &amp; Stats</button>
+        <button class="nav-btn" data-tab="social">📅 Auto-Post, Buffer &amp; Stats</button>
         <button class="nav-btn" data-tab="training">🧬 DPO &amp; LoRA <span id="bDpo" class="badge">0</span></button>
-        <button class="nav-btn" data-tab="remote">📱 Remote &amp; Cloud</button>
-        <button class="nav-btn" data-tab="providers">⚙️ Providers</button>
+        <div class="nav-group">System</div>
+        <button class="nav-btn" data-tab="remote">📱 Phone Remote &amp; Cloud</button>
+        <button class="nav-btn" data-tab="providers">⚙️ Models &amp; Settings</button>
       </nav>
-      <div style="border-top:1px solid var(--border);padding-top:12px;display:flex;flex-direction:column;gap:8px;">
+      <div class="sidebar-foot">
         <div id="liveDot" class="sub mono"><span class="dot dot-off"></span> Live feed: connecting…</div>
         <div id="gpuPill" class="sub mono">GPU: checking...</div>
-        <button id="openWizardBtn" class="btn btn-sm btn-primary" type="button">✨ Setup Wizard</button>
-        <button id="helpBtn" class="btn btn-sm" type="button">⌨️ Shortcuts (?)</button>
+        <div style="display:grid;grid-template-columns:1fr auto;gap:6px;">
+          <button id="openWizardBtn" class="btn btn-sm btn-primary" type="button">✨ Setup Wizard</button>
+          <button id="helpBtn" class="btn btn-sm" type="button" title="Keyboard shortcuts (?)">?</button>
+        </div>
         <button id="logoutBtn" class="btn btn-sm hidden" type="button">🔒 Lock Studio</button>
-        <a class="donate-pill" href="https://github.com/sponsors/solarr-hub" target="_blank" rel="noopener">💚 100% Free Open-Source · Donate</a>
+        <a class="donate-pill" href="https://github.com/sponsors/solarr-hub" target="_blank" rel="noopener">💚 Free &amp; Open-Source · Donate</a>
       </div>
     </aside>
 
@@ -733,7 +739,7 @@
                 <h3 class="card-title">🚀 18 Researched Popular &amp; High-RPM Niche Presets</h3>
                 <div class="sub">Tier 1 High-RPM ($12–$40+) + Tier 2 Viral Scale Monsters + Automotive, Gaming, True Crime &amp; Engineering — 1-click creates the Channel Vault, Hook Formulas, ComfyUI Visual Style &amp; <code>SKILL.md</code>!</div>
               </div>
-              <input id="nicheFilterInput" class="input" style="width:220px;" placeholder="Filter niches (e.g. finance, car, crime)..." />
+              <input id="nicheFilterInput" class="input" style="width:270px;" placeholder="Filter niches (finance, car, crime…)" />
             </div>
             <div id="nichePresetsGrid" class="grid-3" style="gap:10px;"></div>
           </div>
@@ -846,10 +852,13 @@
 
             <div class="card">
               <div class="card-head"><h3 class="card-title">📅 Auto-Post Queue &amp; Audience Performance Loop</h3></div>
-              <form id="autoSchedForm" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-                <select id="asClip" style="flex:1;"></select>
-                <input id="asPerDay" class="input" type="number" min="1" max="24" value="2" style="width:80px;" title="Posts per day" />
-                <button class="btn btn-purple btn-sm" type="submit">🚀 Auto-Schedule All Platforms</button>
+              <form id="autoSchedForm" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
+                <select id="asClip" style="flex:1;min-width:180px;"></select>
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <label class="fl" for="asPerDay" style="margin:0;white-space:nowrap;">Posts/day</label>
+                  <input id="asPerDay" class="input" type="number" min="1" max="24" value="2" style="width:74px;" title="Posts per day" />
+                </div>
+                <button class="btn btn-purple btn-sm" type="submit" style="white-space:nowrap;">🚀 Auto-Schedule All Platforms</button>
               </form>
               <div id="pubSchedList" class="list" style="max-height:170px;margin-bottom:12px;"></div>
               <div class="sub" style="font-weight:700;margin-bottom:6px;">📊 Log Real Video Stats (Teaches AI Critic What Actually Goes Viral!)</div>
@@ -1107,56 +1116,129 @@
       </table>
     </div>
   </div>
-  <!-- GUIDED FIRST-RUN ONBOARDING WIZARD MODAL -->
+  <!-- GUIDED 3-STEP FIRST-RUN SETUP WIZARD MODAL -->
   <div id="onboardingModal" class="wizard-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="wizTitle">
     <div class="wizard-card">
-      <div class="card-head" style="margin-bottom:12px;">
+      <div class="card-head" style="margin-bottom:14px;">
         <div>
-          <h2 id="wizTitle" style="margin:0;">✨ CutLoop Hardware-Aware Setup Wizard</h2>
-          <div class="sub">100% Free &amp; Open-Source — Auto-tuned for your RAM, GPU/VRAM (incl. Tesla P40 &amp; 128 GB Servers), or OpenRouter Cloud.</div>
+          <h2 id="wizTitle" style="margin:0;font-size:20px;">✨ CutLoop Studio Setup</h2>
+          <div class="sub">Get running in 30 seconds — 100% free local AI on your hardware, or free cloud AI via OpenRouter.</div>
         </div>
-        <button id="closeWizardBtn" class="btn btn-sm" type="button">Skip for now</button>
+        <button id="closeWizardBtn" class="btn btn-sm" type="button">Skip Setup</button>
       </div>
-      <div id="wizHwBox" style="margin-bottom:14px;"></div>
-      <label class="fl">Step 1 · Pick Your Hardware Tier (Click any card — yours is highlighted!)</label>
-      <div id="wizTiers" class="grid-2" style="margin-bottom:14px;gap:8px;"></div>
+
+      <div class="wiz-stepper" id="wizStepper">
+        <button type="button" class="wiz-step-pill active" data-wiz-jump="1"><span>1</span> Hardware &amp; Mode</button>
+        <button type="button" class="wiz-step-pill" data-wiz-jump="2"><span>2</span> Connect &amp; Test AI</button>
+        <button type="button" class="wiz-step-pill" data-wiz-jump="3"><span>3</span> Launch Studio</button>
+      </div>
+
       <form id="wizSaveForm">
-        <div class="form-row">
-          <div><label class="fl">Provider (ollama / lmstudio / llamacpp / vllm / openrouter)</label><input id="wizProv" class="input" required /></div>
-          <div><label class="fl">OpenAI-Compatible Base URL</label><input id="wizBaseUrl" class="input" required /></div>
-        </div>
-        <div class="form-row">
-          <div><label class="fl">Editor Brain Model</label><input id="wizEdModel" class="input" required /></div>
-          <div><label class="fl">VL Eyes Model (Sees Video Frames)</label><input id="wizVisModel" class="input" required /></div>
-        </div>
-        <div class="form-row">
-          <div><label class="fl">API Key (Optional — only for OpenRouter / Paid Teacher)</label><input id="wizApiKey" class="input" type="password" placeholder="Leave blank for 100% free local" /></div>
-          <div><label class="fl">Max Tokens (llama.cpp / Advanced)</label><input id="wizMaxTokens" class="input" type="number" min="256" max="65536" value="4096" /></div>
-        </div>
-        <div class="form-row">
-          <div>
-            <label class="fl">Agent Team Preset</label>
-            <select id="wizTeamPreset">
-              <option value="solo_creator">Solo Creator (1-2 Agents)</option>
-              <option value="growth_squad">Growth Squad (5 Agents)</option>
-              <option value="media_factory">Media Factory (12-100+ Agents)</option>
-            </select>
+        <!-- STEP 1: HARDWARE & QUICK MODE -->
+        <div id="wizPane1" class="wiz-pane">
+          <div id="wizHwBox" style="margin-bottom:14px;"></div>
+          <label class="fl" style="margin-bottom:8px;">Choose How You Want to Run AI</label>
+          <div class="grid-3" style="margin-bottom:12px;gap:10px;">
+            <div class="mode-pick selected" data-quick-mode="local" id="wizModeLocal">
+              <div style="font-size:20px;margin-bottom:4px;">🖥️</div>
+              <strong>100% Free Local AI</strong>
+              <div class="sub" style="margin-top:4px;">Auto-tuned for your detected GPU/RAM (Ollama / llama.cpp · $0 forever).</div>
+            </div>
+            <div class="mode-pick" data-quick-mode="openrouter" id="wizModeCloud">
+              <div style="font-size:20px;margin-bottom:4px;">☁️</div>
+              <strong>Free Cloud (No GPU)</strong>
+              <div class="sub" style="margin-top:4px;">Uses OpenRouter free-tier models — runs smoothly on any laptop or weak PC.</div>
+            </div>
+            <div class="mode-pick" data-quick-mode="custom" id="wizModeCustom">
+              <div style="font-size:20px;margin-bottom:4px;">⚡</div>
+              <strong>All 8 Hardware Presets</strong>
+              <div class="sub" style="margin-top:4px;">Pick Tesla P40, Dual P40, 128 GB Server, RTX 4070/4090, or vLLM cluster.</div>
+            </div>
           </div>
-          <div><label class="fl">Agents</label><input id="wizAgentCount" class="input" type="number" min="1" max="256" value="5" /></div>
-          <div><label class="fl">Target Channels</label><input id="wizTargetChannels" class="input" type="number" min="1" max="500" value="5" /></div>
-        </div>
-        <div class="form-row">
-          <div><label class="fl">Optional Studio Password (Required for Phone Tunnel)</label><input id="wizPass" class="input" type="password" placeholder="Min 8 chars (optional)" /></div>
-          <div>
-            <label class="fl">Unattended Auto-Updates (Ideal for Servers)</label>
-            <select id="wizAutoUpdate"><option value="false">Notify Only (Desktop)</option><option value="true">Auto-Update When Idle (Server)</option></select>
+
+          <div id="wizTiersWrap" class="hidden" style="margin-bottom:12px;">
+            <label class="fl">Select Exact Hardware Profile</label>
+            <div id="wizTiers" class="grid-2" style="gap:8px;max-height:240px;overflow-y:auto;"></div>
+          </div>
+
+          <div class="wiz-actions">
+            <span id="wizStep1Summary" class="sub mono">Detecting best preset…</span>
+            <button id="wizNext1" class="btn btn-primary" type="button">Next: Connect AI →</button>
           </div>
         </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px;">
-          <button class="btn btn-primary" type="submit">🚀 Save &amp; Launch Studio</button>
-          <button id="wizPullBtn" class="btn btn-sm" type="button">⬇ Pull Editor Model via Ollama</button>
-          <button id="wizDemoBtn" class="btn btn-purple btn-sm" type="button">🎬 Try 30-Second Interactive Demo</button>
-          <span id="wizPullStatus" class="sub mono"></span>
+
+        <!-- STEP 2: AI CONNECTION, LIVE TEST & OPTIONAL PASSWORD -->
+        <div id="wizPane2" class="wiz-pane hidden">
+          <div class="form-row">
+            <div>
+              <label class="fl" for="wizProv">AI Provider</label>
+              <select id="wizProv">
+                <option value="ollama">Ollama (100% Free Local)</option>
+                <option value="llamacpp">llama.cpp Server (Tesla P40 / GGUF / CPU)</option>
+                <option value="lmstudio">LM Studio (Local)</option>
+                <option value="vllm">vLLM (Multi-GPU / LoRA)</option>
+                <option value="openrouter">OpenRouter (Free Cloud / No GPU)</option>
+                <option value="openai">Custom OpenAI-Compatible API</option>
+              </select>
+            </div>
+            <div><label class="fl" for="wizBaseUrl">API Base URL (/v1)</label><input id="wizBaseUrl" class="input" required /></div>
+          </div>
+          <div class="form-row">
+            <div><label class="fl" for="wizEdModel">Editor Brain Model</label><input id="wizEdModel" class="input" required /></div>
+            <div><label class="fl" for="wizVisModel">VL Eyes Model (Inspects Video Frames)</label><input id="wizVisModel" class="input" required /></div>
+          </div>
+          <div class="form-row">
+            <div><label class="fl" for="wizApiKey">API Key (Only needed for OpenRouter / Cloud)</label><input id="wizApiKey" class="input" type="password" placeholder="Leave blank for 100% free local" autocomplete="off" /></div>
+            <div><label class="fl" for="wizMaxTokens">Max Output Tokens</label><input id="wizMaxTokens" class="input" type="number" min="256" max="65536" value="4096" /></div>
+          </div>
+
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:10px 12px;border-radius:10px;background:rgba(15,23,42,0.7);border:1px solid var(--border);margin-bottom:12px;">
+            <button id="wizTestBtn" class="btn btn-sm btn-primary" type="button">🧪 Test AI Connection</button>
+            <button id="wizPullBtn" class="btn btn-sm" type="button">⬇ Pull Model via Ollama</button>
+            <span id="wizPullStatus" class="sub mono" style="flex:1;min-width:200px;">Click Test AI Connection to verify (you can also finish now and connect Ollama later).</span>
+          </div>
+
+          <div style="display:grid;grid-template-columns:2fr 1fr 1fr;gap:10px;margin-bottom:10px;align-items:end;">
+            <div>
+              <label class="fl" for="wizTeamPreset">Agent Team Size</label>
+              <select id="wizTeamPreset">
+                <option value="solo_creator">Solo Creator (1–2 Agents)</option>
+                <option value="growth_squad">Growth Squad (5 Agents)</option>
+                <option value="media_factory">Media Factory (12–100+ Agents)</option>
+              </select>
+            </div>
+            <div><label class="fl" for="wizAgentCount">Agents</label><input id="wizAgentCount" class="input" type="number" min="1" max="256" value="5" /></div>
+            <div><label class="fl" for="wizTargetChannels">Target Channels</label><input id="wizTargetChannels" class="input" type="number" min="1" max="500" value="5" /></div>
+          </div>
+          <div class="form-row">
+            <div>
+              <label class="fl" for="wizPass">Optional Studio Password (Needed for Phone Tunnel · Min 8 chars)</label>
+              <input id="wizPass" class="input" type="password" placeholder="Leave blank for open local desktop" autocomplete="new-password" />
+              <div id="wizPassHint" class="sub" style="margin-top:3px;"></div>
+            </div>
+            <div>
+              <label class="fl" for="wizAutoUpdate">Auto-Updates</label>
+              <select id="wizAutoUpdate"><option value="false">Notify Only (Desktop App)</option><option value="true">Auto-Update When Idle (Server)</option></select>
+            </div>
+          </div>
+
+          <div class="wiz-actions">
+            <button id="wizBack2" class="btn" type="button">← Back</button>
+            <button id="wizNext2" class="btn btn-primary" type="button">Next: Ready to Launch →</button>
+          </div>
+        </div>
+
+        <!-- STEP 3: LAUNCH & 30-SECOND DEMO -->
+        <div id="wizPane3" class="wiz-pane hidden">
+          <div id="wizFinalSummary" class="item" style="margin-bottom:14px;line-height:1.7;"></div>
+          <div id="wizLaunchMsg" class="sub mono" style="min-height:20px;margin-bottom:10px;color:#7dd3fc;"></div>
+          <div class="wiz-actions" style="justify-content:space-between;">
+            <button id="wizBack3" class="btn" type="button">← Back</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="wizDemoBtn" class="btn btn-purple" type="button">🎬 Save &amp; Render Instant Demo Short</button>
+              <button id="wizSaveBtn" class="btn btn-primary" type="submit">🚀 Save &amp; Enter Studio</button>
+            </div>
+          </div>
         </div>
       </form>
     </div>
