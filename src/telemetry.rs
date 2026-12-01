@@ -23,6 +23,7 @@ static SYS: LazyLock<Mutex<System>> = LazyLock::new(|| {
 });
 type Timed<T> = Option<(Instant, T)>;
 static GPU_CACHE: LazyLock<Mutex<Timed<Vec<Value>>>> = LazyLock::new(|| Mutex::new(None));
+static SNAPSHOT_CACHE: LazyLock<Mutex<Timed<Value>>> = LazyLock::new(|| Mutex::new(None));
 static STORAGE_CACHE: LazyLock<Mutex<Timed<Value>>> = LazyLock::new(|| Mutex::new(None));
 static MODEL_CACHE: LazyLock<tokio::sync::Mutex<Timed<Value>>> = LazyLock::new(|| tokio::sync::Mutex::new(None));
 
@@ -126,8 +127,15 @@ pub fn invalidate_storage_cache() {
     }
 }
 
-/// Fast, blocking snapshot (call from `spawn_blocking`).
+/// Fast, blocking snapshot (call from `spawn_blocking`). Cached 1 s to eliminate
+/// mutex contention when multiple dashboard tabs or API clients poll simultaneously.
 pub fn snapshot() -> Value {
+    if let Ok(g) = SNAPSHOT_CACHE.lock()
+        && let Some((t, v)) = g.as_ref()
+        && t.elapsed() < Duration::from_secs(1)
+    {
+        return v.clone();
+    }
     let mut sys = SYS.lock().unwrap_or_else(|p| p.into_inner());
     sys.refresh_cpu_usage();
     sys.refresh_memory();
@@ -140,7 +148,7 @@ pub fn snapshot() -> Value {
     let used = sys.used_memory() as f64;
     let la = System::load_average();
     let rss = pid.and_then(|p| sys.process(p)).map(|p| p.memory()).unwrap_or(0);
-    json!({
+    let snap = json!({
         "cpu": {
             "global_pct": r1(sys.global_cpu_usage() as f64),
             "cores": cores,
@@ -166,7 +174,11 @@ pub fn snapshot() -> Value {
             "backend": load_settings().queue_backend
         },
         "sse_clients": crate::events::subscriber_count()
-    })
+    });
+    if let Ok(mut g) = SNAPSHOT_CACHE.lock() {
+        *g = Some((Instant::now(), snap.clone()));
+    }
+    snap
 }
 
 fn ollama_root(base_url: &str) -> Option<String> {
@@ -174,18 +186,20 @@ fn ollama_root(base_url: &str) -> Option<String> {
     b.strip_suffix("/v1").map(String::from)
 }
 
-/// Endpoint health + loaded models (Ollama `/api/ps`, OpenAI `/models`). Cached 15 s.
+/// Endpoint health + loaded models (Ollama `/api/ps`, OpenAI `/models`).
+/// Single-flight cached for 15 s (holding the async mutex across refresh eliminates thundering herds),
+/// deduplicates identical endpoint URLs, and skips `/api/ps` when the base endpoint is unreachable.
 pub async fn model_health() -> Value {
+    let mut g = MODEL_CACHE.lock().await;
+    if let Some((t, v)) = g.as_ref()
+        && t.elapsed() < Duration::from_secs(15)
     {
-        let g = MODEL_CACHE.lock().await;
-        if let Some((t, v)) = g.as_ref()
-            && t.elapsed() < Duration::from_secs(15) {
-                return v.clone();
-            }
+        return v.clone();
     }
     let s = load_settings();
     let mut endpoints = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen_ps = HashSet::new();
+    let mut probed_urls: HashMap<String, Value> = HashMap::new();
     for (role, provider, url, key, model) in [
         ("editor", s.editor_provider.clone(), s.editor_base_url.clone(), s.editor_api_key.clone(), s.editor_model.clone()),
         ("vision", s.vision_provider.clone(), s.vision_base_url.clone(), s.vision_api_key.clone(), s.vision_model.clone()),
@@ -194,21 +208,30 @@ pub async fn model_health() -> Value {
         if url.is_empty() || (role == "stt" && matches!(s.stt_provider.as_str(), "none" | "whisper_cpp")) {
             continue;
         }
-        let probe = probe_endpoint(&url, &key).await;
+        let probe = if let Some(cached) = probed_urls.get(&url) {
+            cached.clone()
+        } else {
+            let p = probe_endpoint(&url, &key).await;
+            probed_urls.insert(url.clone(), p.clone());
+            p
+        };
+        let is_ok = probe["ok"].as_bool().unwrap_or(false);
         let mut loaded = Vec::new();
-        if let Some(root) = ollama_root(&url).filter(|_| provider == "ollama" && seen.insert(url.clone()))
-            && let Ok(c) = reqwest::Client::builder().timeout(Duration::from_secs(4)).build()
-                && let Ok(r) = c.get(format!("{root}/api/ps")).send().await {
-                    let v: Value = r.json().await.unwrap_or(json!({}));
-                    for m in v["models"].as_array().cloned().unwrap_or_default() {
-                        loaded.push(json!({
-                            "name": m["name"],
-                            "size_gb": r1(m["size"].as_f64().unwrap_or(0.0) / GIB),
-                            "vram_gb": r1(m["size_vram"].as_f64().unwrap_or(0.0) / GIB),
-                            "expires_at": m["expires_at"]
-                        }));
-                    }
-                }
+        if is_ok
+            && let Some(root) = ollama_root(&url).filter(|_| provider == "ollama" && seen_ps.insert(url.clone()))
+            && let Ok(c) = reqwest::Client::builder().connect_timeout(Duration::from_millis(800)).timeout(Duration::from_secs(2)).build()
+            && let Ok(r) = c.get(format!("{root}/api/ps")).send().await
+        {
+            let v: Value = r.json().await.unwrap_or(json!({}));
+            for m in v["models"].as_array().cloned().unwrap_or_default() {
+                loaded.push(json!({
+                    "name": m["name"],
+                    "size_gb": r1(m["size"].as_f64().unwrap_or(0.0) / GIB),
+                    "vram_gb": r1(m["size_vram"].as_f64().unwrap_or(0.0) / GIB),
+                    "expires_at": m["expires_at"]
+                }));
+            }
+        }
         endpoints.push(json!({
             "role": role,
             "provider": provider,
@@ -222,7 +245,7 @@ pub async fn model_health() -> Value {
         }));
     }
     let v = json!({"endpoints": endpoints, "checked_at": Utc::now().to_rfc3339()});
-    *MODEL_CACHE.lock().await = Some((Instant::now(), v.clone()));
+    *g = Some((Instant::now(), v.clone()));
     v
 }
 

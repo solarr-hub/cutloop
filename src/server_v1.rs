@@ -6,7 +6,7 @@
 //! * Distributed Worker Hub, Auto-LoRA Eval Gate, Cloud Sync (GDrive/OneDrive/Dropbox), Brain Packs
 //! * Remote Phone Access Outside Wi-Fi (Cloudflare Tunnel + Tailscale + SVG QR Code) & Desktop Controls
 
-use crate::{agents, auth, browser_publisher, cluster, config, db, nextgen, onboarding, production, publisher, remote, updater, workflows};
+use crate::{agents, auth, board, browser_publisher, cluster, comfy, config, db, nextgen, onboarding, production, publisher, remote, updater, workflows};
 use axum::extract::{Multipart, Path as AxPath, Query};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -1044,6 +1044,218 @@ async fn api_save_stream(Json(b): Json<SaveStreamReq>) -> Response {
     }
 }
 
+// ---------------------------------------------------------------------------
+// v1.2: Agent Message Board, Red-Pin Board, AI Graph Advisor, ComfyUI & 18 Niche Presets
+// ---------------------------------------------------------------------------
+
+async fn api_board_get(Query(q): Query<ChannelFilter>) -> Response {
+    let ch = if q.channel.is_empty() { None } else { Some(q.channel.as_str()) };
+    ok(board::get_board_snapshot(ch))
+}
+
+#[derive(Deserialize)]
+struct BoardMsgReq {
+    #[serde(default)]
+    channel_slug: String,
+    #[serde(default = "default_human")]
+    author_role: String,
+    body: String,
+    #[serde(default)]
+    pin_id: String,
+}
+fn default_human() -> String {
+    "human".into()
+}
+
+async fn api_board_post_msg(Json(b): Json<BoardMsgReq>) -> Response {
+    if b.body.trim().is_empty() {
+        return bad("Message body cannot be empty");
+    }
+    ok(board::post_and_dispatch(&b.channel_slug, &b.author_role, &b.body, &b.pin_id).await)
+}
+
+#[derive(Deserialize)]
+struct BoardPinReq {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    channel_slug: String,
+    #[serde(default = "default_note_kind")]
+    kind: String,
+    title: String,
+    #[serde(default)]
+    subtitle: String,
+    #[serde(default = "default_px")]
+    x: f64,
+    #[serde(default = "default_py")]
+    y: f64,
+    #[serde(default = "default_red")]
+    color: String,
+}
+fn default_note_kind() -> String {
+    "note".into()
+}
+fn default_px() -> f64 {
+    240.0
+}
+fn default_py() -> f64 {
+    180.0
+}
+fn default_red() -> String {
+    "#ef4444".into()
+}
+
+async fn api_board_add_pin(Json(b): Json<BoardPinReq>) -> Response {
+    if b.title.trim().is_empty() {
+        return bad("Pin title required");
+    }
+    let pin = db::upsert_board_pin(&b.id, &b.channel_slug, &b.kind, &b.title, &b.subtitle, b.x, b.y, &b.color, "", &json!({}));
+    ok(json!({"ok": true, "pin": pin}))
+}
+
+#[derive(Deserialize)]
+struct MovePinReq {
+    x: f64,
+    y: f64,
+}
+
+async fn api_board_move_pin(AxPath(id): AxPath<String>, Json(b): Json<MovePinReq>) -> Response {
+    ok(json!({"ok": db::move_board_pin(&id, b.x.clamp(20.0, 2000.0), b.y.clamp(20.0, 1400.0))}))
+}
+
+async fn api_board_del_pin(AxPath(id): AxPath<String>) -> Response {
+    ok(json!({"ok": db::delete_board_pin(&id)}))
+}
+
+#[derive(Deserialize)]
+struct BoardEdgeReq {
+    from_pin_id: String,
+    to_pin_id: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default = "default_red")]
+    color: String,
+}
+
+async fn api_board_add_edge(Json(b): Json<BoardEdgeReq>) -> Response {
+    if b.from_pin_id.is_empty() || b.to_pin_id.is_empty() || b.from_pin_id == b.to_pin_id {
+        return bad("Pick two distinct pins to connect with red string");
+    }
+    ok(json!({"ok": true, "edge": db::add_board_edge(&b.from_pin_id, &b.to_pin_id, &b.label, &b.color)}))
+}
+
+async fn api_board_del_edge(AxPath(id): AxPath<String>) -> Response {
+    ok(json!({"ok": db::delete_board_edge(&id)}))
+}
+
+async fn api_board_sync(Query(q): Query<ChannelFilter>) -> Response {
+    let ch = if q.channel.is_empty() { None } else { Some(q.channel.as_str()) };
+    ok(board::auto_populate_red_pin_board(ch))
+}
+
+#[derive(Deserialize, Default)]
+struct AdvisorReq {
+    #[serde(default)]
+    channel_slug: String,
+}
+
+async fn api_advisor_analyze(body: Option<Json<AdvisorReq>>) -> Response {
+    let ch = body.map(|b| b.0.channel_slug).unwrap_or_default();
+    ok(board::analyze_graphs_and_recommend_titles(&ch).await)
+}
+
+#[derive(Deserialize)]
+struct AdvisorApplyReq {
+    advice_id: String,
+    #[serde(default)]
+    channel_slug: String,
+    formulas: Vec<String>,
+}
+
+async fn api_advisor_apply(Json(b): Json<AdvisorApplyReq>) -> Response {
+    ok(board::apply_graph_advice(&b.advice_id, &b.channel_slug, &b.formulas))
+}
+
+async fn api_comfy_status() -> Response {
+    ok(comfy::comfy_status().await)
+}
+
+#[derive(Deserialize)]
+struct ComfyGenReq {
+    #[serde(default)]
+    channel_slug: String,
+    #[serde(default = "default_img_kind")]
+    kind: String,
+    #[serde(default = "default_flux")]
+    preset_id: String,
+    prompt: String,
+    #[serde(default)]
+    negative_prompt: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    custom_workflow: Option<Value>,
+    #[serde(default = "default_cw")]
+    width: u32,
+    #[serde(default = "default_ch_h")]
+    height: u32,
+    #[serde(default = "default_csteps")]
+    steps: u32,
+}
+fn default_img_kind() -> String {
+    "image".into()
+}
+fn default_flux() -> String {
+    "flux_realistic_img".into()
+}
+fn default_cw() -> u32 {
+    768
+}
+fn default_ch_h() -> u32 {
+    1344
+}
+fn default_csteps() -> u32 {
+    8
+}
+
+async fn api_comfy_generate(Json(b): Json<ComfyGenReq>) -> Response {
+    match comfy::generate_media(
+        &b.channel_slug,
+        &b.kind,
+        &b.preset_id,
+        &b.prompt,
+        &b.negative_prompt,
+        b.model.as_deref(),
+        b.custom_workflow.as_ref(),
+        b.width.clamp(256, 2048),
+        b.height.clamp(256, 2048),
+        b.steps.clamp(1, 60),
+    )
+    .await
+    {
+        Ok(v) => ok(v),
+        Err(e) => bad(e),
+    }
+}
+
+async fn api_niche_presets() -> Response {
+    ok(json!({"presets": comfy::all_niche_presets()}))
+}
+
+#[derive(Deserialize)]
+struct InstallNicheReq {
+    preset_id: String,
+    #[serde(default)]
+    custom_slug: Option<String>,
+}
+
+async fn api_install_niche_preset(Json(b): Json<InstallNicheReq>) -> Response {
+    match comfy::install_niche_preset(&b.preset_id, b.custom_slug.as_deref()) {
+        Ok(v) => ok(v),
+        Err(e) => bad(e),
+    }
+}
+
 pub fn v1_routes() -> Router {
     Router::new()
         .route("/sw.js", get(service_worker_js))
@@ -1117,4 +1329,18 @@ pub fn v1_routes() -> Router {
         .route("/api/voices", get(api_list_voices).post(api_save_voice))
         .route("/api/benchmark/run", get(api_list_benchmarks).post(api_run_benchmark))
         .route("/api/streams", get(api_list_streams).post(api_save_stream))
+        // v1.2: Agent Message Board, Red-Pin Evidence Board, AI Graph Advisor, ComfyUI & 18 Niche Presets
+        .route("/api/board", get(api_board_get))
+        .route("/api/board/messages", post(api_board_post_msg))
+        .route("/api/board/pins", post(api_board_add_pin))
+        .route("/api/board/pins/{id}", put(api_board_move_pin).delete(api_board_del_pin))
+        .route("/api/board/edges", post(api_board_add_edge))
+        .route("/api/board/edges/{id}", delete(api_board_del_edge))
+        .route("/api/board/sync", post(api_board_sync))
+        .route("/api/advisor/analyze", post(api_advisor_analyze))
+        .route("/api/advisor/apply", post(api_advisor_apply))
+        .route("/api/comfy/status", get(api_comfy_status))
+        .route("/api/comfy/generate", post(api_comfy_generate))
+        .route("/api/niche-presets", get(api_niche_presets))
+        .route("/api/niche-presets/install", post(api_install_niche_preset))
 }

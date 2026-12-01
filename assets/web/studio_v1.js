@@ -28,6 +28,8 @@
   // Wire new v1.0 tabs cleanly alongside existing tabs
   const EXTRA_TITLES = {
     agents: "Agent Teams, Skills & Content Tools",
+    board: "Detective Red-Pin Board, Agent Chat & AI Graph Advisor",
+    comfy: "ComfyUI Realistic AI Image/Video Studio & 18 Niche Presets",
     automations: "Durable Workflows, Chrome Scheduler & Power Tools",
     social: "Unlimited Auto-Post & Max Stat Tracking",
     remote: "Remote Phone Access, Cloud Sync & Packs",
@@ -39,6 +41,8 @@
         const pt = $("pageTitle");
         if (pt) pt.textContent = EXTRA_TITLES[tab];
         if (tab === "agents") loadAgentsTab();
+        if (tab === "board") loadBoardTab();
+        if (tab === "comfy") loadComfyTab();
         if (tab === "automations") loadAutomationsTab();
         if (tab === "social") loadSocialTab();
         if (tab === "remote") loadRemoteTab();
@@ -776,6 +780,343 @@
     const r = await api("/api/comments/draft", { method: "POST", body: JSON.stringify({ channel_slug: ch, comments: [$("commSample").value] }) });
     $("powerToolOut").textContent = JSON.stringify(r, null, 2);
     showToast("Drafted witty reply + next Short ideas!");
+  });
+
+  // -------------------------------------------------------------------------
+  // 7. Detective Red-Pin Board, Shared Agent Message Board & AI Graph Advisor
+  // -------------------------------------------------------------------------
+  let boardState = { pins: [], edges: [], messages: [], advice_history: [] };
+  let draggingPin = null;
+  let linkMode = false;
+  let linkFromPin = null;
+  let latestAdvice = null;
+
+  async function loadBoardTab() {
+    try {
+      boardState = await api("/api/board");
+      renderBoardMessages();
+      drawRedPinBoard();
+      if ((boardState.advice_history || []).length > 0) {
+        latestAdvice = boardState.advice_history[0];
+        renderAdvisorCard(latestAdvice.diagnosis, latestAdvice.id);
+      }
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  function renderBoardMessages() {
+    const feed = $("boardMsgFeed");
+    if (!feed) return;
+    feed.innerHTML = (boardState.messages || [])
+      .map((m) => `
+        <div class="item">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <strong style="color:${m.author_role === "human" ? "#38bdf8" : "#f472b6"};">@${esc(m.author_role)}</strong>
+            <span class="sub mono">${new Date((m.created_at || 0) * 1000).toLocaleTimeString()}</span>
+          </div>
+          <div style="white-space:pre-wrap;margin-top:4px;font-size:13px;">${esc(m.body)}</div>
+        </div>
+      `)
+      .join("") || `<div class="sub">No messages yet.</div>`;
+  }
+
+  function drawRedPinBoard() {
+    const canvas = $("redPinCanvas");
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    const W = canvas.width, H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
+
+    const pinMap = new Map();
+    for (const p of boardState.pins || []) pinMap.set(p.id, p);
+
+    // Draw crimson taut/curved detective yarn strings between connected pins!
+    for (const e of boardState.edges || []) {
+      const a = pinMap.get(e.from_pin_id);
+      const b = pinMap.get(e.to_pin_id);
+      if (!a || !b) continue;
+      const mx = (a.x + b.x) / 2;
+      const my = (a.y + b.y) / 2 + 18;
+      ctx.save();
+      ctx.shadowColor = "rgba(239, 68, 68, 0.75)";
+      ctx.shadowBlur = 10;
+      ctx.strokeStyle = e.color || "#ef4444";
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y - 24);
+      ctx.quadraticCurveTo(mx, my, b.x, b.y - 24);
+      ctx.stroke();
+      ctx.restore();
+      if (e.label) {
+        ctx.font = "600 11px system-ui, sans-serif";
+        const tw = ctx.measureText(e.label).width + 12;
+        ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
+        ctx.fillRect(mx - tw / 2, my - 10, tw, 18);
+        ctx.strokeStyle = "rgba(239, 68, 68, 0.65)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(mx - tw / 2, my - 10, tw, 18);
+        ctx.fillStyle = "#fecaca";
+        ctx.textAlign = "center";
+        ctx.fillText(e.label, mx, my + 3);
+      }
+    }
+
+    // Draw pinned evidence cards with shiny 3D red pushpins on top!
+    for (const p of boardState.pins || []) {
+      const cw = 184, ch = 74;
+      const lx = p.x - cw / 2, ty = p.y - ch / 2;
+      ctx.save();
+      ctx.fillStyle = linkFromPin === p.id ? "rgba(127, 29, 29, 0.92)" : "rgba(13, 20, 36, 0.94)";
+      ctx.strokeStyle = linkFromPin === p.id ? "#f87171" : (p.color || "rgba(148,163,184,0.35)");
+      ctx.lineWidth = linkFromPin === p.id ? 2.5 : 1.4;
+      ctx.shadowColor = "rgba(0,0,0,0.6)";
+      ctx.shadowBlur = 14;
+      ctx.beginPath();
+      ctx.roundRect(lx, ty, cw, ch, 10);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+
+      // Shiny 3D Red Pushpin at top-center
+      const px = p.x, py = ty + 4;
+      const grad = ctx.createRadialGradient(px - 2, py - 2, 1, px, py, 9);
+      grad.addColorStop(0, "#fecaca");
+      grad.addColorStop(0.35, "#ef4444");
+      grad.addColorStop(1, "#7f1d1d");
+      ctx.beginPath();
+      ctx.arc(px, py, 8, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.strokeStyle = "#450a0a";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      // Card text
+      ctx.fillStyle = "#f8fafc";
+      ctx.font = "700 12px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText((p.title || "").slice(0, 24), p.x, ty + 32);
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "11px system-ui, sans-serif";
+      ctx.fillText((p.subtitle || p.kind || "").slice(0, 28), p.x, ty + 52);
+    }
+  }
+
+  function canvasCoords(canvas, ev) {
+    const r = canvas.getBoundingClientRect();
+    return { x: ((ev.clientX - r.left) / r.width) * canvas.width, y: ((ev.clientY - r.top) / r.height) * canvas.height };
+  }
+
+  function pinAt(pt) {
+    return (boardState.pins || []).slice().reverse().find((p) => Math.abs(pt.x - p.x) <= 92 && Math.abs(pt.y - p.y) <= 38);
+  }
+
+  const rpCanvas = $("redPinCanvas");
+  if (rpCanvas) {
+    rpCanvas.addEventListener("mousedown", async (ev) => {
+      const pt = canvasCoords(rpCanvas, ev);
+      const hit = pinAt(pt);
+      if (!hit) return;
+      if (linkMode) {
+        if (!linkFromPin) {
+          linkFromPin = hit.id;
+          drawRedPinBoard();
+          showToast(`Selected "${hit.title}" — now click the second pin to tie a red string!`);
+        } else if (linkFromPin !== hit.id) {
+          const label = prompt("Red string label (e.g. 'drives CTR', 'caused dip'):", "linked") ?? "linked";
+          await api("/api/board/edges", { method: "POST", body: JSON.stringify({ from_pin_id: linkFromPin, to_pin_id: hit.id, label, color: "#ef4444" }) });
+          linkFromPin = null;
+          loadBoardTab();
+          showToast("Tied red string between pins!");
+        }
+        return;
+      }
+      draggingPin = hit;
+    });
+    rpCanvas.addEventListener("mousemove", (ev) => {
+      if (!draggingPin) return;
+      const pt = canvasCoords(rpCanvas, ev);
+      draggingPin.x = Math.max(96, Math.min(rpCanvas.width - 96, pt.x));
+      draggingPin.y = Math.max(44, Math.min(rpCanvas.height - 44, pt.y));
+      drawRedPinBoard();
+    });
+    window.addEventListener("mouseup", async () => {
+      if (!draggingPin) return;
+      const p = draggingPin;
+      draggingPin = null;
+      await api(`/api/board/pins/${encodeURIComponent(p.id)}`, { method: "PUT", body: JSON.stringify({ x: p.x, y: p.y }) }).catch(() => {});
+    });
+  }
+
+  $("btnBoardLinkMode")?.addEventListener("click", () => {
+    linkMode = !linkMode;
+    linkFromPin = null;
+    $("btnBoardLinkMode").textContent = linkMode ? "🧵 Connect Red String: ON (Click 2 pins)" : "🧵 Connect Red String: OFF";
+    drawRedPinBoard();
+  });
+
+  $("addPinForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const kind = $("pinKind").value;
+    const colorMap = { insight: "#ef4444", title: "#f59e0b", graph: "#38bdf8", vault: "#10b981" };
+    await api("/api/board/pins", {
+      method: "POST",
+      body: JSON.stringify({
+        title: $("pinTitle").value,
+        subtitle: $("pinSub").value,
+        kind,
+        color: colorMap[kind] || "#ef4444",
+        x: 150 + Math.random() * 620,
+        y: 80 + Math.random() * 290,
+      }),
+    });
+    $("pinTitle").value = ""; $("pinSub").value = "";
+    showToast("Pinned to Red-Pin Board!");
+    loadBoardTab();
+  });
+
+  $("boardMsgForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const body = $("boardMsgInput").value.trim();
+    if (!body) return;
+    $("boardMsgInput").value = "";
+    const ch = $("impChannel")?.value || "";
+    const r = await api("/api/board/messages", { method: "POST", body: JSON.stringify({ channel_slug: ch, author_role: "human", body }) });
+    showToast((r.replies || []).length ? `Posted & ${(r.replies || []).length} agent(s) replied!` : "Posted to Agent Message Board");
+    loadBoardTab();
+  });
+
+  $("btnBoardSync")?.addEventListener("click", async () => {
+    const r = await api("/api/board/sync", { method: "POST" });
+    showToast(`Auto-synced ${r.pins_synced} clip pin(s) onto the Red-Pin Board!`);
+    loadBoardTab();
+  });
+
+  function renderAdvisorCard(diag, adviceId) {
+    if (!diag) return;
+    const box = $("advisorOut");
+    if (!box) return;
+    const changes = diag.title_changes || [];
+    const formulas = diag.new_title_formulas || [];
+    box.innerHTML = `
+      <div class="item"><strong>📊 ${esc(diag.headline || "Analysis Ready")}</strong></div>
+      ${(diag.graph_findings || []).map((f) => `<div class="item sub">• ${esc(f)}</div>`).join("")}
+      ${changes.map((c) => `<div class="item"><div class="sub">Old: <del>${esc(c.old_title)}</del></div><div><strong>New: ${esc(c.recommended_title)}</strong></div><div class="sub">${esc(c.why)}</div></div>`).join("")}
+      ${formulas.length ? `<div class="item"><strong>Winning Title Formulas:</strong><div class="sub">${formulas.map((f) => `• ${esc(f)}`).join("<br>")}</div></div>` : ""}
+    `;
+    const btn = $("btnApplyAdvice");
+    if (btn && formulas.length) {
+      btn.classList.remove("hidden");
+      btn.onclick = async () => {
+        await api("/api/advisor/apply", { method: "POST", body: JSON.stringify({ advice_id: adviceId || "", channel_slug: $("impChannel")?.value || "", formulas }) });
+        showToast("Applied graph-backed title formulas to Taste Vault & Title Maker!");
+      };
+    }
+  }
+
+  $("btnBoardAnalyze")?.addEventListener("click", async () => {
+    $("advisorOut").innerHTML = `<div class="sub">AI Graph Advisor is inspecting your Views, Stayed-to-Watch %, AVD & titles...</div>`;
+    try {
+      const r = await api("/api/advisor/analyze", { method: "POST", body: JSON.stringify({ channel_slug: $("impChannel")?.value || "" }) });
+      latestAdvice = r.advice;
+      renderAdvisorCard(r.diagnosis, r.advice?.id);
+      showToast("AI Graph Diagnosis complete & pinned to Red-Pin Board!");
+      loadBoardTab();
+    } catch (e) {
+      showToast(e.message);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // 8. ComfyUI Realistic AI Image/Video Generator & 18 Researched Niche Presets
+  // -------------------------------------------------------------------------
+  let cachedNiches = [];
+
+  async function loadComfyTab() {
+    try {
+      const [st, np] = await Promise.all([api("/api/comfy/status"), api("/api/niche-presets")]);
+      if ($("comfyStatusTag")) {
+        $("comfyStatusTag").textContent = st.online ? `✓ ComfyUI Online (${st.base_url})` : `○ ComfyUI Offline (${st.base_url})`;
+        $("comfyStatusTag").className = `tag ${st.online ? "tag-green" : ""}`;
+      }
+      $("comfyMediaList").innerHTML = (st.recent_media || [])
+        .map((m) => `<div class="item"><strong>${esc(m.kind.toUpperCase())}</strong> · <span class="tag">${esc(m.engine)}</span><div class="sub">${esc((m.prompt || "").slice(0, 120))}</div><div class="sub mono">${esc(m.file_path)}</div></div>`)
+        .join("") || `<div class="sub">No AI images or videos generated yet. Start ComfyUI on port 8188 (or set OpenAI Image URL in Providers) and generate your first realistic asset!</div>`;
+      cachedNiches = np.presets || [];
+      renderNichePresets("");
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  function renderNichePresets(filter) {
+    const q = filter.trim().toLowerCase();
+    const list = cachedNiches.filter((n) => !q || `${n.name} ${n.tier} ${n.visual_style}`.toLowerCase().includes(q));
+    $("nichePresetsGrid").innerHTML = list
+      .map((n) => `
+        <div class="niche-card">
+          <div style="display:flex;justify-content:space-between;align-items:start;gap:6px;margin-bottom:4px;">
+            <strong>${esc(n.name)}</strong>
+            <span class="tag tag-sky">${esc(n.cadence)}</span>
+          </div>
+          <div class="sub" style="color:#a7f3d0;margin-bottom:4px;">${esc(n.tier)}</div>
+          <div class="sub" style="margin-bottom:8px;">Hook: "${esc((n.hooks || [])[0] || "")}"</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-primary btn-sm" data-install-niche="${esc(n.id)}" type="button">🚀 Launch Channel</button>
+            <button class="btn btn-sm" data-prompt-niche="${esc(n.id)}" type="button">🎨 Use Visual Style</button>
+          </div>
+        </div>
+      `)
+      .join("");
+    $("nichePresetsGrid").querySelectorAll("[data-install-niche]").forEach((b) =>
+      b.addEventListener("click", async () => {
+        const id = b.dataset.installNiche;
+        await api("/api/niche-presets/install", { method: "POST", body: JSON.stringify({ preset_id: id }) });
+        showToast(`Created "${id}" channel + SKILL.md playbook!`);
+        $("refreshBtn")?.click();
+      })
+    );
+    $("nichePresetsGrid").querySelectorAll("[data-prompt-niche]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const n = cachedNiches.find((x) => x.id === b.dataset.promptNiche);
+        if (n && $("cgPrompt")) {
+          $("cgPrompt").value = n.visual_style;
+          showToast(`Loaded "${n.name}" ComfyUI realistic visual style!`);
+        }
+      })
+    );
+  }
+  $("nicheFilterInput")?.addEventListener("input", (e) => renderNichePresets(e.target.value));
+
+  $("comfyGenForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("btnComfyGen").disabled = true;
+    $("comfyResultBox").textContent = "Submitting job to ComfyUI...";
+    try {
+      const kind = $("cgKind").value;
+      const r = await api("/api/comfy/generate", {
+        method: "POST",
+        body: JSON.stringify({
+          channel_slug: $("impChannel")?.value || "",
+          kind,
+          preset_id: $("cgPreset").value,
+          prompt: $("cgPrompt").value,
+          model: $("cgModel").value.trim() || null,
+          width: kind === "video" ? 512 : 768,
+          height: kind === "video" ? 768 : 1344,
+          steps: Number($("cgSteps").value) || 8,
+        }),
+      });
+      $("comfyResultBox").textContent = `✓ Saved to ${r.media.file_path}`;
+      showToast("Generated realistic AI media straight into B-Roll library!");
+      loadComfyTab();
+    } catch (err) {
+      $("comfyResultBox").textContent = err.message;
+      showToast(err.message);
+    } finally {
+      $("btnComfyGen").disabled = false;
+    }
   });
 
   // Extra quick presets for Tesla P40 (llama.cpp) and OpenRouter (No GPU)

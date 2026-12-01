@@ -53,7 +53,7 @@ fn short_id() -> String {
 type Migration = fn(&Connection) -> rusqlite::Result<()>;
 
 /// Ordered schema migrations. Index + 1 == schema version. Never edit a shipped migration.
-const MIGRATIONS: &[Migration] = &[m1_base_schema, m2_jobs_versions_indexes, m3_vods_publishing, m4_v1_agents_social_studio, m5_workflows_browser_v11];
+const MIGRATIONS: &[Migration] = &[m1_base_schema, m2_jobs_versions_indexes, m3_vods_publishing, m4_v1_agents_social_studio, m5_workflows_browser_v11, m6_board_comfy_advisor];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -427,6 +427,70 @@ fn m5_workflows_browser_v11(c: &Connection) -> rusqlite::Result<()> {
              chat_threshold INTEGER NOT NULL DEFAULT 15,
              status TEXT NOT NULL DEFAULT 'idle',
              last_clip_at REAL NOT NULL DEFAULT 0,
+             created_at REAL NOT NULL
+         );",
+    )
+}
+
+fn m6_board_comfy_advisor(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS board_messages (
+             id TEXT PRIMARY KEY,
+             channel_slug TEXT NOT NULL DEFAULT '',
+             author_role TEXT NOT NULL,
+             mentions_json TEXT NOT NULL DEFAULT '[]',
+             body TEXT NOT NULL,
+             pin_id TEXT NOT NULL DEFAULT '',
+             created_at REAL NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_board_msg_time ON board_messages(created_at DESC);
+
+         CREATE TABLE IF NOT EXISTS board_pins (
+             id TEXT PRIMARY KEY,
+             channel_slug TEXT NOT NULL DEFAULT '',
+             kind TEXT NOT NULL DEFAULT 'note',
+             title TEXT NOT NULL,
+             subtitle TEXT NOT NULL DEFAULT '',
+             x REAL NOT NULL DEFAULT 180,
+             y REAL NOT NULL DEFAULT 140,
+             color TEXT NOT NULL DEFAULT '#ef4444',
+             ref_id TEXT NOT NULL DEFAULT '',
+             metadata_json TEXT NOT NULL DEFAULT '{}',
+             created_at REAL NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS board_edges (
+             id TEXT PRIMARY KEY,
+             from_pin_id TEXT NOT NULL,
+             to_pin_id TEXT NOT NULL,
+             label TEXT NOT NULL DEFAULT '',
+             color TEXT NOT NULL DEFAULT '#ef4444',
+             created_at REAL NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS generated_media (
+             id TEXT PRIMARY KEY,
+             channel_slug TEXT NOT NULL DEFAULT '',
+             kind TEXT NOT NULL,
+             engine TEXT NOT NULL,
+             model TEXT NOT NULL,
+             prompt TEXT NOT NULL,
+             negative_prompt TEXT NOT NULL DEFAULT '',
+             file_path TEXT NOT NULL DEFAULT '',
+             width INTEGER NOT NULL DEFAULT 1080,
+             height INTEGER NOT NULL DEFAULT 1920,
+             duration_sec REAL NOT NULL DEFAULT 0,
+             status TEXT NOT NULL DEFAULT 'done',
+             workflow_id TEXT NOT NULL DEFAULT '',
+             created_at REAL NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS graph_advice_runs (
+             id TEXT PRIMARY KEY,
+             channel_slug TEXT NOT NULL DEFAULT '',
+             diagnosis_json TEXT NOT NULL DEFAULT '{}',
+             title_changes_json TEXT NOT NULL DEFAULT '[]',
+             applied INTEGER NOT NULL DEFAULT 0,
              created_at REAL NOT NULL
          );",
     )
@@ -2027,6 +2091,206 @@ pub fn list_stream_monitors() -> Vec<Value> {
             .map(|rows| rows.flatten().collect())
         })
         .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// v1.2 Helpers: Agent Message Board, Red-Pin Board, ComfyUI Media & Graph Advisor
+// ---------------------------------------------------------------------------
+
+pub fn post_board_message(channel_slug: &str, author_role: &str, mentions: &[String], body: &str, pin_id: &str) -> Value {
+    let id = short_id();
+    let now = now_f64();
+    let m_json = serde_json::to_string(mentions).unwrap_or_else(|_| "[]".into());
+    let _ = conn().execute(
+        "INSERT INTO board_messages (id,channel_slug,author_role,mentions_json,body,pin_id,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![id, channel_slug, author_role, m_json, body, pin_id, now],
+    );
+    index_memory_fts("board_msg", channel_slug, &id, author_role, body);
+    json!({"id": id, "channel_slug": channel_slug, "author_role": author_role, "mentions": mentions, "body": body, "pin_id": pin_id, "created_at": now})
+}
+
+pub fn list_board_messages(channel_slug: Option<&str>, limit: usize) -> Vec<Value> {
+    let c = conn();
+    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "channel_slug": r.get::<_, String>(1)?,
+            "author_role": r.get::<_, String>(2)?,
+            "mentions": pj(&r.get::<_, String>(3)?),
+            "body": r.get::<_, String>(4)?,
+            "pin_id": r.get::<_, String>(5)?,
+            "created_at": r.get::<_, f64>(6)?
+        }))
+    };
+    match channel_slug {
+        Some(ch) if !ch.is_empty() => c
+            .prepare("SELECT id,channel_slug,author_role,mentions_json,body,pin_id,created_at FROM board_messages WHERE channel_slug=?1 OR channel_slug='' ORDER BY created_at DESC LIMIT ?2")
+            .and_then(|mut s| s.query_map(params![ch, limit as i64], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+        _ => c
+            .prepare("SELECT id,channel_slug,author_role,mentions_json,body,pin_id,created_at FROM board_messages ORDER BY created_at DESC LIMIT ?1")
+            .and_then(|mut s| s.query_map(params![limit as i64], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_board_pin(id: &str, channel_slug: &str, kind: &str, title: &str, subtitle: &str, x: f64, y: f64, color: &str, ref_id: &str, metadata: &Value) -> Value {
+    let id = if id.is_empty() { short_id() } else { id.to_string() };
+    let now = now_f64();
+    let _ = conn().execute(
+        "INSERT INTO board_pins (id,channel_slug,kind,title,subtitle,x,y,color,ref_id,metadata_json,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+         ON CONFLICT(id) DO UPDATE SET title=excluded.title, subtitle=excluded.subtitle, x=excluded.x, y=excluded.y, color=excluded.color, metadata_json=excluded.metadata_json",
+        params![id, channel_slug, kind, title, subtitle, x, y, color, ref_id, metadata.to_string(), now],
+    );
+    json!({"id": id, "channel_slug": channel_slug, "kind": kind, "title": title, "subtitle": subtitle, "x": x, "y": y, "color": color, "ref_id": ref_id, "metadata": metadata, "created_at": now})
+}
+
+pub fn move_board_pin(id: &str, x: f64, y: f64) -> bool {
+    conn().execute("UPDATE board_pins SET x=?2, y=?3 WHERE id=?1", params![id, x, y]).map(|n| n > 0).unwrap_or(false)
+}
+
+pub fn delete_board_pin(id: &str) -> bool {
+    let c = conn();
+    let _ = c.execute("DELETE FROM board_edges WHERE from_pin_id=?1 OR to_pin_id=?1", params![id]);
+    c.execute("DELETE FROM board_pins WHERE id=?1", params![id]).map(|n| n > 0).unwrap_or(false)
+}
+
+pub fn list_board_pins(channel_slug: Option<&str>) -> Vec<Value> {
+    let c = conn();
+    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "channel_slug": r.get::<_, String>(1)?,
+            "kind": r.get::<_, String>(2)?,
+            "title": r.get::<_, String>(3)?,
+            "subtitle": r.get::<_, String>(4)?,
+            "x": r.get::<_, f64>(5)?,
+            "y": r.get::<_, f64>(6)?,
+            "color": r.get::<_, String>(7)?,
+            "ref_id": r.get::<_, String>(8)?,
+            "metadata": pj(&r.get::<_, String>(9)?),
+            "created_at": r.get::<_, f64>(10)?
+        }))
+    };
+    match channel_slug {
+        Some(ch) if !ch.is_empty() => c
+            .prepare("SELECT id,channel_slug,kind,title,subtitle,x,y,color,ref_id,metadata_json,created_at FROM board_pins WHERE channel_slug=?1 OR channel_slug='' ORDER BY created_at ASC")
+            .and_then(|mut s| s.query_map(params![ch], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+        _ => c
+            .prepare("SELECT id,channel_slug,kind,title,subtitle,x,y,color,ref_id,metadata_json,created_at FROM board_pins ORDER BY created_at ASC")
+            .and_then(|mut s| s.query_map([], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+    }
+}
+
+pub fn add_board_edge(from_pin_id: &str, to_pin_id: &str, label: &str, color: &str) -> Value {
+    let id = short_id();
+    let now = now_f64();
+    let _ = conn().execute(
+        "INSERT INTO board_edges (id,from_pin_id,to_pin_id,label,color,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
+        params![id, from_pin_id, to_pin_id, label, color, now],
+    );
+    json!({"id": id, "from_pin_id": from_pin_id, "to_pin_id": to_pin_id, "label": label, "color": color, "created_at": now})
+}
+
+pub fn delete_board_edge(id: &str) -> bool {
+    conn().execute("DELETE FROM board_edges WHERE id=?1", params![id]).map(|n| n > 0).unwrap_or(false)
+}
+
+pub fn list_board_edges() -> Vec<Value> {
+    conn()
+        .prepare("SELECT id,from_pin_id,to_pin_id,label,color,created_at FROM board_edges ORDER BY created_at ASC")
+        .and_then(|mut s| {
+            s.query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "from_pin_id": r.get::<_, String>(1)?,
+                    "to_pin_id": r.get::<_, String>(2)?,
+                    "label": r.get::<_, String>(3)?,
+                    "color": r.get::<_, String>(4)?,
+                    "created_at": r.get::<_, f64>(5)?
+                }))
+            })
+            .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn save_generated_media(channel_slug: &str, kind: &str, engine: &str, model: &str, prompt: &str, negative_prompt: &str, file_path: &str, width: i64, height: i64, duration_sec: f64, status: &str, workflow_id: &str) -> Value {
+    let id = short_id();
+    let now = now_f64();
+    let _ = conn().execute(
+        "INSERT INTO generated_media (id,channel_slug,kind,engine,model,prompt,negative_prompt,file_path,width,height,duration_sec,status,workflow_id,created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+        params![id, channel_slug, kind, engine, model, prompt, negative_prompt, file_path, width, height, duration_sec, status, workflow_id, now],
+    );
+    json!({"id": id, "channel_slug": channel_slug, "kind": kind, "engine": engine, "model": model, "prompt": prompt, "file_path": file_path, "width": width, "height": height, "duration_sec": duration_sec, "status": status, "created_at": now})
+}
+
+pub fn list_generated_media(limit: usize) -> Vec<Value> {
+    conn()
+        .prepare("SELECT id,channel_slug,kind,engine,model,prompt,file_path,width,height,duration_sec,status,created_at FROM generated_media ORDER BY created_at DESC LIMIT ?1")
+        .and_then(|mut s| {
+            s.query_map(params![limit as i64], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "channel_slug": r.get::<_, String>(1)?,
+                    "kind": r.get::<_, String>(2)?,
+                    "engine": r.get::<_, String>(3)?,
+                    "model": r.get::<_, String>(4)?,
+                    "prompt": r.get::<_, String>(5)?,
+                    "file_path": r.get::<_, String>(6)?,
+                    "width": r.get::<_, i64>(7)?,
+                    "height": r.get::<_, i64>(8)?,
+                    "duration_sec": r.get::<_, f64>(9)?,
+                    "status": r.get::<_, String>(10)?,
+                    "created_at": r.get::<_, f64>(11)?
+                }))
+            })
+            .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default()
+}
+
+pub fn save_graph_advice(channel_slug: &str, diagnosis: &Value, title_changes: &Value) -> Value {
+    let id = short_id();
+    let now = now_f64();
+    let _ = conn().execute(
+        "INSERT INTO graph_advice_runs (id,channel_slug,diagnosis_json,title_changes_json,applied,created_at) VALUES (?1,?2,?3,?4,0,?5)",
+        params![id, channel_slug, diagnosis.to_string(), title_changes.to_string(), now],
+    );
+    json!({"id": id, "channel_slug": channel_slug, "diagnosis": diagnosis, "title_changes": title_changes, "applied": false, "created_at": now})
+}
+
+pub fn list_graph_advice(channel_slug: Option<&str>) -> Vec<Value> {
+    let c = conn();
+    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "channel_slug": r.get::<_, String>(1)?,
+            "diagnosis": pj(&r.get::<_, String>(2)?),
+            "title_changes": pj(&r.get::<_, String>(3)?),
+            "applied": r.get::<_, i64>(4)? != 0,
+            "created_at": r.get::<_, f64>(5)?
+        }))
+    };
+    match channel_slug {
+        Some(ch) if !ch.is_empty() => c
+            .prepare("SELECT id,channel_slug,diagnosis_json,title_changes_json,applied,created_at FROM graph_advice_runs WHERE channel_slug=?1 ORDER BY created_at DESC LIMIT 15")
+            .and_then(|mut s| s.query_map(params![ch], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+        _ => c
+            .prepare("SELECT id,channel_slug,diagnosis_json,title_changes_json,applied,created_at FROM graph_advice_runs ORDER BY created_at DESC LIMIT 15")
+            .and_then(|mut s| s.query_map([], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+    }
+}
+
+pub fn mark_graph_advice_applied(id: &str) {
+    let _ = conn().execute("UPDATE graph_advice_runs SET applied=1 WHERE id=?1", params![id]);
 }
 
 #[cfg(test)]

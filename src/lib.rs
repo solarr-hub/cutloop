@@ -7,9 +7,11 @@
 pub mod agents;
 pub mod audio_lib;
 pub mod auth;
+pub mod board;
 pub mod browser_publisher;
 pub mod captions;
 pub mod cluster;
+pub mod comfy;
 pub mod config;
 pub mod db;
 pub mod events;

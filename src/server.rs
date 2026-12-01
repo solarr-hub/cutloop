@@ -917,6 +917,7 @@ pub const PROVIDER_KEYS: &[&str] = &[
     "CLOUD_STORAGE_PROVIDER", "CLOUD_STORAGE_REMOTE",
     "LLAMACPP_CTX_SIZE", "LLAMACPP_MAX_TOKENS", "LLAMACPP_GPU_LAYERS",
     "ZERNIO_API_KEY", "ZERNIO_BASE_URL", "PUBLISH_DRIVER_CHAIN", "CHROME_BINARY_PATH", "CHROME_DRY_RUN",
+    "COMFYUI_BASE_URL", "COMFYUI_IMAGE_MODEL", "COMFYUI_VIDEO_MODEL", "IMAGE_GEN_BASE_URL", "IMAGE_GEN_API_KEY",
 ];
 
 async fn api_get_providers() -> ApiResult {
@@ -949,7 +950,9 @@ async fn api_get_providers() -> ApiResult {
         "auto_post_approved": s.auto_post_approved, "posts_per_day_default": s.posts_per_day_default,
         "llamacpp_ctx_size": s.llamacpp_ctx_size, "llamacpp_max_tokens": s.llamacpp_max_tokens, "llamacpp_gpu_layers": s.llamacpp_gpu_layers,
         "zernio_configured": !s.zernio_api_key.is_empty(), "zernio_base_url": s.zernio_base_url,
-        "publish_driver_chain": s.publish_driver_chain, "chrome_dry_run": s.chrome_dry_run
+        "publish_driver_chain": s.publish_driver_chain, "chrome_dry_run": s.chrome_dry_run,
+        "comfyui_base_url": s.comfyui_base_url, "comfyui_image_model": s.comfyui_image_model, "comfyui_video_model": s.comfyui_video_model,
+        "image_gen_base_url": s.image_gen_base_url, "image_gen_has_key": !s.image_gen_api_key.is_empty()
     }))
 }
 

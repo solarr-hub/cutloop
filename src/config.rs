@@ -99,6 +99,12 @@ pub struct Settings {
     pub publish_driver_chain: String,
     pub chrome_binary_path: String,
     pub chrome_dry_run: bool,
+    // ComfyUI Realistic AI Image & Video Generation
+    pub comfyui_base_url: String,
+    pub comfyui_image_model: String,
+    pub comfyui_video_model: String,
+    pub image_gen_base_url: String,
+    pub image_gen_api_key: String,
 }
 
 static ROOT_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
@@ -378,6 +384,11 @@ pub fn settings_from_map(env_map: &HashMap<String, String>) -> Settings {
         publish_driver_chain: get("PUBLISH_DRIVER_CHAIN", "chrome_cdp,zernio,official_api,mobile_pack"),
         chrome_binary_path: get("CHROME_BINARY_PATH", ""),
         chrome_dry_run: get_bool("CHROME_DRY_RUN", false),
+        comfyui_base_url: get("COMFYUI_BASE_URL", "http://127.0.0.1:8188"),
+        comfyui_image_model: get("COMFYUI_IMAGE_MODEL", "flux1-schnell-fp8.safetensors"),
+        comfyui_video_model: get("COMFYUI_VIDEO_MODEL", "wan2.1_t2v_1.3B_fp16.safetensors"),
+        image_gen_base_url: get("IMAGE_GEN_BASE_URL", ""),
+        image_gen_api_key: get("IMAGE_GEN_API_KEY", ""),
     }
 }
 

@@ -42,6 +42,8 @@
         <button class="nav-btn" data-tab="review">👁️ Clip Review <span id="bClips" class="badge">0</span></button>
         <button class="nav-btn" data-tab="vault">🧠 Taste Vault</button>
         <button class="nav-btn" data-tab="agents">🤖 Agent Teams</button>
+        <button class="nav-btn" data-tab="board">📌 Red-Pin Board &amp; Advisor</button>
+        <button class="nav-btn" data-tab="comfy">🎨 AI Gen &amp; 18 Niches</button>
         <button class="nav-btn" data-tab="automations">⚡ Workflows &amp; Power</button>
         <button class="nav-btn" data-tab="social">📅 Auto-Post &amp; Stats</button>
         <button class="nav-btn" data-tab="training">🧬 DPO &amp; LoRA <span id="bDpo" class="badge">0</span></button>
@@ -567,6 +569,119 @@
                 <button class="btn btn-primary btn-sm" type="submit">＋ Add Schedule</button>
               </form>
             </div>
+          </div>
+        </section>
+
+        <!-- DETECTIVE RED-PIN EVIDENCE BOARD, AGENT MESSAGE BOARD & AI GRAPH ADVISOR -->
+        <section id="tab-board" class="view hidden">
+          <div class="card" style="margin-bottom:16px;">
+            <div class="card-head">
+              <div>
+                <h3 class="card-title">📌 Detective Red-Pin Board &amp; AI Graph Advisor</h3>
+                <div class="sub">Drag pins to organize · Toggle <strong>Connect Red String</strong> to tie clues together · Click <strong>AI Analyze Graphs &amp; Titles</strong> so the AI inspects your charts and rewrites weak titles!</div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button id="btnBoardAnalyze" class="btn btn-purple btn-sm" type="button">📊 AI Analyze Graphs &amp; Titles</button>
+                <button id="btnBoardSync" class="btn btn-primary btn-sm" type="button">🔄 Auto-Sync Clips &amp; Graphs</button>
+                <button id="btnBoardLinkMode" class="btn btn-sm" type="button">🧵 Connect Red String: OFF</button>
+              </div>
+            </div>
+            <div class="pinboard-wrap" style="margin-bottom:10px;">
+              <canvas id="redPinCanvas" width="960" height="460"></canvas>
+            </div>
+            <form id="addPinForm" style="display:flex;gap:8px;flex-wrap:wrap;">
+              <input id="pinTitle" class="input" style="flex:1;min-width:180px;" placeholder="New pin title (e.g. 'Why 1000HP hook hit 84% stayed')" required />
+              <input id="pinSub" class="input" style="flex:1;min-width:180px;" placeholder="Evidence note (optional)" />
+              <select id="pinKind" style="width:auto;">
+                <option value="insight">🔴 Insight</option>
+                <option value="title">🟡 Title Formula</option>
+                <option value="graph">🔵 Graph Spike/Dip</option>
+                <option value="vault">🟢 Vault Rule</option>
+              </select>
+              <button class="btn btn-primary btn-sm" type="submit">📌 Pin to Board</button>
+            </form>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head"><h3 class="card-title">💬 Shared Agent Message Board (@mentions)</h3></div>
+              <p class="sub">All agents post handoffs &amp; alerts here. Mention <code>@title_maker</code>, <code>@niche_finder</code>, <code>@graph_advisor</code>, or <code>@all</code> to talk directly to your squad!</p>
+              <div id="boardMsgFeed" class="list" style="max-height:280px;margin-bottom:10px;"></div>
+              <form id="boardMsgForm" style="display:flex;gap:8px;">
+                <input id="boardMsgInput" class="input" placeholder="e.g. @title_maker give me 5 viral drag racing titles" required />
+                <button class="btn btn-primary btn-sm" type="submit">Send</button>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h3 class="card-title">📈 AI Graph &amp; Title Rewrite Recommendations</h3>
+                <button id="btnApplyAdvice" class="btn btn-primary btn-sm hidden" type="button">✨ Apply Formulas to Taste Vault</button>
+              </div>
+              <div id="advisorOut" class="list" style="max-height:330px;">
+                <div class="sub">Click <strong>📊 AI Analyze Graphs &amp; Titles</strong> above to inspect Views, Stayed-to-Watch %, AVD trends, and get concrete Before → After title rewrites!</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- COMFYUI REALISTIC AI IMAGE/VIDEO GENERATOR & 18 RESEARCHED NICHE PRESETS -->
+        <section id="tab-comfy" class="view hidden">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h3 class="card-title">🎨 ComfyUI Realistic AI Image &amp; Video Studio</h3>
+                <span id="comfyStatusTag" class="tag">Checking ComfyUI...</span>
+              </div>
+              <p class="sub">Connects natively in pure Rust to your local/remote ComfyUI (<code>http://127.0.0.1:8188</code>) for <strong>Flux.1 / SDXL</strong> photorealistic images &amp; <strong>Wan 2.1 / LTX-Video / HunyuanVideo</strong> realistic clips saved straight into <code>assets_library/broll/</code>!</p>
+              <form id="comfyGenForm">
+                <div class="form-row">
+                  <div>
+                    <label class="fl">Output Type</label>
+                    <select id="cgKind">
+                      <option value="image">Photorealistic Image (9:16 PNG)</option>
+                      <option value="video">Realistic AI Video Clip (Wan 2.1 / LTX-Video)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="fl">ComfyUI Workflow Preset</label>
+                    <select id="cgPreset">
+                      <option value="flux_realistic_img">Flux.1 Schnell/Dev Photoreal (12-24GB)</option>
+                      <option value="sdxl_realvis_img">SDXL / RealVisXL Fast Photoreal (8GB+)</option>
+                      <option value="ltx_video_fast">LTX-Video Realistic Clip (Fast 12GB)</option>
+                      <option value="wan21_realistic_vid">Wan 2.1 / 2.2 Cinema Video (16-24GB)</option>
+                      <option value="hunyuan_video_gguf">HunyuanVideo GGUF Ultra-Realism (24GB+)</option>
+                    </select>
+                  </div>
+                </div>
+                <div style="margin-bottom:8px;">
+                  <label class="fl">Realistic Visual Prompt</label>
+                  <textarea id="cgPrompt" class="input" rows="3" placeholder="e.g. Hyper-realistic 8K macro shot of a twin-turbo V8 engine glowing red hot on a dyno, volumetric garage lighting, 35mm cinema lens, vertical 9:16" required></textarea>
+                </div>
+                <div class="form-row">
+                  <div><input id="cgModel" class="input" placeholder="Checkpoint override (optional)" /></div>
+                  <div><input id="cgSteps" class="input" type="number" min="1" max="50" value="8" placeholder="Steps" /></div>
+                </div>
+                <button id="btnComfyGen" class="btn btn-primary" type="submit">✨ Generate Realistic AI Asset</button>
+              </form>
+              <div id="comfyResultBox" class="sub mono" style="margin-top:10px;"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h3 class="card-title">🎞️ Generated AI B-Roll &amp; Images Library</h3></div>
+              <div id="comfyMediaList" class="list" style="max-height:360px;"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h3 class="card-title">🚀 18 Researched Popular &amp; High-RPM Niche Presets</h3>
+                <div class="sub">Tier 1 High-RPM ($12–$40+) + Tier 2 Viral Scale Monsters + Automotive, Gaming, True Crime &amp; Engineering — 1-click creates the Channel Vault, Hook Formulas, ComfyUI Visual Style &amp; <code>SKILL.md</code>!</div>
+              </div>
+              <input id="nicheFilterInput" class="input" style="width:220px;" placeholder="Filter niches (e.g. finance, car, crime)..." />
+            </div>
+            <div id="nichePresetsGrid" class="grid-3" style="gap:10px;"></div>
           </div>
         </section>
 

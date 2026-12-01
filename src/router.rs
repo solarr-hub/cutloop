@@ -83,7 +83,11 @@ fn client(timeout_secs: u64) -> Result<Client, String> {
 
 pub async fn probe_endpoint(base_url: &str, api_key: &str) -> Value {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let Ok(c) = client(6) else {
+    let Ok(c) = Client::builder()
+        .connect_timeout(Duration::from_millis(1200))
+        .timeout(Duration::from_secs(3))
+        .build()
+    else {
         return json!({"ok": false, "status": 0, "models": [], "error": "HTTP client init failed"});
     };
     let started = std::time::Instant::now();

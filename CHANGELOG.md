@@ -2,6 +2,21 @@
 
 All notable changes to **CutLoop** are documented in this file.
 
+## [1.2.0] - 2026-12-01
+
+### Added
+- **AI Graph & Analytics Title Advisor (`src/board.rs`):**
+  - Inspects live Views, Stayed-to-Watch %, AVD trends, approval curves, and top/bottom clip titles to produce concrete `Before → After` title rewrites + new title formulas with 1-click **Apply to Taste Vault & Title Maker**.
+- **Shared Agent Message Board & Detective "Red Pin & Red String" Evidence Board (`src/board.rs`, `assets/web/studio_v1.js`, `assets/web/sexy.css`):**
+  - Interactive dark-cork HTML5 Canvas board with shiny 3D red pushpins, curved glowing crimson yarn strings, drag-to-move pin persistence, click-to-tie red strings, and 1-click auto-sync of clips & analytics.
+  - Shared `@mention` Agent Message Board (`@title_maker`, `@niche_finder`, `@graph_advisor`, `@all`) with live agent replies.
+- **ComfyUI Realistic AI Image & Video Generator (`src/comfy.rs`):**
+  - Pure-Rust client for local/remote ComfyUI (`http://127.0.0.1:8188`) with 9:16 workflows for **Flux.1-Schnell/Dev**, **SDXL/RealVisXL**, **LTX-Video**, **Wan 2.1/2.2**, and **HunyuanVideo GGUF** plus custom workflow JSON injection & OpenAI-compatible image fallback — saving directly into `assets_library/broll/`.
+- **18 Researched Popular & High-RPM Niche Presets (`src/comfy.rs`):**
+  - Tier 1 High-RPM (Personal Finance, AI & Tech Tools, Business Case Studies), Tier 2 Viral Scale Monsters (3D Body Science/Skeleton, Dark Psychology, Historical What-If), plus Car Engineering, Drag/F1/Track, Gaming VODs, True Crime, Space & Deep Ocean, Aviation/Military Tech, Mega-Engineering, Survival, Sports Stats, Fitness/Biohacking, Satisfying Restorations, and Stoicism — 1-click creates the channel vault, hook formulas, ComfyUI visual style, and `SKILL.md`.
+- **Comprehensive Defensive Security & High-Concurrency Stress Test Suite (`tests/security_and_stress.rs`):**
+  - Automated checks for path traversal, SQL injection, FTS5 query fuzzing, malformed JSON/headers, HTTP Range abuse, password/session-epoch revocation, remote tunnel security gate, and 120+ concurrent request bursts.
+
 ## [1.1.0] - 2026-12-01
 
 ### Added
