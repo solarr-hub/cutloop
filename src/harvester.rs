@@ -308,7 +308,9 @@ pub fn build_candidates(s: &Signals, words: &[Word], opts: WindowOpts) -> (Vec<C
     let scores = score_timeline(s);
     let wins = propose_windows(&scores, s.duration, opts);
     let max_score = wins.iter().map(|w| w.2).fold(0.0, f64::max).max(1e-9);
-    let cands = wins
+    // Drop filler windows that carry almost none of the best window's energy (always keep one).
+    let kept: Vec<_> = wins.iter().enumerate().filter(|(i, w)| *i == 0 || w.2 >= 0.12 * max_score).map(|(_, w)| *w).collect();
+    let cands = kept
         .iter()
         .enumerate()
         .map(|(i, (st, en, sc, pk))| {
@@ -552,6 +554,7 @@ mod tests {
         let (cands, curve) = build_candidates(&s, &[], WindowOpts { min_len: 30.0, max_len: 90.0, top_k: 5 });
         assert_eq!(curve.len(), 1200);
         assert!(cands.len() >= 2);
+        assert!(cands.iter().all(|c| c.score >= 12.0), "zero-energy filler windows are dropped");
         assert!(cands[0].start <= 905.0 && cands[0].end >= 905.0, "heatmap + loudness peak ranks first: {:?}", cands[0]);
         assert!(cands.iter().any(|c| c.start <= 305.0 && c.end >= 305.0), "second loudness spike found");
         assert_eq!(cands[0].score, 100.0);

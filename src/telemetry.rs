@@ -99,7 +99,7 @@ pub fn storage() -> Value {
             && t.elapsed() < Duration::from_secs(30) {
                 return v.clone();
             }
-    let gb = |b: u64| r1(b as f64 / GIB * 100.0) / 100.0;
+    let gb = |b: u64| ((b as f64 / GIB) * 100.0).round() / 100.0;
     let (u, e, d) = (dir_size(&uploads_dir()), dir_size(&exports_dir()), dir_size(&data_dir()));
     let v = json!({
         "uploads_gb": gb(u),

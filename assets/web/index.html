@@ -9,6 +9,7 @@
   <link rel="manifest" href="/static/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/studio.css" />
 </head>
 <body>
   <section id="lockScreen" class="lock-screen hidden">
@@ -17,7 +18,7 @@
       <h1 style="margin:0 0 6px;font-size:22px;">CutLoop Studio</h1>
       <p class="sub" style="margin:0 0 20px;">Password-Protected Local AI Video Studio</p>
       <form id="loginForm" style="display:flex;flex-direction:column;gap:10px;">
-        <input id="loginPass" class="input" type="password" placeholder="Enter Studio password" required />
+        <input id="loginPass" class="input" type="password" placeholder="Enter Studio password" autocomplete="current-password" required />
         <button class="btn btn-primary" type="submit">Unlock Studio</button>
         <div id="loginErr" style="color:#fca5a5;font-size:12.5px;min-height:18px;"></div>
       </form>
@@ -35,15 +36,18 @@
       </div>
       <nav class="nav">
         <button class="nav-btn active" data-tab="overview">⚡ Overview</button>
-        <button class="nav-btn" data-tab="channels">🎬 Channels &amp; Refs <span id="bChannels" class="badge">0</span></button>
+        <button class="nav-btn" data-tab="channels">🎬 Channels &amp; Audio <span id="bChannels" class="badge">0</span></button>
+        <button class="nav-btn" data-tab="harvester">🌾 VOD Harvester</button>
         <button class="nav-btn" data-tab="review">👁️ Clip Review <span id="bClips" class="badge">0</span></button>
         <button class="nav-btn" data-tab="vault">🧠 Taste Vault</button>
         <button class="nav-btn" data-tab="training">🧬 DPO &amp; LoRA <span id="bDpo" class="badge">0</span></button>
         <button class="nav-btn" data-tab="providers">⚙️ Providers</button>
       </nav>
       <div style="border-top:1px solid var(--border);padding-top:12px;display:flex;flex-direction:column;gap:8px;">
+        <div id="liveDot" class="sub mono"><span class="dot dot-off"></span> Live feed: connecting…</div>
         <div id="gpuPill" class="sub mono">GPU: checking...</div>
-        <button id="logoutBtn" class="btn btn-sm hidden">🔒 Lock Studio</button>
+        <button id="helpBtn" class="btn btn-sm" type="button">⌨️ Shortcuts (?)</button>
+        <button id="logoutBtn" class="btn btn-sm hidden" type="button">🔒 Lock Studio</button>
       </div>
     </aside>
 
@@ -51,11 +55,12 @@
       <header class="topbar">
         <h2 id="pageTitle">Studio Overview</h2>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <button id="topUpdateBadge" class="btn btn-sm btn-purple hidden" title="New CutLoop release available!">⬆ Update Available</button>
+          <button id="topUpdateBadge" class="btn btn-sm btn-purple hidden" type="button" title="New CutLoop release available!">⬆ Update Available</button>
+          <span id="topJobsTag" class="tag">0 jobs</span>
           <span id="topVerTag" class="tag">v--</span>
           <span id="topModelTag" class="tag tag-sky">Editor: --</span>
           <span id="topEncTag" class="tag tag-green">Encoder: --</span>
-          <button id="refreshBtn" class="btn btn-sm">↻ Refresh</button>
+          <button id="refreshBtn" class="btn btn-sm" type="button">↻ Refresh</button>
         </div>
       </header>
 
@@ -64,7 +69,7 @@
         <section id="tab-overview" class="view">
           <div class="kpi-grid">
             <div class="card"><div class="sub">Active Channels</div><div id="kChannels" class="kpi-val">0</div><div class="sub">Isolated Taste Vaults</div></div>
-            <div class="card"><div class="sub">Clips in Review</div><div id="kClips" class="kpi-val">0</div><div class="sub">VOD &amp; Faceless plugins</div></div>
+            <div class="card"><div class="sub">Clips Awaiting Review</div><div id="kClips" class="kpi-val">0</div><div id="kClipsSub" class="sub">of 0 total</div></div>
             <div class="card"><div class="sub">DPO Preference Pairs</div><div id="kDpo" class="kpi-val">0</div><div class="sub">Ready for Unsloth / OpenPipe</div></div>
             <div class="card"><div class="sub">Cloned Reference Shorts</div><div id="kRefs" class="kpi-val">0</div><div class="sub">Style DNA learned</div></div>
           </div>
@@ -74,19 +79,19 @@
               <div class="card-head"><h3 class="card-title">📤 Import Video into Review &amp; Learning Loop</h3></div>
               <form id="importClipForm">
                 <div class="form-row">
-                  <div><label class="fl">Channel</label><select id="impChannel" required></select></div>
-                  <div><label class="fl">Title</label><input id="impTitle" class="input" placeholder="e.g. Drag Strip Launch #1" required /></div>
+                  <div><label class="fl" for="impChannel">Channel</label><select id="impChannel" required></select></div>
+                  <div><label class="fl" for="impTitle">Title</label><input id="impTitle" class="input" placeholder="e.g. Drag Strip Launch #1" required /></div>
                 </div>
                 <div class="form-row">
                   <div>
-                    <label class="fl">Renderer Plugin</label>
+                    <label class="fl" for="impPipeline">Renderer Plugin</label>
                     <select id="impPipeline">
                       <option value="vod_clip">vod_clip (Gaming / Car Clips / Podcasts)</option>
-                      <option value="faceless_explainer">faceless_explainer (Explainers / Docs)</option>
+                      <option value="faceless_explainer">faceless_explainer (Voiceover Explainers)</option>
                     </select>
                   </div>
                   <div>
-                    <label class="fl">Layout Mode</label>
+                    <label class="fl" for="impLayout">Layout Mode</label>
                     <select id="impLayout">
                       <option value="full_action">full_action (9:16 Car / Action)</option>
                       <option value="split_facecam">split_facecam (Top Cam + Bottom Gameplay)</option>
@@ -94,39 +99,81 @@
                     </select>
                   </div>
                 </div>
-                <div style="margin-bottom:10px;"><label class="fl">Video File (.mp4)</label><input id="impFile" class="input" type="file" accept="video/mp4,video/*" required /></div>
-                <button class="btn btn-primary" type="submit">Render &amp; Probe Clip</button>
+                <div style="margin-bottom:10px;"><label class="fl" for="impFile">Video / Voiceover File</label><input id="impFile" class="input" type="file" accept="video/*,audio/*" required /></div>
+                <button class="btn btn-primary" type="submit">Queue Render &amp; Probe</button>
+                <div id="impProgress" class="upload-progress hidden"><div class="bar"><span></span></div><div class="sub mono"></div></div>
               </form>
             </div>
 
             <div class="card">
-              <div class="card-head"><h3 class="card-title">⚡ Live Agent Jobs &amp; Model Stack</h3></div>
+              <div class="card-head"><h3 class="card-title">⚡ Live Job Queue</h3><span id="workersTag" class="tag">workers --</span></div>
               <div id="stackSummary" class="item" style="margin-bottom:10px;"></div>
-              <div id="jobsList" class="list" style="max-height:240px;"></div>
+              <div id="jobsList" class="list" style="max-height:300px;"></div>
+            </div>
+          </div>
+
+          <div class="card" style="margin-bottom:18px;">
+            <div class="card-head">
+              <div><h3 class="card-title">🖥️ Cluster Dashboard</h3><div class="sub">Live CPU, RAM, GPU and disk telemetry (refreshes every few seconds while this tab is open).</div></div>
+              <span id="telemetryAge" class="sub mono">--</span>
+            </div>
+            <div class="grid-3" style="margin-bottom:12px;">
+              <div class="item">
+                <div class="meter-head"><strong>CPU</strong><span id="cpuPct" class="mono">--</span></div>
+                <div class="meter"><span id="cpuBar"></span></div>
+                <div id="cpuBrand" class="sub mono" style="margin:6px 0;">--</div>
+                <div id="cpuCores" class="cores" aria-label="Per-core CPU utilization"></div>
+              </div>
+              <div class="item">
+                <div class="meter-head"><strong>System RAM</strong><span id="ramPct" class="mono">--</span></div>
+                <div class="meter"><span id="ramBar"></span></div>
+                <div id="ramText" class="sub mono" style="margin-top:6px;">--</div>
+                <div id="loadText" class="sub mono" style="margin-top:4px;">--</div>
+              </div>
+              <div class="item">
+                <div class="meter-head"><strong>Disk</strong><span id="diskPct" class="mono">--</span></div>
+                <div class="meter"><span id="diskBar"></span></div>
+                <div id="diskText" class="sub mono" style="margin-top:6px;">--</div>
+                <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
+                  <button id="btnCleanup" class="btn btn-sm" type="button">🧹 Free Up Space…</button>
+                  <button id="btnBackup" class="btn btn-sm" type="button">💾 Back Up DB</button>
+                </div>
+              </div>
+            </div>
+            <div id="gpuCards" class="gpu-grid"></div>
+            <div class="grid-2" style="margin:12px 0 0;">
+              <div>
+                <div class="sub" style="font-weight:700;margin-bottom:6px;">Model Health &amp; Loaded Models</div>
+                <div id="modelHealth" class="list" style="max-height:220px;"></div>
+              </div>
+              <div>
+                <div class="sub" style="font-weight:700;margin-bottom:6px;">First-Pass Approval Rate by Week (does the model need fewer fixes over time?)</div>
+                <div id="learningChart" class="chart-box"></div>
+              </div>
             </div>
           </div>
         </section>
 
-        <!-- CHANNELS & REFERENCE SHORT CLONER -->
+        <!-- CHANNELS, REFERENCES & AUDIO LIBRARY -->
         <section id="tab-channels" class="view hidden">
           <div class="grid-2">
             <div class="card">
               <div class="card-head"><h3 class="card-title">➕ Create New Channel (Unlimited YT / TT / IG)</h3></div>
               <form id="createChannelForm">
                 <div class="form-row">
-                  <div><label class="fl">Channel Name</label><input id="chName" class="input" placeholder="e.g. How Cars Work" required /></div>
-                  <div><label class="fl">Niche</label><input id="chNiche" class="input" placeholder="e.g. Car Engineering / Drag / Gaming" required /></div>
+                  <div><label class="fl" for="chName">Channel Name</label><input id="chName" class="input" placeholder="e.g. How Cars Work" required /></div>
+                  <div><label class="fl" for="chNiche">Niche</label><input id="chNiche" class="input" placeholder="e.g. Car Engineering / Drag / Gaming" required /></div>
                 </div>
                 <div class="form-row">
                   <div>
-                    <label class="fl">Default Pipeline</label>
+                    <label class="fl" for="chPipeline">Default Pipeline</label>
                     <select id="chPipeline">
                       <option value="vod_clip">vod_clip (VOD / Clips)</option>
                       <option value="faceless_explainer">faceless_explainer (Faceless Docs)</option>
                     </select>
                   </div>
                   <div>
-                    <label class="fl">Default Layout</label>
+                    <label class="fl" for="chLayout">Default Layout</label>
                     <select id="chLayout">
                       <option value="full_action">full_action</option>
                       <option value="split_facecam">split_facecam</option>
@@ -140,25 +187,83 @@
 
             <div class="card">
               <div class="card-head"><h3 class="card-title">🎯 Send Reference Shorts (Learn &amp; Copy Their Style!)</h3></div>
-              <p class="sub" style="margin:0 0 10px;">Paste a YouTube/TikTok/IG Shorts URL or upload an MP4. CutLoop probes its cut cadence, audio LUFS, and visual style, saves a linked note in the Taste Vault, and updates the channel's DNA.</p>
+              <p class="sub" style="margin:0 0 10px;">Paste a YouTube / TikTok / IG Shorts URL or upload an MP4. CutLoop probes its cut cadence, LUFS and visual style with VL Eyes, saves a linked note in the Taste Vault, and updates the channel's DNA.</p>
               <form id="refUrlForm" style="margin-bottom:12px;">
                 <div class="form-row">
-                  <div><label class="fl">Target Channel</label><select id="refChannel" required></select></div>
-                  <div><label class="fl">Style Label</label><input id="refLabel" class="input" placeholder="e.g. viral-exhaust-hook" /></div>
+                  <div><label class="fl" for="refChannel">Target Channel</label><select id="refChannel" required></select></div>
+                  <div><label class="fl" for="refLabel">Style Label</label><input id="refLabel" class="input" placeholder="e.g. viral-exhaust-hook" /></div>
                 </div>
                 <div style="display:flex;gap:8px;">
-                  <input id="refUrl" class="input" placeholder="https://youtube.com/shorts/..." />
+                  <input id="refUrl" class="input" placeholder="https://youtube.com/shorts/..." aria-label="Reference Short URL" />
                   <button class="btn btn-purple" type="submit">Clone URL</button>
                 </div>
               </form>
               <form id="refUploadForm" style="display:flex;gap:8px;align-items:center;">
-                <input id="refFile" class="input" type="file" accept="video/*" required />
+                <input id="refFile" class="input" type="file" accept="video/*" required aria-label="Reference Short file" />
                 <button class="btn btn-sm btn-primary" type="submit">Clone MP4</button>
               </form>
             </div>
           </div>
 
+          <div class="card" style="margin-bottom:18px;">
+            <div class="card-head">
+              <div><h3 class="card-title">🎵 BGM &amp; SFX Library (sidechain-ducked under dialogue)</h3><div class="sub">Files live in <code>assets_library/bgm</code> + <code>assets_library/sfx</code> (global) or per channel. Pick tracks in each channel's <code>PROFILE.yaml</code> → <code>audio.bgm.track</code> / <code>audio.sfx.hook_file</code>, or per clip in the editor.</div></div>
+              <select id="assetScope" style="width:auto;" aria-label="Library scope"></select>
+            </div>
+            <form id="assetUploadForm" class="form-inline">
+              <select id="assetKind" style="width:auto;" aria-label="Asset type"><option value="bgm">BGM (music bed)</option><option value="sfx">SFX (hook / transition)</option></select>
+              <input id="assetFile" class="input" type="file" accept="audio/*" required aria-label="Audio file" />
+              <button class="btn btn-sm btn-primary" type="submit">Upload</button>
+            </form>
+            <div id="assetList" class="list" style="margin-top:10px;max-height:260px;"></div>
+          </div>
+
           <div id="channelsGrid" class="grid-3"></div>
+        </section>
+
+        <!-- VOD HARVESTER -->
+        <section id="tab-harvester" class="view hidden">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head"><h3 class="card-title">🌾 Harvest a VOD / Stream</h3></div>
+              <p class="sub" style="margin:0 0 10px;">Ingest a YouTube / Twitch VOD (needs <code>yt-dlp</code>) or upload a long-form MP4. CutLoop fuses YouTube Most-Replayed peaks, loudness spikes, transcript hooks and scene bursts into the top Short windows.</p>
+              <form id="vodUrlForm">
+                <div class="form-row">
+                  <div><label class="fl" for="vodChannel">Channel</label><select id="vodChannel" required></select></div>
+                  <div><label class="fl" for="vodUrl">VOD URL</label><input id="vodUrl" class="input" placeholder="https://www.youtube.com/watch?v=… or twitch.tv/videos/…" /></div>
+                </div>
+                <div class="form-row form-row-3">
+                  <div><label class="fl" for="vodMin">Min window (s)</label><input id="vodMin" class="input" type="number" min="5" max="600" value="30" /></div>
+                  <div><label class="fl" for="vodMax">Max window (s)</label><input id="vodMax" class="input" type="number" min="5" max="900" value="90" /></div>
+                  <div><label class="fl" for="vodTopK">Candidates</label><input id="vodTopK" class="input" type="number" min="1" max="20" value="8" /></div>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                  <button class="btn btn-purple" type="submit">Harvest URL</button>
+                  <input id="vodFile" class="input" type="file" accept="video/*" style="max-width:280px;" aria-label="Long-form video file" />
+                  <button id="btnVodUpload" class="btn btn-sm btn-primary" type="button">Harvest Upload</button>
+                </div>
+                <div id="vodProgress" class="upload-progress hidden"><div class="bar"><span></span></div><div class="sub mono"></div></div>
+              </form>
+            </div>
+            <div class="card">
+              <div class="card-head"><h3 class="card-title">📼 Harvested VODs</h3></div>
+              <div id="vodList" class="list" style="max-height:280px;"></div>
+            </div>
+          </div>
+          <div id="vodDetail" class="card hidden">
+            <div class="card-head">
+              <div><h3 id="vodTitle" class="card-title">--</h3><div id="vodMeta" class="sub mono">--</div></div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <select id="vodLayout" style="width:auto;" aria-label="Layout for batch render"><option value="full_action">full_action</option><option value="split_facecam">split_facecam</option><option value="full_facecam">full_facecam</option></select>
+                <button id="btnVodRender" class="btn btn-primary btn-sm" type="button">🎬 Render Selected</button>
+              </div>
+            </div>
+            <div id="vodCurve" class="chart-box" style="margin-bottom:12px;"></div>
+            <div class="vod-grid">
+              <div><div class="video-box video-wide"><video id="vodVideo" controls playsinline preload="metadata"></video></div></div>
+              <div id="vodCandidates" class="list" style="max-height:420px;"></div>
+            </div>
+          </div>
         </section>
 
         <!-- CLIP REVIEW + CRITIQUE LOOP -->
@@ -166,41 +271,145 @@
           <div class="split-left">
             <div class="card">
               <div class="card-head"><h3 class="card-title">🎞️ Clips Queue</h3><span id="reviewCount" class="sub">0</span></div>
+              <select id="reviewFilter" style="margin-bottom:8px;" aria-label="Filter clips">
+                <option value="pending">Pending review</option>
+                <option value="">All clips</option>
+                <option value="approved">Approved</option>
+                <option value="trashed">Trashed</option>
+              </select>
               <div id="clipsList" class="list"></div>
             </div>
             <div class="card">
-              <div id="reviewEmpty" class="sub" style="padding:40px;text-align:center;">Import or render a clip to review it, give feedback, and train your local model.</div>
-              <div id="reviewStage" class="player-grid hidden">
-                <div><div class="video-box"><video id="revVideo" controls playsinline></video></div></div>
-                <div>
-                  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <div id="reviewEmpty" class="sub" style="padding:40px;text-align:center;">Import or harvest a clip to review it, give feedback, and train your local model.</div>
+              <div id="reviewStage" class="hidden">
+                <div class="review-toolbar">
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
                     <span id="revChan" class="tag tag-sky">--</span>
                     <span id="revVer" class="tag">v1</span>
                     <span id="revStatus" class="tag">--</span>
+                    <strong id="revTitle">--</strong>
                   </div>
-                  <h3 id="revTitle" style="margin:0 0 10px;">--</h3>
+                  <div class="seg" role="tablist" aria-label="Review panel">
+                    <button class="seg-btn active" data-rpane="review" type="button">Review</button>
+                    <button class="seg-btn" data-rpane="compare" type="button">Compare (C)</button>
+                    <button class="seg-btn" data-rpane="edit" type="button">Timeline &amp; Crop (E)</button>
+                    <button class="seg-btn" data-rpane="publish" type="button">Publish (P)</button>
+                  </div>
+                </div>
+                <div id="revJob" class="job-inline hidden"><div class="bar"><span></span></div><div class="sub mono"></div></div>
 
-                  <div class="item" style="margin-bottom:12px;">
-                    <label class="fl">🧠 Give Feedback (Local Student fixes &amp; learns; rejects log DPO pairs!)</label>
-                    <textarea id="revCritique" rows="3" placeholder="e.g. Music is too loud, pacing feels too slow, text is too slow, clips look blurry..."></textarea>
-                    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
-                      <button id="btnRevApprove" class="btn btn-green">✅ Approve</button>
-                      <button id="btnRevFix" class="btn btn-primary">🛠️ Fix &amp; Learn (Local Student)</button>
-                      <button id="btnRevTeacher" class="btn btn-purple">🎓 Escalate to Teacher (Distill)</button>
-                      <button id="btnRevTrash" class="btn btn-red">🗑️ Trash</button>
+                <!-- Review pane -->
+                <div id="rpane-review" class="player-grid">
+                  <div><div class="video-box"><video id="revVideo" controls playsinline></video></div></div>
+                  <div>
+                    <div class="item" style="margin-bottom:12px;">
+                      <label class="fl" for="revCritique">🧠 Give Feedback (Local Student fixes &amp; learns; rejects log DPO pairs!)</label>
+                      <textarea id="revCritique" rows="3" placeholder="e.g. Music is too loud, pacing too slow, captions too small, crop is off-center..."></textarea>
+                      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+                        <button id="btnRevApprove" class="btn btn-green" type="button">✅ Approve (A)</button>
+                        <button id="btnRevFix" class="btn btn-primary" type="button">🛠️ Fix &amp; Learn (R)</button>
+                        <button id="btnRevTeacher" class="btn btn-purple" type="button">🎓 Escalate to Teacher</button>
+                        <button id="btnRevTrash" class="btn btn-red" type="button">🗑️ Trash (T)</button>
+                      </div>
+                    </div>
+                    <div class="item" style="margin-bottom:12px;">
+                      <div class="meter-head"><strong>👁️ VL Eyes Scorecard</strong><span id="eyesVerdict" class="tag">--</span></div>
+                      <div id="eyesSummary" class="sub" style="margin:4px 0 8px;">--</div>
+                      <div id="eyesScores" class="scorecard"></div>
+                      <div id="eyesFrames" class="eyes-frames"></div>
+                      <div id="eyesDefects" class="list" style="max-height:140px;margin-top:8px;"></div>
+                    </div>
+                    <div class="grid-2" style="margin-bottom:0;">
+                      <div>
+                        <div class="sub" style="margin-bottom:4px;font-weight:700;">0-VRAM Signal Probes</div>
+                        <div id="revProbes" class="prebox mono">--</div>
+                      </div>
+                      <div>
+                        <div class="sub" style="margin-bottom:4px;font-weight:700;">Critique &amp; Learning History</div>
+                        <div id="revHistory" class="list" style="max-height:240px;"></div>
+                      </div>
                     </div>
                   </div>
+                </div>
 
-                  <div class="grid-2" style="margin-bottom:0;">
-                    <div>
-                      <div class="sub" style="margin-bottom:4px;font-weight:700;">0-VRAM Signal Probes &amp; VL Eyes</div>
-                      <div id="revProbes" class="prebox mono">--</div>
-                    </div>
-                    <div>
-                      <div class="sub" style="margin-bottom:4px;font-weight:700;">Critique &amp; Learning History</div>
-                      <div id="revHistory" class="list" style="max-height:240px;"></div>
+                <!-- Compare pane -->
+                <div id="rpane-compare" class="hidden">
+                  <div class="compare-bar">
+                    <div id="cmpPickers" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                      <button id="cmpPlay" class="btn btn-sm" type="button">⏯ Play / Pause synced (Space)</button>
+                      <button id="cmpAB" class="btn btn-sm" type="button">🔀 A/B toggle (B)</button>
+                      <label class="sub" style="display:flex;gap:4px;align-items:center;"><input id="cmpMuteOthers" type="checkbox" checked /> audio from first only</label>
                     </div>
                   </div>
+                  <div id="cmpVideos" class="compare-grid"></div>
+                  <div id="cmpDiff" class="prebox mono" style="margin-top:10px;max-height:200px;">Select versions to compare.</div>
+                </div>
+
+                <!-- Timeline & crop editor pane -->
+                <div id="rpane-edit" class="hidden">
+                  <div class="sub" style="margin-bottom:8px;">Drag cut edges on the timeline, adjust the crop boxes on the source frame, then render. Your manual edit is saved as a gold-standard <code>chosen</code> DPO example and a Taste Vault pattern.</div>
+                  <div id="tlTrack" class="timeline" aria-label="Source timeline"></div>
+                  <div id="tlCuts" class="list" style="max-height:220px;margin:10px 0;"></div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+                    <button id="tlAdd" class="btn btn-sm" type="button">＋ Add cut at playhead</button>
+                    <button id="tlReset" class="btn btn-sm" type="button">↺ Reset to current plan</button>
+                  </div>
+                  <div class="grid-2">
+                    <div>
+                      <div class="meter-head"><strong>Crop / facecam split</strong><span id="cropMode" class="tag">--</span></div>
+                      <div class="sub" style="margin:4px 0 6px;">Blue = facecam (top), orange = gameplay (bottom). Drag to move, drag the corner to resize.</div>
+                      <div class="crop-wrap"><canvas id="cropCanvas" width="640" height="360" aria-label="Crop editor"></canvas></div>
+                      <div class="form-row" style="margin-top:8px;">
+                        <div><label class="fl" for="cropLayout">Layout (selected cut)</label><select id="cropLayout"><option value="">(plan default)</option><option value="full_action">full_action</option><option value="split_facecam">split_facecam</option><option value="full_facecam">full_facecam</option></select></div>
+                        <div><label class="fl" for="cropFocus">full_facecam focus X</label><input id="cropFocus" type="range" min="0" max="1" step="0.01" value="0.5" /></div>
+                      </div>
+                    </div>
+                    <div>
+                      <div class="sub" style="font-weight:700;margin-bottom:6px;">Audio, captions &amp; SFX</div>
+                      <div class="form-row">
+                        <div><label class="fl" for="edBgmTrack">BGM track</label><select id="edBgmTrack"></select></div>
+                        <div><label class="fl" for="edBgmVol">BGM volume <span id="edBgmVolVal" class="mono"></span></label><input id="edBgmVol" type="range" min="0" max="1" step="0.01" /></div>
+                      </div>
+                      <div class="form-row">
+                        <div><label class="fl" for="edDuck">Sidechain ducking</label><select id="edDuck"><option value="true">On (music dips under voice)</option><option value="false">Off</option></select></div>
+                        <div><label class="fl" for="edHook">Hook SFX</label><select id="edHook"></select></div>
+                      </div>
+                      <div class="form-row">
+                        <div><label class="fl" for="edCapStyle">Caption style</label><select id="edCapStyle"><option value="highlight">highlight (active word pops)</option><option value="karaoke">karaoke sweep</option><option value="pure_white">pure white</option></select></div>
+                        <div><label class="fl" for="edCapWords">Words per chunk</label><input id="edCapWords" class="input" type="number" min="1" max="6" /></div>
+                      </div>
+                      <div class="form-row">
+                        <div><label class="fl" for="edCapOn">Captions</label><select id="edCapOn"><option value="true">On</option><option value="false">Off</option></select></div>
+                        <div><label class="fl" for="edCensor">Profanity</label><select id="edCensor"><option value="true">Censor (f***) + bleep</option><option value="false">Leave uncensored</option></select></div>
+                      </div>
+                      <label class="fl" for="edNote">What did you change? (saved to the Taste Vault)</label>
+                      <input id="edNote" class="input" placeholder="e.g. start on the launch, crop centered on the car" style="margin-bottom:8px;" />
+                      <button id="edRender" class="btn btn-primary" type="button">🎬 Render Gold Edit</button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Publish pane -->
+                <div id="rpane-publish" class="hidden">
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+                    <button id="pubGenerate" class="btn btn-primary btn-sm" type="button">✨ Generate titles, captions &amp; hashtags</button>
+                    <button id="pubSave" class="btn btn-sm" type="button">💾 Save edits</button>
+                    <button id="pubBundle" class="btn btn-sm" type="button">📦 Build ready-to-post bundle</button>
+                    <button id="pubWebhook" class="btn btn-sm" type="button">🔗 Send webhook</button>
+                    <button id="pubBuffer" class="btn btn-sm" type="button">🗓️ Queue in Buffer</button>
+                    <button id="pubYoutube" class="btn btn-sm btn-purple" type="button">▶️ Upload to YouTube (private)</button>
+                  </div>
+                  <div class="publish-grid">
+                    <div>
+                      <div class="sub" style="font-weight:700;margin-bottom:6px;">Thumbnail</div>
+                      <div class="thumb-box"><img id="pubThumb" alt="Selected thumbnail frame" /></div>
+                      <div id="pubTargets" class="sub" style="margin-top:8px;"></div>
+                    </div>
+                    <div id="pubPlatforms" class="grid-3" style="margin-bottom:0;"></div>
+                  </div>
+                  <div class="sub" style="font-weight:700;margin:10px 0 6px;">Publish history</div>
+                  <div id="pubHistory" class="list" style="max-height:160px;"></div>
                 </div>
               </div>
             </div>
@@ -212,29 +421,41 @@
           <div class="card" style="margin-bottom:16px;">
             <div class="card-head">
               <div>
-                <h3 class="card-title">🧠 Obsidian-Compatible Taste Vault (Interactive Knowledge Graph)</h3>
-                <div class="sub">Plain Markdown + YAML + [[wikilinks]] in <code>vault/</code> — click any node to view or edit, or open <code>vault/</code> directly in Obsidian!</div>
+                <h3 class="card-title">🧠 Taste Vault Knowledge Graph</h3>
+                <div class="sub">Scroll to zoom · drag the background to pan · drag nodes · click to open. Open <code>vault/</code> in Obsidian anytime.</div>
               </div>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                <select id="vaultChanFilter" style="width:auto;"></select>
-                <button id="btnConsolidate" class="btn btn-sm btn-primary">✨ Consolidate Rules</button>
+                <input id="graphSearch" class="input" placeholder="Highlight nodes…" style="width:200px;" aria-label="Highlight graph nodes" />
+                <select id="vaultChanFilter" style="width:auto;" aria-label="Channel filter"></select>
+                <button id="btnGraphFit" class="btn btn-sm" type="button">⤢ Fit</button>
+                <button id="btnConsolidate" class="btn btn-sm btn-primary" type="button">✨ Consolidate Rules</button>
               </div>
             </div>
-            <canvas id="vaultCanvas" width="1100" height="420"></canvas>
+            <div class="graph-wrap">
+              <canvas id="vaultCanvas" aria-label="Knowledge graph"></canvas>
+              <div id="graphTip" class="graph-tip hidden"></div>
+              <div class="graph-legend" id="graphLegend"></div>
+            </div>
+          </div>
+
+          <div class="card" style="margin-bottom:16px;">
+            <div class="card-head"><div><h3 class="card-title">📏 Learned Rules (conflicts auto-resolved)</h3><div class="sub">Only <strong>active</strong> rules reach the local LLM. A newer opposite instruction supersedes the old one; repeats reinforce confidence.</div></div></div>
+            <div id="rulesTable" class="list" style="max-height:260px;"></div>
           </div>
 
           <div class="split-left">
             <div class="card">
               <div class="card-head"><h3 class="card-title">📄 Vault Notes</h3></div>
-              <input id="vaultSearch" class="input" placeholder="Search mistakes, patterns, refs..." style="margin-bottom:10px;" />
+              <input id="vaultSearch" class="input" placeholder="Search (BM25 ranked)…" style="margin-bottom:10px;" aria-label="Search notes" />
               <div id="vaultNotesList" class="list"></div>
             </div>
             <div class="card">
               <div class="card-head">
                 <h3 id="notePathTitle" class="card-title mono">Select a note or graph node</h3>
-                <button id="btnSaveNote" class="btn btn-sm btn-primary" disabled>💾 Save Markdown</button>
+                <button id="btnSaveNote" class="btn btn-sm btn-primary" type="button" disabled>💾 Save Markdown</button>
               </div>
-              <textarea id="noteEditor" class="mono" rows="16" placeholder="Click any node in the Knowledge Graph or note on the left..."></textarea>
+              <div id="noteLinks" class="link-chips"></div>
+              <textarea id="noteEditor" class="mono" rows="16" placeholder="Click any node in the Knowledge Graph or note on the left..." aria-label="Note editor"></textarea>
             </div>
           </div>
         </section>
@@ -245,9 +466,9 @@
             <div class="card-head">
               <div>
                 <h3 class="card-title">🧬 Local LoRA / DPO Fine-Tuning &amp; OpenPipe Export</h3>
-                <div class="sub">Every rejected-vs-approved critique automatically builds TRL/Unsloth DPO pairs + OpenPipe SFT logs.</div>
+                <div class="sub">Every critique builds TRL/Unsloth DPO pairs; manual timeline/crop edits become gold-standard <code>chosen</code> examples.</div>
               </div>
-              <select id="dsChannel" style="width:auto;"></select>
+              <select id="dsChannel" style="width:auto;" aria-label="Dataset channel"></select>
             </div>
             <div id="dsCounts" class="kpi-grid" style="margin-bottom:12px;"></div>
             <label class="fl">1-Command Local GPU LoRA / DPO Fine-Tune (RTX 4070 → 500GB Cluster)</label>
@@ -264,48 +485,60 @@
               <div class="card-head">
                 <h3 class="card-title">🔌 Universal Model Router (Free Local → Top-Tier Clusters)</h3>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button class="btn btn-sm" data-preset="ollama">Ollama (GPU)</button>
-                  <button class="btn btn-sm" data-preset="cpu128">128GB RAM CPU</button>
-                  <button class="btn btn-sm" data-preset="lmstudio">LM Studio</button>
-                  <button class="btn btn-sm" data-preset="vllm_glm">vLLM (GLM-5.2/5.3)</button>
-                  <button class="btn btn-sm" data-preset="openpipe">OpenPipe</button>
+                  <button class="btn btn-sm" data-preset="ollama" type="button">Ollama (GPU)</button>
+                  <button class="btn btn-sm" data-preset="cpu128" type="button">128GB RAM CPU</button>
+                  <button class="btn btn-sm" data-preset="lmstudio" type="button">LM Studio</button>
+                  <button class="btn btn-sm" data-preset="vllm_glm" type="button">vLLM (GLM-5.2/5.3)</button>
+                  <button class="btn btn-sm" data-preset="openpipe" type="button">OpenPipe</button>
                 </div>
               </div>
               <form id="providersForm">
                 <div class="form-row">
-                  <div><label class="fl">Editor Provider</label><input id="pEdProv" class="input" /></div>
-                  <div><label class="fl">Editor Model (e.g. qwen3:14b, glm-5.2, openpipe:...)</label><input id="pEdModel" class="input" /></div>
+                  <div><label class="fl" for="pEdProv">Editor Provider</label><input id="pEdProv" class="input" /></div>
+                  <div><label class="fl" for="pEdModel">Editor Model (e.g. qwen3:14b, glm-5.2, openpipe:...)</label><input id="pEdModel" class="input" /></div>
                 </div>
                 <div class="form-row">
-                  <div><label class="fl">Editor OpenAI Base URL</label><input id="pEdUrl" class="input" /></div>
-                  <div><label class="fl">Editor API Key</label><input id="pEdKey" class="input" type="password" placeholder="Leave blank to keep existing" /></div>
+                  <div><label class="fl" for="pEdUrl">Editor OpenAI Base URL</label><input id="pEdUrl" class="input" /></div>
+                  <div><label class="fl" for="pEdKey">Editor API Key</label><input id="pEdKey" class="input" type="password" placeholder="Leave blank to keep existing" autocomplete="off" /></div>
                 </div>
                 <div class="form-row">
-                  <div><label class="fl">VL Eyes Base URL</label><input id="pVisUrl" class="input" /></div>
-                  <div><label class="fl">VL Eyes Model (e.g. qwen2.5vl:7b, qwen2.5-omni:7b)</label><input id="pVisModel" class="input" /></div>
+                  <div><label class="fl" for="pVisUrl">VL Eyes Base URL</label><input id="pVisUrl" class="input" /></div>
+                  <div><label class="fl" for="pVisModel">VL Eyes Model (qwen2.5vl:7b, qwen2.5-omni:7b…)</label><input id="pVisModel" class="input" /></div>
+                </div>
+                <div class="form-row">
+                  <div><label class="fl" for="pVisSheet">VL frames</label><select id="pVisSheet"><option value="false">4 labelled frames</option><option value="true">1 contact sheet (small models)</option></select></div>
+                  <div><label class="fl" for="pVisAudio">Send audio to Omni models</label><select id="pVisAudio"><option value="false">No</option><option value="true">Yes (20 s WAV excerpt)</option></select></div>
+                </div>
+                <div class="form-row">
+                  <div><label class="fl" for="pSttProv">Speech-to-Text (captions)</label><select id="pSttProv"><option value="auto">auto</option><option value="openai">OpenAI-compatible server</option><option value="whisper_cpp">whisper.cpp CLI</option><option value="none">Disabled</option></select></div>
+                  <div><label class="fl" for="pSttUrl">STT Base URL (/v1)</label><input id="pSttUrl" class="input" placeholder="http://127.0.0.1:8080/v1" /></div>
+                </div>
+                <div class="form-row">
+                  <div><label class="fl" for="pSttModel">STT model</label><input id="pSttModel" class="input" placeholder="whisper-1 / Systran/faster-whisper-small" /></div>
+                  <div><label class="fl" for="pWhisperModel">whisper.cpp model path</label><input id="pWhisperModel" class="input" placeholder="models/ggml-base.en.bin" /></div>
                 </div>
                 <div class="form-row">
                   <div>
-                    <label class="fl">Frontier Teacher Escalation</label>
+                    <label class="fl" for="pTeachEn">Frontier Teacher Escalation</label>
                     <select id="pTeachEn"><option value="false">Disabled ($0 100% Free Local)</option><option value="true">Enabled (Escalate on 2nd Reject)</option></select>
                   </div>
-                  <div><label class="fl">Teacher Model</label><input id="pTeachModel" class="input" placeholder="e.g. gemini-2.5-pro / claude-sonnet" /></div>
+                  <div><label class="fl" for="pTeachModel">Teacher Model</label><input id="pTeachModel" class="input" placeholder="any OpenAI-compatible model id" /></div>
                 </div>
                 <div class="form-row">
-                  <div><label class="fl">Teacher Base URL</label><input id="pTeachUrl" class="input" /></div>
-                  <div><label class="fl">Teacher API Key</label><input id="pTeachKey" class="input" type="password" placeholder="Optional" /></div>
+                  <div><label class="fl" for="pTeachUrl">Teacher Base URL</label><input id="pTeachUrl" class="input" /></div>
+                  <div><label class="fl" for="pTeachKey">Teacher API Key</label><input id="pTeachKey" class="input" type="password" placeholder="Optional" autocomplete="off" /></div>
                 </div>
                 <div class="form-row">
                   <div>
-                    <label class="fl">TTS Voice Provider</label>
+                    <label class="fl" for="pTts">TTS Voice Provider</label>
                     <select id="pTts"><option value="kokoro">Kokoro-82M (100% Free Local)</option><option value="elevenlabs">ElevenLabs (Optional Cloud)</option></select>
                   </div>
-                  <div><label class="fl">ElevenLabs Voice ID / Key</label><input id="pElVoice" class="input" placeholder="Voice ID (optional)" /></div>
+                  <div><label class="fl" for="pElVoice">ElevenLabs Voice ID</label><input id="pElVoice" class="input" placeholder="Voice ID (optional)" /></div>
                 </div>
                 <div class="form-row">
-                  <div><label class="fl">ElevenLabs API Key</label><input id="pElKey" class="input" type="password" placeholder="Optional" /></div>
+                  <div><label class="fl" for="pElKey">ElevenLabs API Key</label><input id="pElKey" class="input" type="password" placeholder="Optional" autocomplete="off" /></div>
                   <div>
-                    <label class="fl">OpenPipe Auto-Logging</label>
+                    <label class="fl" for="pOpEn">OpenPipe Auto-Logging</label>
                     <select id="pOpEn"><option value="false">Disabled</option><option value="true">Enabled</option></select>
                   </div>
                 </div>
@@ -325,6 +558,7 @@
                 </div>
                 <div id="updStatusBox" class="item" style="margin-bottom:12px;">
                   <div><strong>Status:</strong> <span id="updMsg">Checking...</span></div>
+                  <div id="updProgress" class="meter hidden" style="margin-top:6px;"><span></span></div>
                   <div id="updMeta" class="sub mono" style="margin-top:4px;"></div>
                 </div>
                 <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
@@ -334,33 +568,56 @@
                 <form id="updaterSettingsForm">
                   <div class="form-row">
                     <div>
-                      <label class="fl">Background Update Check</label>
+                      <label class="fl" for="uCheckEn">Background Update Check</label>
                       <select id="uCheckEn"><option value="true">Enabled</option><option value="false">Disabled</option></select>
                     </div>
                     <div>
-                      <label class="fl">Unattended Auto-Update (Server Mode)</label>
+                      <label class="fl" for="uAutoUpd">Unattended Auto-Update (Server Mode)</label>
                       <select id="uAutoUpd"><option value="false">Notify Only (Manual Click)</option><option value="true">Auto-Download &amp; Restart When Idle</option></select>
                     </div>
                   </div>
                   <div class="form-row">
-                    <div><label class="fl">Check Every (Minutes)</label><input id="uInterval" class="input" type="number" min="15" value="360" /></div>
-                    <div><label class="fl">GitHub Releases Repo</label><input id="uRepo" class="input" placeholder="solarr-hub/cutloop" /></div>
+                    <div><label class="fl" for="uInterval">Check Every (Minutes)</label><input id="uInterval" class="input" type="number" min="15" value="360" /></div>
+                    <div><label class="fl" for="uRepo">GitHub Releases Repo</label><input id="uRepo" class="input" placeholder="solarr-hub/cutloop" /></div>
                   </div>
                   <button class="btn btn-primary btn-sm" type="submit">💾 Save Update Settings</button>
                 </form>
               </div>
 
               <div class="card">
-                <div class="card-head"><h3 class="card-title">🔒 Studio Password &amp; Scaling</h3></div>
-                <p class="sub">Set a password before exposing CutLoop over a tunnel or LAN. Password is salted with PBKDF2-SHA256 in your local <code>.env</code> (never committed to Git).</p>
-                <form id="setPassForm" style="display:flex;gap:8px;margin-bottom:16px;">
-                  <input id="newStudioPass" class="input" type="password" placeholder="New password (min 8 chars)" minlength="8" required />
+                <div class="card-head"><h3 class="card-title">📣 Publishing &amp; Scaling</h3></div>
+                <form id="publishSettingsForm">
+                  <div class="form-row">
+                    <div><label class="fl" for="sPublicUrl">Public Studio URL (for signed media links)</label><input id="sPublicUrl" class="input" placeholder="https://studio.example.com" /></div>
+                    <div><label class="fl" for="sWebhook">Publish webhook URL</label><input id="sWebhook" class="input" placeholder="https://hooks.example.com/…" /></div>
+                  </div>
+                  <div class="form-row">
+                    <div><label class="fl" for="sWebhookSecret">Webhook HMAC secret</label><input id="sWebhookSecret" class="input" type="password" placeholder="Leave blank to keep" autocomplete="off" /></div>
+                    <div><label class="fl" for="sBuffer">Buffer access token</label><input id="sBuffer" class="input" type="password" placeholder="Leave blank to keep" autocomplete="off" /></div>
+                  </div>
+                  <div class="form-row">
+                    <div><label class="fl" for="sYtId">YouTube OAuth client ID</label><input id="sYtId" class="input" type="password" placeholder="Leave blank to keep" autocomplete="off" /></div>
+                    <div><label class="fl" for="sYtSecret">YouTube OAuth client secret</label><input id="sYtSecret" class="input" type="password" placeholder="Leave blank to keep" autocomplete="off" /></div>
+                  </div>
+                  <div class="form-row">
+                    <div><label class="fl" for="sYtToken">YouTube refresh token</label><input id="sYtToken" class="input" type="password" placeholder="Leave blank to keep" autocomplete="off" /></div>
+                    <div><label class="fl" for="sYtPrivacy">YouTube upload privacy</label><select id="sYtPrivacy"><option value="private">private (review first)</option><option value="unlisted">unlisted</option><option value="public">public</option></select></div>
+                  </div>
+                  <div class="form-row">
+                    <div><label class="fl" for="sQueue">Queue backend (restart needed)</label><select id="sQueue"><option value="sqlite">sqlite (single machine)</option><option value="redis">redis (multi-node cluster)</option></select></div>
+                    <div><label class="fl" for="sWorkers">Concurrent workers (restart needed)</label><input id="sWorkers" class="input" type="number" min="1" max="256" /></div>
+                  </div>
+                  <button class="btn btn-primary btn-sm" type="submit">💾 Save Publishing &amp; Scaling</button>
+                </form>
+              </div>
+
+              <div class="card">
+                <div class="card-head"><h3 class="card-title">🔒 Studio Password</h3></div>
+                <p class="sub">Set a password before exposing CutLoop over a tunnel or LAN. Password is salted with PBKDF2-SHA256 in your local <code>.env</code> (never committed to Git). Behind Nginx / Cloudflare set <code>CUTLOOP_TRUST_PROXY=true</code> so lockouts use the real client IP.</p>
+                <form id="setPassForm" style="display:flex;gap:8px;">
+                  <input id="newStudioPass" class="input" type="password" placeholder="New password (min 8 chars)" minlength="8" autocomplete="new-password" required aria-label="New Studio password" />
                   <button class="btn btn-primary" type="submit">Set Password</button>
                 </form>
-                <div class="item">
-                  <strong>Scaling from CPU Server → 500 GB VRAM Cluster:</strong>
-                  <p class="sub" style="margin:6px 0 0;">On a <strong>128 GB RAM CPU server</strong>, run Ollama with <code>qwen3:30b-a3b</code> (MoE) + <code>qwen2.5vl:7b</code> in RAM simultaneously and turn on <strong>Unattended Auto-Update</strong> above. When scaling to 500 GB VRAM clusters running GLM-5.2/5.3 or vLLM Multi-LoRA across 30+ channels, flip <code>QUEUE_BACKEND=redis</code> in <code>.env</code>.</p>
-                </div>
               </div>
             </div>
           </div>
@@ -369,15 +626,32 @@
     </div>
 
     <nav class="mobile-nav">
-      <button class="mbtn active" data-tab="overview">⚡<span>HQ</span></button>
-      <button class="mbtn" data-tab="channels">🎬<span>Ch</span></button>
-      <button class="mbtn" data-tab="review">👁️<span>Review</span></button>
-      <button class="mbtn" data-tab="vault">🧠<span>Vault</span></button>
-      <button class="mbtn" data-tab="training">🧬<span>DPO</span></button>
-      <button class="mbtn" data-tab="providers">⚙️<span>Setup</span></button>
+      <button class="mbtn active" data-tab="overview" type="button">⚡<span>HQ</span></button>
+      <button class="mbtn" data-tab="channels" type="button">🎬<span>Ch</span></button>
+      <button class="mbtn" data-tab="harvester" type="button">🌾<span>VODs</span></button>
+      <button class="mbtn" data-tab="review" type="button">👁️<span>Review</span></button>
+      <button class="mbtn" data-tab="vault" type="button">🧠<span>Vault</span></button>
+      <button class="mbtn" data-tab="providers" type="button">⚙️<span>Setup</span></button>
     </nav>
   </div>
-  <div id="toast" class="toast hidden"></div>
+
+  <div id="helpOverlay" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+    <div class="overlay-card">
+      <div class="card-head"><h3 id="helpTitle" class="card-title">⌨️ Clip Review Shortcuts</h3><button id="helpClose" class="btn btn-sm" type="button">Close (Esc)</button></div>
+      <table class="kbd-table">
+        <tr><td><kbd>Space</kbd></td><td>Play / pause (synced in Compare)</td></tr>
+        <tr><td><kbd>A</kbd></td><td>Approve clip</td></tr>
+        <tr><td><kbd>R</kbd></td><td>Reject → focus critique box (Ctrl+Enter sends Fix &amp; Learn)</td></tr>
+        <tr><td><kbd>T</kbd></td><td>Trash clip</td></tr>
+        <tr><td><kbd>J</kbd> / <kbd>K</kbd></td><td>Next / previous clip</td></tr>
+        <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>Seek −/+ 2 s</td></tr>
+        <tr><td><kbd>C</kbd> / <kbd>E</kbd> / <kbd>P</kbd></td><td>Compare / Timeline &amp; Crop / Publish</td></tr>
+        <tr><td><kbd>B</kbd></td><td>A/B toggle between compared versions</td></tr>
+        <tr><td><kbd>?</kbd></td><td>Show this help · <kbd>Esc</kbd> closes / leaves a text box</td></tr>
+      </table>
+    </div>
+  </div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   <script src="/static/app.js"></script>
 </body>
 </html>

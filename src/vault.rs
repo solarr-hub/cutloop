@@ -539,6 +539,8 @@ fn note_summary(n: &VaultNote) -> String {
         .unwrap_or(&n.title)
         .trim()
         .trim_start_matches("- ")
+        .replace("**", "")
+        .replace('`', "")
         .chars()
         .take(220)
         .collect()
