@@ -492,6 +492,7 @@ pub struct RenderReport {
     pub words: Vec<Word>,
     pub captions: Value,
     pub censored: usize,
+    pub loudness: Value,
 }
 
 impl RenderReport {
@@ -500,9 +501,199 @@ impl RenderReport {
             "duration_sec": (self.duration_sec * 100.0).round() / 100.0,
             "segments": self.segments.len(),
             "captions": self.captions,
-            "censored_words": self.censored
+            "censored_words": self.censored,
+            "loudness": self.loudness
         })
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loudness correction
+//
+// Single-pass dynamic `loudnorm` undershoots badly on short, peaky speech (a −20 LUFS voice
+// track typically lands near −17.5 LUFS instead of −14), and the final limiter can only lower
+// levels. So every render is measured afterwards with `ebur128` and, when it misses the target
+// by more than `LOUDNESS_TOLERANCE_LU`, its audio is re-encoded (video stream-copied) with a
+// measured gain into a 4× oversampled true-peak limiter. Because the limiter swallows part of
+// the gain, the gain is refined with a bracketed secant search over a few bounded passes.
+// ---------------------------------------------------------------------------------------------
+
+/// Integrated loudness must land within this many LU of the target.
+pub const LOUDNESS_TOLERANCE_LU: f64 = 0.5;
+/// Corrective encode passes before settling for the closest result.
+const MAX_LOUDNESS_PASSES: usize = 6;
+/// Never boost more than this (protects near-silent renders from turning noise into "speech").
+const MAX_LOUDNESS_GAIN_DB: f64 = 24.0;
+/// Below this the render is effectively silent (`anullsrc`, muted source) — leave it alone.
+const SILENT_LUFS: f64 = -60.0;
+/// AAC re-encoding adds inter-sample overshoot (~0.2 dB on speech, more on hard transients), so the
+/// limiter starts this far below the ceiling and is lowered further if an encoded pass still overshoots.
+const AAC_PEAK_HEADROOM_DB: f64 = 0.3;
+/// Encoded true peak may exceed the requested ceiling by at most this much.
+const TRUE_PEAK_TOLERANCE_DB: f64 = 0.1;
+
+/// How far a measured result is from spec: LU off target, plus a heavy penalty per dB of
+/// true peak over the ceiling. 0 = perfect; used to pick the best corrective pass.
+pub fn loudness_miss(lufs: f64, tp: f64, target: f64, true_peak: f64) -> f64 {
+    (lufs - target).abs() + 2.0 * (tp - true_peak - TRUE_PEAK_TOLERANCE_DB).max(0.0)
+}
+
+/// Audio filter for one corrective pass: gain, then a true-peak limiter at `true_peak` dBTP
+/// (oversampled to 192 kHz so inter-sample peaks are caught), back to 48 kHz stereo.
+pub fn loudness_fix_filter(gain_db: f64, true_peak: f64) -> String {
+    let limit = 10f64.powf(true_peak.clamp(-9.0, 0.0) / 20.0);
+    format!(
+        "aresample=192000,volume={gain_db:.2}dB,alimiter=limit={limit:.4}:attack=5:release=50:level=0,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
+    )
+}
+
+/// Next gain to try given the `(gain_db, measured_lufs)` history (first entry = the untouched
+/// render at 0 dB). Once the target is bracketed (one pass too quiet, one too loud) this
+/// interpolates inside the bracket, kept 15% away from either end so it always converges.
+/// Before that it extrapolates with a secant whose slope is clamped to [0.35, 1.0]: the limiter
+/// only ever makes an extra dB of gain worth *less* than 1 LU, never more.
+pub fn next_loudness_gain(history: &[(f64, f64)], target: f64) -> f64 {
+    let Some(&(g1, l1)) = history.last() else { return 0.0 };
+    let below = history.iter().filter(|p| p.1 < target).max_by(|a, b| a.0.total_cmp(&b.0));
+    let above = history.iter().filter(|p| p.1 > target).min_by(|a, b| a.0.total_cmp(&b.0));
+    if let (Some(&(g_lo, l_lo)), Some(&(g_hi, l_hi))) = (below, above)
+        && g_hi > g_lo
+        && l_hi > l_lo
+    {
+        let w = g_hi - g_lo;
+        let g = g_lo + (target - l_lo) * w / (l_hi - l_lo);
+        return g.clamp(g_lo + 0.15 * w, g_hi - 0.15 * w);
+    }
+    let slope = match history.len() {
+        0 | 1 => 1.0,
+        n => {
+            let (g0, l0) = history[n - 2];
+            if (g1 - g0).abs() < 1e-6 { 1.0 } else { ((l1 - l0) / (g1 - g0)).clamp(0.35, 1.0) }
+        }
+    };
+    (g1 + (target - l1) / slope).clamp(-MAX_LOUDNESS_GAIN_DB, MAX_LOUDNESS_GAIN_DB)
+}
+
+/// Measure integrated loudness (LUFS) and true peak (dBTP) of the first audio stream.
+async fn measure_loudness(path: &Path) -> Option<(f64, f64)> {
+    let out = crate::util::tokio_cmd("ffmpeg")
+        .args(["-hide_banner", "-nostats", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-af", "ebur128=peak=true", "-f", "null", "-"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    let (i, _, peak) = crate::probes::parse_ebur128_summary(&String::from_utf8_lossy(&out.stderr));
+    Some((i?, peak.unwrap_or(0.0)))
+}
+
+async fn ffmpeg_quiet(args: &[String]) -> Result<(), String> {
+    let out = crate::util::tokio_cmd("ffmpeg").args(args).stdin(Stdio::null()).kill_on_drop(true).output().await.map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        Err(err.lines().rev().take(4).collect::<Vec<_>>().join(" | "))
+    }
+}
+
+/// Bring `out_mp4`'s audio to `target` LUFS (±`LOUDNESS_TOLERANCE_LU`) without exceeding
+/// `true_peak` dBTP. Never fails the render: on any problem the original file is kept.
+async fn correct_loudness(out_mp4: &Path, target: f64, true_peak: f64, ctx: &JobCtx) -> Value {
+    let Some((start, start_tp)) = measure_loudness(out_mp4).await else {
+        return json!({"target_lufs": target, "skipped": "could not measure"});
+    };
+    let base = json!({"target_lufs": target, "true_peak_db": true_peak, "measured_before": start, "true_peak_before": start_tp});
+    let in_spec = |l: f64, tp: f64| (l - target).abs() <= LOUDNESS_TOLERANCE_LU && tp <= true_peak + TRUE_PEAK_TOLERANCE_DB;
+    if start < SILENT_LUFS {
+        return json!({"measured": start, "skipped": "silent audio", "passes": 0, "target_lufs": target});
+    }
+    if in_spec(start, start_tp) {
+        let mut v = base;
+        v["measured"] = json!(start);
+        v["true_peak"] = json!(start_tp);
+        v["passes"] = json!(0);
+        return v;
+    }
+
+    ctx.step(&format!("Loudness {start:.1} LUFS → correcting to {target:.1} LUFS..."));
+    let stem = out_mp4.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "render".into());
+    let dir = out_mp4.parent().map(Path::to_path_buf).unwrap_or_default();
+    let pass_file = |k: usize| dir.join(format!("{stem}.loudfix{k}.m4a"));
+    let mut history = vec![(0.0, start)];
+    // (miss, pass index, lufs, tp) of the best corrective pass so far.
+    let mut best: Option<(f64, usize, f64, f64)> = None;
+    let mut gain = next_loudness_gain(&history, target);
+    let mut ceiling = true_peak - AAC_PEAK_HEADROOM_DB;
+    for k in 0..MAX_LOUDNESS_PASSES {
+        ctx.progress(86.0 + k as f64, &format!("Loudness pass {}", k + 1));
+        let args: Vec<String> = vec![
+            "-y".into(), "-hide_banner".into(), "-loglevel".into(), "error".into(), "-i".into(), out_mp4.to_string_lossy().into(),
+            "-map".into(), "0:a:0".into(), "-vn".into(), "-af".into(), loudness_fix_filter(gain, ceiling),
+            "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-ar".into(), "48000".into(), pass_file(k).to_string_lossy().into(),
+        ];
+        if let Err(e) = ffmpeg_quiet(&args).await {
+            tracing::warn!(error = %e, "loudness correction pass failed — keeping original audio");
+            break;
+        }
+        let Some((lufs, tp)) = measure_loudness(&pass_file(k)).await else { break };
+        let miss = loudness_miss(lufs, tp, target, true_peak);
+        if best.is_none_or(|b| miss < b.0) {
+            best = Some((miss, k, lufs, tp));
+        }
+        if in_spec(lufs, tp) {
+            break;
+        }
+        if tp > true_peak + TRUE_PEAK_TOLERANCE_DB && ceiling > true_peak - 6.0 {
+            // The encoder overshot the limiter: lower the ceiling by the excess and retry the
+            // same gain. Earlier points were measured under the old ceiling, so drop them.
+            ceiling -= tp - true_peak + 0.1;
+            history.truncate(1);
+            continue;
+        }
+        history.push((gain, lufs));
+        let next = next_loudness_gain(&history, target);
+        if (next - gain).abs() < 0.05 {
+            break; // limiter-bound: more gain no longer moves the needle
+        }
+        gain = next;
+    }
+
+    let mut report = base;
+    match best {
+        Some((miss, k, lufs, tp)) if miss < loudness_miss(start, start_tp, target, true_peak) => {
+            let muxed = dir.join(format!("{stem}.loudfix.mp4"));
+            let args: Vec<String> = vec![
+                "-y".into(), "-hide_banner".into(), "-loglevel".into(), "error".into(),
+                "-i".into(), out_mp4.to_string_lossy().into(), "-i".into(), pass_file(k).to_string_lossy().into(),
+                "-map".into(), "0:v:0".into(), "-map".into(), "1:a:0".into(), "-c".into(), "copy".into(),
+                "-movflags".into(), "+faststart".into(), muxed.to_string_lossy().into(),
+            ];
+            match ffmpeg_quiet(&args).await.and_then(|_| std::fs::rename(&muxed, out_mp4).map_err(|e| e.to_string())) {
+                Ok(()) => {
+                    report["measured"] = json!(lufs);
+                    report["true_peak"] = json!(tp);
+                    report["passes"] = json!(k + 1);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "loudness remux failed — keeping original audio");
+                    let _ = std::fs::remove_file(&muxed);
+                    report["measured"] = json!(start);
+                    report["error"] = json!(e);
+                }
+            }
+        }
+        _ => {
+            report["measured"] = json!(start);
+            report["passes"] = json!(0);
+        }
+    }
+    for k in 0..MAX_LOUDNESS_PASSES {
+        let _ = std::fs::remove_file(pass_file(k));
+    }
+    report
 }
 
 /// Transcribe `media`, remap onto the output timeline, write `<out>.ass` and compute censor intervals.
@@ -639,8 +830,9 @@ async fn render_vod_clip(plan: &Value, out_mp4: &Path, ctx: &JobCtx) -> Result<R
             return Err(first_err);
         }
     }
+    let loudness = if has_audio { correct_loudness(out_mp4, post.target_lufs, post.true_peak, ctx).await } else { json!({"skipped": "source has no audio"}) };
 
-    Ok(RenderReport { duration_sec: total, segments, words, captions: cap_info, censored })
+    Ok(RenderReport { duration_sec: total, segments, words, captions: cap_info, censored, loudness })
 }
 
 fn is_image(p: &Path) -> bool {
@@ -740,7 +932,8 @@ async fn render_faceless(plan: &Value, out_mp4: &Path, ctx: &JobCtx) -> Result<R
     let cwd = ass.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
     ctx.step(&format!("Rendering {total:.1}s faceless explainer..."));
     run_ffmpeg(&args, cwd.as_deref(), total, ctx, 15.0, 85.0, "Rendering").await?;
-    Ok(RenderReport { duration_sec: total, segments, words, captions: cap_info, censored })
+    let loudness = correct_loudness(out_mp4, post.target_lufs, post.true_peak, ctx).await;
+    Ok(RenderReport { duration_sec: total, segments, words, captions: cap_info, censored, loudness })
 }
 
 #[cfg(test)]
@@ -836,6 +1029,59 @@ mod tests {
         let fc = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
         assert!(fc.contains("color=c=0x112233"));
         assert!(fc.contains("[1:a]aresample=48000,apad,atrim=0:5.000"));
+    }
+
+    #[test]
+    fn loudness_fix_filter_limits_true_peak_oversampled() {
+        let f = loudness_fix_filter(6.1, -1.5);
+        assert!(f.starts_with("aresample=192000,volume=6.10dB,alimiter=limit=0.8414:"), "{f}");
+        assert!(f.contains("level=0") && f.contains("aresample=48000"));
+        assert!(f.ends_with("channel_layouts=stereo"));
+        // out-of-range ceilings are clamped (alimiter rejects limit > 1)
+        assert!(loudness_fix_filter(0.0, 3.0).contains("limit=1.0000"));
+    }
+
+    /// Replays real measurements: a −20.1 LUFS TTS voice that single-pass loudnorm left at
+    /// −17.5 LUFS must reach −14 ± 0.5 LUFS within the pass budget under a limiter that eats gain.
+    #[test]
+    fn loudness_gain_search_converges_under_limiting() {
+        // simulated limiter: each dB above 4 dB of gain is only worth 0.4 LU
+        let model = |g: f64| -18.0 + if g <= 4.0 { g } else { 4.0 + (g - 4.0) * 0.4 };
+        let mut h = vec![(0.0, model(0.0))];
+        let mut hit = None;
+        for k in 0..MAX_LOUDNESS_PASSES {
+            let g = next_loudness_gain(&h, -14.0);
+            let l = model(g);
+            if (l + 14.0).abs() <= LOUDNESS_TOLERANCE_LU {
+                hit = Some(k + 1);
+                break;
+            }
+            h.push((g, l));
+        }
+        assert!(hit.is_some(), "did not converge: {h:?}");
+        // first guess is the plain measured gain; quieter → boost, louder → cut, linearly
+        assert!((next_loudness_gain(&[(0.0, -17.5)], -14.0) - 3.5).abs() < 1e-9);
+        assert!((next_loudness_gain(&[(0.0, -10.0)], -14.0) + 4.0).abs() < 1e-9);
+        // bracketed: stays strictly inside (6.9 dB too quiet, 12.2 dB too loud)
+        let g = next_loudness_gain(&[(0.0, -20.9), (6.9, -17.0), (12.2, -12.5)], -14.0);
+        assert!(g > 6.9 && g < 12.2, "{g}");
+        // never runs away on near-silence
+        assert!(next_loudness_gain(&[(0.0, -59.0)], -14.0) <= MAX_LOUDNESS_GAIN_DB);
+        assert_eq!(next_loudness_gain(&[], -14.0), 0.0);
+    }
+
+    #[test]
+    fn loudness_miss_penalises_true_peak_overs() {
+        assert_eq!(loudness_miss(-14.0, -1.5, -14.0, -1.5), 0.0);
+        assert!((loudness_miss(-17.5, -1.5, -14.0, -1.5) - 3.5).abs() < 1e-9);
+        // 0.7 dB over (beyond the 0.1 dB tolerance) costs more than 1 LU of loudness error
+        assert!(loudness_miss(-14.1, -0.8, -14.0, -1.5) > loudness_miss(-15.0, -1.6, -14.0, -1.5));
+    }
+
+    #[test]
+    fn render_report_json_includes_loudness() {
+        let r = RenderReport { loudness: json!({"measured": -14.1, "passes": 2}), ..Default::default() };
+        assert_eq!(r.to_json()["loudness"]["passes"], 2);
     }
 
     #[test]

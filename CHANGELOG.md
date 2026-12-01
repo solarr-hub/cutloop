@@ -2,6 +2,12 @@
 
 All notable changes to **CutLoop** are documented in this file.
 
+## [1.5.1] - 2026-12-01
+
+### Fixed
+- **Renders now actually hit the loudness target:** single-pass `loudnorm` left short, peaky speech 3–7 LU too quiet (a −14 LUFS plan typically came out at −17.5 to −21 LUFS). Every vod_clip and faceless render is now measured with EBU R128 after encoding and, if it misses the plan's `target_lufs` by more than ±0.5 LU or its true peak exceeds `true_peak_db`, its audio is corrected with a measured gain into a 4× oversampled true-peak limiter (video stream-copied, no re-encode). A bracketed gain search converges in 1–3 short audio passes; the encoded true peak is checked too, so AAC overshoot can't push it past the ceiling. Real TTS speech: −17.6 → −14.4 LUFS at −1.7 dBTP.
+- Render reports (`vl_report.render.loudness`) now show the measured loudness before and after, true peak and passes used. Silent renders are left untouched, and if correction fails the original render is kept.
+
 ## [1.5.0] - 2026-12-01
 
 ### Added
