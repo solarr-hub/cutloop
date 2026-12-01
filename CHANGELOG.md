@@ -2,6 +2,29 @@
 
 All notable changes to **CutLoop** are documented in this file.
 
+## [1.0.0] - 2026-12-01
+
+### Added
+- **Multi-Agent Studio & Hermes/OpenClaw Pure-Rust Engine (`src/agents.rs`, `src/scheduler.rs`):**
+  - 8 specialized agent roles: **Niche Finder**, **Clip Harvester & Scriptwriter**, **Video Editor**, **VL Quality Critic**, **Title Maker**, **Description & Hashtag Maker**, **Thumbnail/Hook Picker**, and **Vault Memory Curator**.
+  - 3 configurable Team Presets (**Solo Creator**, **Growth Squad**, **Media Factory**) with custom Agent Count, Target Channel Count, Concurrent Workers, and Per-Role Model Overrides.
+  - Editable Markdown `vault/agents/<role>/SOUL.md` & bounded `MEMORY.md` personas, self-improving procedural `vault/skills/<slug>/SKILL.md` library, SQLite `FTS5` cross-session memory recall, autonomous heartbeat/cron scheduler, and Discord/Telegram remote review card notifications.
+- **Unlimited Multi-Account Auto-Posting & Max Stat Tracking (`src/publisher.rs`, `src/db.rs`):**
+  - Encrypted per-channel OAuth2 account storage in SQLite supporting **unlimited YouTube Shorts (Data API v3), TikTok (Content Posting API v2), Instagram Reels (Meta Graph API), Webhook, Buffer, and n8n/Zapier accounts**.
+  - Auto-Post Schedule Calendar with natural spacing/jitter, automatic token refresh, exponential retry backoff, and daily rate-limit protection.
+  - Real Audience Performance Feedback Loop tracking Views, Stayed-to-Watch %, Avg View Duration, Likes, and Shares — automatically feeding wins/misses into the Taste Vault and calibrating the AI Critic.
+- **6-Dimension Self-Learning AI Rating & Viral Production Engine (`src/production.rs`):**
+  - Self-learning 6D Viral Readiness scorecard rating **The 3 Hooks (Visual 0–3s + Audio + Spoken)**, **Thumbnail**, **Title CTR**, **Description/SEO**, **Video Execution**, and **Playlist/Series Fit** (`0–100` + S/A/B/C grade + AI coaching tip).
+  - Pure-Rust motion-tracked 9:16 Auto-Reframe, Platform UI Safe-Zone Guard & Pre-Flight Compliance Check, local + Pexels/Pixabay B-Roll & Ken Burns engine, and multi-voice local TTS (`Kokoro-82M`, `Piper`, `F5-TTS`, `Chatterbox`, `ElevenLabs` + `-14 LUFS`).
+- **Guided Hardware-Aware Onboarding Wizard & Model Picker (`src/onboarding.rs`):**
+  - Live CPU/RAM/GPU/VRAM/Encoder/Dependency scan recommending ideal models across **8 hardware tiers**: OpenRouter Cloud (zero GPU), CPU 16 GB, CPU 32–64 GB, **CPU 128 GB+ Server**, **Budget/Legacy High-VRAM GPU (NVIDIA Tesla P40 24 GB / P100 / GTX 1080 / RTX 3060 with `llama.cpp` max-token/ctx/ngl tuning)**, 8–12 GB GPU, 16–24 GB GPU, and 48–500 GB VRAM Clusters.
+  - 1-click Ollama model pull + **30-Second Interactive Sandbox Demo**.
+- **Cluster Worker Mode, Cloud Storage Sync, Brain Packs & Diagnostics (`src/cluster.rs`):**
+  - `cutloop worker --hub <url> --token <key>` multi-node cluster heartbeats, Automated DPO/LoRA Eval Gate, **Cloud Storage Linking (Google Drive, Microsoft OneDrive, Dropbox, S3/R2, Desktop Sync Folder)**, 1-click Channel Brain `.zip` Export/Import, starter Niche Packs, and Sanitized Diagnostics Export.
+- **Native Desktop App Mode & Remote Phone Access Outside Wi-Fi (`src/remote.rs`, `assets/web/sw.js`, `assets/web/sexy.css`, `assets/web/studio_v1.js`):**
+  - `cutloop --desktop` chromeless desktop app window + Windows Desktop shortcut installer option.
+  - 1-click Cloudflare Quick/Named Tunnel & Tailscale phone access with mandatory PBKDF2 password gate, **Revoke All Sessions**, pure-Rust scannable **SVG QR Code**, root-scoped mobile PWA service worker (`/sw.js`), and obsidian glassmorphic UI polish + optional donation link.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added

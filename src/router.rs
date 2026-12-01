@@ -1,12 +1,26 @@
+//! Universal OpenAI-compatible model router + multimodal "VL Eyes v2".
+//!
+//! VL Eyes v2 extracts labelled keyframes (hook @0.5s, mid-clip, caption-heavy frame, end
+//! frame), builds a 2×2 contact sheet, optionally attaches a WAV excerpt for Omni models, and
+//! sends them with the 0-VRAM probe JSON to any OpenAI-compatible multimodal endpoint
+//! (Qwen2.5-VL, Qwen3-VL, Qwen2.5-Omni, MiniCPM-o, cloud VL). The reply is normalized into a
+//! per-category scorecard shown in Clip Review next to the inspected thumbnails.
+
+use crate::captions::{Word, chunk_words};
 use crate::config::load_settings;
+use crate::jobs::JobCtx;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use regex::Regex;
 use reqwest::Client;
 use serde_json::{Value, json};
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
+
+static THINK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<think>.*?</think>").unwrap());
+
+pub const SCORE_CATEGORIES: &[&str] = &["hook", "framing", "captions", "pacing", "audio", "visual_quality"];
 
 #[derive(Debug, Clone)]
 pub struct Endpoint {
@@ -18,14 +32,8 @@ pub struct Endpoint {
 
 pub fn editor_endpoint(channel_profile: Option<&Value>) -> Endpoint {
     let s = load_settings();
-    let custom_model = channel_profile
-        .and_then(|p| p["models"]["editor_model"].as_str())
-        .unwrap_or("")
-        .trim();
-    let custom_lora = channel_profile
-        .and_then(|p| p["models"]["editor_lora"].as_str())
-        .unwrap_or("")
-        .trim();
+    let custom_model = channel_profile.and_then(|p| p["models"]["editor_model"].as_str()).unwrap_or("").trim();
+    let custom_lora = channel_profile.and_then(|p| p["models"]["editor_lora"].as_str()).unwrap_or("").trim();
     let model = if !custom_lora.is_empty() && s.editor_provider == "vllm" {
         custom_lora.to_string()
     } else if !custom_model.is_empty() {
@@ -43,10 +51,7 @@ pub fn editor_endpoint(channel_profile: Option<&Value>) -> Endpoint {
 
 pub fn vision_endpoint(channel_profile: Option<&Value>) -> Endpoint {
     let s = load_settings();
-    let custom = channel_profile
-        .and_then(|p| p["models"]["vision_model"].as_str())
-        .unwrap_or("")
-        .trim();
+    let custom = channel_profile.and_then(|p| p["models"]["vision_model"].as_str()).unwrap_or("").trim();
     Endpoint {
         name: s.vision_provider,
         base_url: s.vision_base_url.trim_end_matches('/').to_string(),
@@ -68,31 +73,38 @@ pub fn teacher_endpoint() -> Option<Endpoint> {
     })
 }
 
+fn client(timeout_secs: u64) -> Result<Client, String> {
+    Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 pub async fn probe_endpoint(base_url: &str, api_key: &str) -> Value {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let client = Client::builder().timeout(Duration::from_secs(6)).build().unwrap();
-    let mut req = client.get(&url);
+    let Ok(c) = client(6) else {
+        return json!({"ok": false, "status": 0, "models": [], "error": "HTTP client init failed"});
+    };
+    let started = std::time::Instant::now();
+    let mut req = c.get(&url);
     if !api_key.is_empty() {
         req = req.bearer_auth(api_key);
     }
     match req.send().await {
         Ok(resp) => {
             let status = resp.status().as_u16();
+            let latency_ms = started.elapsed().as_millis() as u64;
             if status >= 400 {
                 let err = resp.text().await.unwrap_or_default();
-                return json!({"ok": false, "status": status, "models": [], "error": err.chars().take(200).collect::<String>()});
+                return json!({"ok": false, "status": status, "latency_ms": latency_ms, "models": [], "error": err.chars().take(200).collect::<String>()});
             }
             let body: Value = resp.json().await.unwrap_or(json!({}));
             let models: Vec<String> = body["data"]
                 .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|m| m["id"].as_str().map(String::from))
-                        .take(50)
-                        .collect()
-                })
+                .map(|arr| arr.iter().filter_map(|m| m["id"].as_str().map(String::from)).take(50).collect())
                 .unwrap_or_default();
-            json!({"ok": true, "status": status, "models": models})
+            json!({"ok": true, "status": status, "latency_ms": latency_ms, "models": models})
         }
         Err(e) => json!({"ok": false, "status": 0, "models": [], "error": e.to_string()}),
     }
@@ -104,196 +116,418 @@ async fn log_openpipe(messages: &Value, completion: &str, tags: Value) {
         return;
     }
     let url = format!("{}/report", s.openpipe_base_url.trim_end_matches('/'));
-    let client = Client::builder().timeout(Duration::from_secs(8)).build().unwrap();
+    let Ok(c) = client(8) else { return };
     let payload = json!({
         "reqPayload": {"messages": messages, "model": s.editor_model},
         "respPayload": {"choices": [{"message": {"role": "assistant", "content": completion}}]},
         "statusCode": 200,
         "tags": tags
     });
-    let _ = client.post(url).bearer_auth(&s.openpipe_api_key).json(&payload).send().await;
+    let _ = c.post(url).bearer_auth(&s.openpipe_api_key).json(&payload).send().await;
 }
 
-pub async fn chat_completion(
-    messages: Value,
-    ep: &Endpoint,
-    temperature: f32,
-    json_mode: bool,
-    openpipe_tags: Option<Value>,
-) -> Result<String, String> {
+pub async fn chat_completion(messages: Value, ep: &Endpoint, temperature: f32, json_mode: bool, openpipe_tags: Option<Value>) -> Result<String, String> {
     let url = format!("{}/chat/completions", ep.base_url.trim_end_matches('/'));
-    let client = Client::builder().timeout(Duration::from_secs(180)).build().map_err(|e| e.to_string())?;
-    let mut body = json!({
-        "model": ep.model,
-        "messages": messages,
-        "temperature": temperature,
-        "max_tokens": 2048
-    });
+    let c = client(300)?;
+    let max_toks = load_settings().llamacpp_max_tokens.clamp(256, 65536);
+    let mut body = json!({"model": ep.model, "messages": messages, "temperature": temperature, "max_tokens": max_toks});
     if json_mode {
         body["response_format"] = json!({"type": "json_object"});
     }
-
-    let mut resp = client
+    let mut resp = c
         .post(&url)
         .bearer_auth(&ep.api_key)
+        .header("HTTP-Referer", "https://github.com/solarr-hub/cutloop")
+        .header("X-Title", "CutLoop AI Video Studio")
         .json(&body)
         .send()
         .await
         .map_err(|e| e.to_string())?;
-
     if resp.status().as_u16() == 400 && json_mode {
         if let Some(obj) = body.as_object_mut() {
             obj.remove("response_format");
         }
-        resp = client
-            .post(&url)
-            .bearer_auth(&ep.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        resp = c.post(&url).bearer_auth(&ep.api_key).json(&body).send().await.map_err(|e| e.to_string())?;
     }
-
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
         let txt = resp.text().await.unwrap_or_default();
         return Err(format!("HTTP {code}: {}", txt.chars().take(240).collect::<String>()));
     }
-
     let data: Value = resp.json().await.map_err(|e| e.to_string())?;
-    let content = data["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-
+    let content = data["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string();
     if let Some(tags) = openpipe_tags {
         log_openpipe(&body["messages"], &content, tags).await;
     }
     Ok(content)
 }
 
+/// Pull the first JSON object out of a model reply (handles `<think>` blocks and ``` fences).
 pub fn extract_json_object(raw: &str) -> Result<Value, String> {
-    let think_re = Regex::new(r"(?is)<think>.*?</think>").unwrap();
-    let cleaned = think_re.replace_all(raw, "").trim().to_string();
-    let slice = if let (Some(s), Some(e)) = (cleaned.find('{'), cleaned.rfind('}')) {
-        if e > s { &cleaned[s..=e] } else { &cleaned }
-    } else {
-        &cleaned
+    let cleaned = THINK_RE.replace_all(raw, "").trim().to_string();
+    let slice = match (cleaned.find('{'), cleaned.rfind('}')) {
+        (Some(s), Some(e)) if e > s => &cleaned[s..=e],
+        _ => cleaned.as_str(),
     };
     serde_json::from_str::<Value>(slice).map_err(|e| format!("Invalid JSON from model: {e}"))
 }
 
-pub async fn chat_json(
-    messages: Value,
-    ep: &Endpoint,
-    temperature: f32,
-    openpipe_tags: Option<Value>,
-) -> Result<(Value, String), String> {
+pub async fn chat_json(messages: Value, ep: &Endpoint, temperature: f32, openpipe_tags: Option<Value>) -> Result<(Value, String), String> {
     let raw = chat_completion(messages, ep, temperature, true, openpipe_tags).await?;
     let parsed = extract_json_object(&raw)?;
     Ok((parsed, raw))
 }
 
-/// Sample evenly spaced keyframes as base64 JPEGs for OpenAI-compatible VL/Omni Eyes.
-fn sample_frames_b64(video_path: &Path, count: usize) -> Vec<String> {
-    let mut frames = Vec::new();
-    let Ok(tmp) = tempfile::tempdir() else {
-        return frames;
-    };
-    let path_str = video_path.to_string_lossy().to_string();
-    let dur: f64 = Command::new("ffprobe")
-        .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", &path_str])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f64>().ok())
-        .unwrap_or(10.0_f64)
-        .max(1.0);
-    let fps = (count as f64 / dur).max(0.05);
-    let out_pat = tmp.path().join("f_%02d.jpg");
-    let _ = Command::new("ffmpeg")
-        .args([
-            "-y", "-hide_banner", "-loglevel", "error",
-            "-i", &path_str,
-            "-vf", &format!("fps={fps:.4},scale=-2:512"),
-            "-frames:v", &count.to_string(),
-            "-q:v", "4",
-            &out_pat.to_string_lossy(),
-        ])
-        .output();
+// ---------------------------------------------------------------------------
+// VL Eyes v2
+// ---------------------------------------------------------------------------
 
-    if let Ok(rd) = std::fs::read_dir(tmp.path()) {
-        let mut paths: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jpg")).collect();
-        paths.sort();
-        for p in paths {
-            if let Ok(bytes) = std::fs::read(&p) {
-                frames.push(STANDARD.encode(bytes));
-            }
+#[derive(Debug, Clone, PartialEq)]
+pub struct InspectFrame {
+    pub label: String,
+    pub t: f64,
+    pub path: PathBuf,
+}
+
+/// Midpoint of the on-screen caption chunk with the most characters.
+pub fn caption_heavy_time(words: &[Word]) -> Option<f64> {
+    chunk_words(words, 4, 0.65)
+        .into_iter()
+        .max_by_key(|c| c.iter().map(|w| w.text.chars().count()).sum::<usize>())
+        .map(|c| (c[0].start + c.last().map(|w| w.end).unwrap_or(c[0].start)) / 2.0)
+}
+
+/// Labelled timestamps to inspect: hook @0.5s, mid-clip, caption-heavy, end frame.
+pub fn plan_inspection_times(dur: f64, caption_peak: Option<f64>) -> Vec<(String, f64)> {
+    let d = dur.max(0.6);
+    let clamp = |t: f64| t.clamp(0.0, (d - 0.15).max(0.0));
+    vec![
+        ("hook".into(), clamp(0.5)),
+        ("mid".into(), clamp(d / 2.0)),
+        ("captions".into(), clamp(caption_peak.unwrap_or(d * 0.3))),
+        ("end".into(), clamp(d - 0.3)),
+    ]
+}
+
+async fn extract_frame(video: &Path, t: f64, dest: &Path) -> bool {
+    tokio::process::Command::new("ffmpeg")
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-ss", &format!("{t:.3}"), "-i"])
+        .arg(video)
+        .args(["-frames:v", "1", "-vf", "scale=-2:640", "-q:v", "4"])
+        .arg(dest)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map(|o| o.status.success() && dest.exists())
+        .unwrap_or(false)
+}
+
+/// Compose up to 4 frames into a 2×2 contact sheet (pure Rust, `image` crate).
+pub fn build_contact_sheet(frames: &[PathBuf], out: &Path) -> Option<PathBuf> {
+    let (cw, ch) = (270u32, 480u32);
+    let mut sheet = image::RgbImage::from_pixel(cw * 2, ch * 2, image::Rgb([8, 12, 20]));
+    let mut placed = 0;
+    for (i, p) in frames.iter().take(4).enumerate() {
+        let Ok(img) = image::open(p) else { continue };
+        let thumb = img.resize_to_fill(cw, ch, image::imageops::FilterType::Triangle).to_rgb8();
+        let (x, y) = ((i as u32 % 2) * cw, (i as u32 / 2) * ch);
+        image::imageops::overlay(&mut sheet, &thumb, x as i64, y as i64);
+        placed += 1;
+    }
+    if placed == 0 {
+        return None;
+    }
+    sheet.save(out).ok().map(|_| out.to_path_buf())
+}
+
+async fn audio_excerpt_b64(video: &Path) -> Option<String> {
+    let tmp = tempfile::tempdir().ok()?;
+    let wav = tmp.path().join("eyes.wav");
+    let ok = tokio::process::Command::new("ffmpeg")
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-t", "20", "-i"])
+        .arg(video)
+        .args(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
+        .arg(&wav)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok {
+        return None;
+    }
+    tokio::fs::read(&wav).await.ok().map(|b| STANDARD.encode(b))
+}
+
+/// Deterministic probe-based scorecard (used when the VL endpoint is offline and to fill gaps).
+pub fn deterministic_scorecard(probes: &Value) -> (Value, Vec<Value>, i64) {
+    let mut defects = Vec::new();
+    let mut card = serde_json::Map::new();
+    let peak = probes["audio"]["true_peak_db"].as_f64().or(probes["audio"]["max_volume_db"].as_f64()).unwrap_or(-3.0);
+    let lufs = probes["audio"]["integrated_lufs"].as_f64();
+    let sharp = probes["video"]["sharpness_score"].as_f64().unwrap_or(60.0);
+    let silence = probes["pacing"]["silence_ratio"].as_f64().unwrap_or(0.0);
+    let (w, h) = (probes["video"]["width"].as_i64().unwrap_or(1080), probes["video"]["height"].as_i64().unwrap_or(1920));
+
+    let mut audio = 8.0;
+    if peak > -0.4 {
+        audio -= 4.0;
+        defects.push(json!({"category": "audio", "timestamp": "0:00", "issue": "Audio peak clipping detected", "suggested_patch": {"audio.target_lufs": -14.5}}));
+    }
+    if let Some(l) = lufs
+        && !(-17.5..=-10.5).contains(&l) {
+            audio -= 2.0;
+            defects.push(json!({"category": "audio", "timestamp": "0:00", "issue": format!("Integrated loudness {l:.1} LUFS is off the -14 LUFS target"), "suggested_patch": {"audio.target_lufs": -14.0}}));
+        }
+    card.insert("audio".into(), json!(audio));
+    let mut visual = (sharp / 10.0).clamp(2.0, 9.0);
+    if sharp < 35.0 {
+        visual = visual.min(4.0);
+        defects.push(json!({"category": "visual", "timestamp": "0:00", "issue": "Low sharpness / blurry footage", "suggested_patch": {"visual.min_height": 1080}}));
+    }
+    card.insert("visual_quality".into(), json!((visual * 10.0).round() / 10.0));
+    let mut pacing = 8.0;
+    if silence > 0.22 {
+        pacing = 4.0;
+        defects.push(json!({"category": "pacing", "timestamp": "0:00", "issue": "Excessive dead air", "suggested_patch": {"silence_trim.min_silence_sec": 0.25}}));
+    }
+    card.insert("pacing".into(), json!(pacing));
+    let vertical = h > w;
+    card.insert("framing".into(), json!(if vertical { 7.0 } else { 3.0 }));
+    if !vertical {
+        defects.push(json!({"category": "visual", "timestamp": "0:00", "issue": "Output is not vertical 9:16", "suggested_patch": {}}));
+    }
+    card.insert("hook".into(), json!(7.0));
+    card.insert("captions".into(), json!(6.0));
+    let avg: f64 = card.values().filter_map(|v| v.as_f64()).sum::<f64>() / card.len() as f64;
+    let score = (avg * 10.0).round() as i64 - 4 * defects.len() as i64;
+    (Value::Object(card), defects, score.clamp(0, 100))
+}
+
+/// Normalize a VL model reply into a stable report shape.
+pub fn normalize_vl_report(parsed: &Value, probes: &Value) -> Value {
+    let (fallback_card, fallback_defects, fallback_score) = deterministic_scorecard(probes);
+    let mut card = serde_json::Map::new();
+    for cat in SCORE_CATEGORIES {
+        let v = parsed["scorecard"][*cat]
+            .as_f64()
+            .or_else(|| parsed["scorecard"][*cat]["score"].as_f64())
+            .map(|v| if v > 10.0 { v / 10.0 } else { v })
+            .unwrap_or_else(|| fallback_card[*cat].as_f64().unwrap_or(6.0));
+        card.insert((*cat).into(), json!((v.clamp(0.0, 10.0) * 10.0).round() / 10.0));
+    }
+    let score = parsed["score"].as_f64().map(|s| if s <= 10.0 { s * 10.0 } else { s }).map(|s| s.round() as i64).unwrap_or(fallback_score).clamp(0, 100);
+    let verdict = match parsed["verdict"].as_str().map(|s| s.to_uppercase()) {
+        Some(v) if ["APPROVE", "RE_EDIT", "TRASH"].contains(&v.as_str()) => v,
+        _ => if score >= 80 { "APPROVE".into() } else { "RE_EDIT".into() },
+    };
+    let mut defects: Vec<Value> = parsed["defects"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|d| {
+                    let issue = d["issue"].as_str().or_else(|| d.as_str())?.trim().to_string();
+                    (!issue.is_empty()).then(|| {
+                        json!({
+                            "category": d["category"].as_str().unwrap_or("visual"),
+                            "timestamp": d["timestamp"].as_str().unwrap_or(""),
+                            "issue": issue,
+                            "suggested_patch": if d["suggested_patch"].is_object() { d["suggested_patch"].clone() } else { json!({}) }
+                        })
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Ground-truth probe defects (e.g. clipping) are always surfaced even if the model missed them.
+    for fd in fallback_defects {
+        if fd["category"] == "audio" && !defects.iter().any(|d| d["issue"] == fd["issue"]) {
+            defects.push(fd);
         }
     }
-    frames
+    let frame_notes = parsed["frames"].as_array().cloned().unwrap_or_default();
+    json!({
+        "verdict": verdict,
+        "score": score,
+        "summary": parsed["summary"].as_str().unwrap_or("").chars().take(800).collect::<String>(),
+        "scorecard": card,
+        "defects": defects,
+        "frame_notes": frame_notes
+    })
+}
+
+/// Options for one VL Eyes inspection.
+pub struct EyesOptions<'a> {
+    /// Folder that keeps the inspected thumbnails (served to Clip Review).
+    pub frames_dir: Option<PathBuf>,
+    /// Output-timeline words (to find the caption-heavy frame).
+    pub words: &'a [Word],
+    pub ctx: &'a JobCtx,
 }
 
 /// Evaluate a rendered MP4 using Local VL/Omni Eyes + deterministic 0-VRAM Signal Probes.
-pub async fn evaluate_video_with_eyes(
-    video_path: &Path,
-    probes: &Value,
-    channel_rules: &str,
-    channel_profile: Option<&Value>,
-    custom_focus: &str,
-) -> Value {
+pub async fn evaluate_video_with_eyes(video_path: &Path, probes: &Value, channel_rules: &str, channel_profile: Option<&Value>, custom_focus: &str, opts: EyesOptions<'_>) -> Value {
+    let s = load_settings();
     let ep = vision_endpoint(channel_profile);
-    let frames = sample_frames_b64(video_path, 6);
+    let dur = probes["video"]["duration_sec"].as_f64().unwrap_or(10.0);
+    let tmp = tempfile::tempdir().ok();
+    let dir = match (&opts.frames_dir, &tmp) {
+        (Some(d), _) => {
+            let _ = std::fs::create_dir_all(d);
+            d.clone()
+        }
+        (None, Some(t)) => t.path().to_path_buf(),
+        (None, None) => std::env::temp_dir(),
+    };
 
-    let sys = "You are CutLoop's Multimodal Video Critic ('The Eyes'). Inspect video frames alongside ground-truth FFmpeg/sharpness probes. Return STRICT JSON: {\"verdict\":\"APPROVE\"|\"RE_EDIT\"|\"TRASH\",\"score\":0-100,\"summary\":\"...\",\"defects\":[{\"category\":\"audio|pacing|visual|captions|hook\",\"timestamp\":\"0:xx\",\"issue\":\"...\",\"suggested_patch\":{}}]}";
+    opts.ctx.vl_step("frames", "VL Eyes: extracting hook / mid / caption / end keyframes...");
+    let mut frames = Vec::new();
+    for (label, t) in plan_inspection_times(dur, caption_heavy_time(opts.words)) {
+        let p = dir.join(format!("{label}.jpg"));
+        if extract_frame(video_path, t, &p).await {
+            frames.push(InspectFrame { label, t, path: p });
+        }
+    }
+    let sheet_path = dir.join("contact_sheet.jpg");
+    let frame_paths: Vec<PathBuf> = frames.iter().map(|f| f.path.clone()).collect();
+    let sheet = tokio::task::spawn_blocking(move || build_contact_sheet(&frame_paths, &sheet_path)).await.ok().flatten();
+
+    let sys = "You are CutLoop's Multimodal Video Critic ('The Eyes'). You see labelled keyframes from a vertical 9:16 Short plus ground-truth FFmpeg probes. Judge the 0-3s hook, subject framing/crop, caption legibility & safe-zone placement, pacing, audio balance and visual quality. Return STRICT JSON: {\"verdict\":\"APPROVE\"|\"RE_EDIT\"|\"TRASH\",\"score\":0-100,\"summary\":\"...\",\"scorecard\":{\"hook\":0-10,\"framing\":0-10,\"captions\":0-10,\"pacing\":0-10,\"audio\":0-10,\"visual_quality\":0-10},\"frames\":[{\"label\":\"hook|mid|captions|end\",\"notes\":\"...\"}],\"defects\":[{\"category\":\"audio|pacing|visual|captions|hook|framing\",\"timestamp\":\"0:xx\",\"issue\":\"...\",\"suggested_patch\":{\"dotted.plan.key\":value}}]}";
     let text_block = format!(
-        "CHANNEL RULES:\n{}\n\nGROUND-TRUTH PROBES:\n{}\n\nFOCUS: {}",
+        "CHANNEL RULES:\n{}\n\nGROUND-TRUTH PROBES:\n{}\n\nFOCUS: {}\n\nFRAMES (in order): {}",
         channel_rules.chars().take(2400).collect::<String>(),
         serde_json::to_string_pretty(probes).unwrap_or_default(),
-        if custom_focus.is_empty() { "Full QA: 0-3s hook, sharpness, pacing/dead air, audio loudness, captions." } else { custom_focus }
+        if custom_focus.is_empty() { "Full QA: 0-3s hook, framing, captions, pacing/dead air, audio loudness, sharpness." } else { custom_focus },
+        if s.vision_contact_sheet && sheet.is_some() {
+            "one 2x2 contact sheet — top-left HOOK @0.5s, top-right MID, bottom-left CAPTIONS, bottom-right END".to_string()
+        } else {
+            frames.iter().map(|f| format!("{} @{:.2}s", f.label.to_uppercase(), f.t)).collect::<Vec<_>>().join(", ")
+        }
     );
-
     let mut content = vec![json!({"type": "text", "text": text_block})];
-    for b64 in &frames {
-        content.push(json!({"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}")}}));
+    let encode = |p: &Path| std::fs::read(p).ok().map(|b| format!("data:image/jpeg;base64,{}", STANDARD.encode(b)));
+    if s.vision_contact_sheet {
+        if let Some(url) = sheet.as_deref().and_then(encode) {
+            content.push(json!({"type": "image_url", "image_url": {"url": url}}));
+        }
+    } else {
+        for f in &frames {
+            if let Some(url) = encode(&f.path) {
+                content.push(json!({"type": "text", "text": format!("Frame {} @{:.2}s:", f.label.to_uppercase(), f.t)}));
+                content.push(json!({"type": "image_url", "image_url": {"url": url}}));
+            }
+        }
     }
+    let mut sent_audio = false;
+    if s.vision_send_audio
+        && let Some(b64) = audio_excerpt_b64(video_path).await {
+            content.push(json!({"type": "input_audio", "input_audio": {"data": b64, "format": "wav"}}));
+            sent_audio = true;
+        }
+    let msgs = json!([{"role": "system", "content": sys}, {"role": "user", "content": content}]);
 
-    let msgs = json!([
-        {"role": "system", "content": sys},
-        {"role": "user", "content": content}
-    ]);
-
-    match chat_json(msgs, &ep, 0.2, None).await {
-        Ok((mut parsed, _)) => {
-            parsed["engine"] = json!(format!("{}:{}", ep.name, ep.model));
-            parsed["frames_inspected"] = json!(frames.len());
-            parsed
+    opts.ctx.vl_step("model", &format!("VL Eyes: {} inspecting {} frame(s){}...", ep.model, frames.len(), if sent_audio { " + audio" } else { "" }));
+    let frames_meta: Vec<Value> = frames
+        .iter()
+        .map(|f| json!({"label": f.label, "t": (f.t * 100.0).round() / 100.0, "file": f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()}))
+        .collect();
+    let mut report = match chat_json(msgs, &ep, 0.2, None).await {
+        Ok((parsed, _)) => {
+            let mut r = normalize_vl_report(&parsed, probes);
+            r["engine"] = json!(format!("{}:{}", ep.name, ep.model));
+            r
         }
         Err(err) => {
-            // Deterministic probe fallback when local VL server isn't running
-            let mut defects = Vec::new();
-            let mut score = 86i64;
-            if probes["audio"]["max_volume_db"].as_f64().unwrap_or(-2.0) > -0.4 {
-                defects.push(json!({"category": "audio", "timestamp": "0:00", "issue": "Audio peak clipping detected", "suggested_patch": {"audio.target_lufs": -14.5}}));
-                score -= 20;
-            }
-            if probes["video"]["sharpness_score"].as_f64().unwrap_or(100.0) < 35.0 {
-                defects.push(json!({"category": "visual", "timestamp": "0:00", "issue": "Low sharpness / blurry footage", "suggested_patch": {"visual.min_height": 1080}}));
-                score -= 25;
-            }
-            if probes["pacing"]["silence_ratio"].as_f64().unwrap_or(0.0) > 0.22 {
-                defects.push(json!({"category": "pacing", "timestamp": "0:00", "issue": "Excessive dead air", "suggested_patch": {"silence_trim.min_silence_sec": 0.25}}));
-                score -= 15;
-            }
-            let verdict = if score >= 80 && defects.is_empty() { "APPROVE" } else { "RE_EDIT" };
+            let (card, defects, score) = deterministic_scorecard(probes);
             json!({
-                "verdict": verdict,
-                "score": score.max(0),
-                "summary": format!("Deterministic probe QA completed (VL endpoint offline: {err})."),
+                "verdict": if score >= 80 && defects.is_empty() { "APPROVE" } else { "RE_EDIT" },
+                "score": score,
+                "summary": format!("Deterministic probe QA completed (VL endpoint offline: {}).", err.chars().take(160).collect::<String>()),
+                "scorecard": card,
                 "defects": defects,
-                "engine": "deterministic-probes-fallback",
-                "frames_inspected": frames.len()
+                "frame_notes": [],
+                "engine": "deterministic-probes-fallback"
             })
         }
+    };
+    report["frames"] = json!(frames_meta);
+    report["frames_inspected"] = json!(frames.len());
+    report["contact_sheet"] = json!(sheet.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()));
+    report["audio_inspected"] = json!(sent_audio);
+    opts.ctx.vl_step("done", &format!("VL Eyes verdict: {} ({}/100)", report["verdict"].as_str().unwrap_or("?"), report["score"]));
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_json_from_noisy_replies() {
+        assert_eq!(extract_json_object("<think>hmm {no}</think>```json\n{\"a\":1}\n```").unwrap()["a"], 1);
+        assert!(extract_json_object("no json here").is_err());
+    }
+
+    #[test]
+    fn inspection_times_are_labelled_and_clamped() {
+        let t = plan_inspection_times(20.0, Some(7.5));
+        assert_eq!(t.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(), vec!["hook", "mid", "captions", "end"]);
+        assert_eq!(t[0].1, 0.5);
+        assert_eq!(t[1].1, 10.0);
+        assert_eq!(t[2].1, 7.5);
+        assert!((t[3].1 - 19.7).abs() < 1e-9);
+        let short = plan_inspection_times(0.4, None);
+        assert!(short.iter().all(|(_, s)| *s <= 0.45 && *s >= 0.0));
+    }
+
+    #[test]
+    fn caption_heavy_picks_longest_chunk() {
+        let w = |s: f64, e: f64, t: &str| Word { start: s, end: e, text: t.into() };
+        let words = vec![w(0.0, 0.2, "hi."), w(2.0, 2.4, "extraordinarily"), w(2.4, 2.8, "complicated"), w(2.8, 3.0, "sentence")];
+        assert_eq!(caption_heavy_time(&words), Some(2.5));
+        assert_eq!(caption_heavy_time(&[]), None);
+    }
+
+    #[test]
+    fn normalizes_partial_model_reply() {
+        let probes = json!({"audio": {"true_peak_db": 0.0}, "video": {"sharpness_score": 70.0, "width": 1080, "height": 1920}, "pacing": {"silence_ratio": 0.05}});
+        let r = normalize_vl_report(&json!({"verdict": "approve", "score": 9.1, "scorecard": {"hook": 9, "captions": 85}, "defects": ["crop cuts off face", {"issue": ""}]}), &probes);
+        assert_eq!(r["verdict"], "APPROVE");
+        assert_eq!(r["score"], 91);
+        assert_eq!(r["scorecard"]["hook"], 9.0);
+        assert_eq!(r["scorecard"]["captions"], 8.5, "0-100 scale auto-converted");
+        assert!(r["scorecard"]["framing"].as_f64().is_some(), "missing categories filled from probes");
+        let issues: Vec<&str> = r["defects"].as_array().unwrap().iter().map(|d| d["issue"].as_str().unwrap()).collect();
+        assert!(issues.contains(&"crop cuts off face"));
+        assert!(issues.contains(&"Audio peak clipping detected"), "probe clipping always surfaced");
+        let bad = normalize_vl_report(&json!({"verdict": "maybe"}), &probes);
+        assert!(["APPROVE", "RE_EDIT"].contains(&bad["verdict"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn deterministic_scorecard_flags_problems() {
+        let (card, defects, score) = deterministic_scorecard(&json!({"audio": {"max_volume_db": 0.0, "integrated_lufs": -24.0}, "video": {"sharpness_score": 10.0, "width": 1920, "height": 1080}, "pacing": {"silence_ratio": 0.5}}));
+        assert_eq!(defects.len(), 5);
+        assert!(card["framing"].as_f64().unwrap() < 5.0);
+        assert!(score < 60);
+        let (_, clean, good) = deterministic_scorecard(&json!({"audio": {"true_peak_db": -1.5, "integrated_lufs": -14.0}, "video": {"sharpness_score": 80.0, "width": 1080, "height": 1920}, "pacing": {"silence_ratio": 0.02}}));
+        assert!(clean.is_empty());
+        assert!(good >= 70);
+    }
+
+    #[test]
+    fn contact_sheet_from_generated_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for i in 0..3u8 {
+            let p = dir.path().join(format!("f{i}.png"));
+            image::RgbImage::from_pixel(90, 160, image::Rgb([i * 80, 10, 10])).save(&p).unwrap();
+            paths.push(p);
+        }
+        let out = dir.path().join("sheet.png");
+        assert!(build_contact_sheet(&paths, &out).is_some());
+        let img = image::open(&out).unwrap();
+        assert_eq!((img.width(), img.height()), (540, 960));
+        assert!(build_contact_sheet(&[], &dir.path().join("none.png")).is_none());
     }
 }

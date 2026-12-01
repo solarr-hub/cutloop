@@ -1,8 +1,13 @@
+//! Built-in GitHub Releases auto-updater: SemVer comparison, streamed download with live SSE
+//! progress, mandatory `SHA256SUMS.txt` verification, executable-header checks, atomic binary
+//! swap with rollback, and graceful restart once no jobs are queued or running.
+
 use crate::config::load_settings;
 use crate::db;
 use chrono::Utc;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
@@ -25,6 +30,7 @@ static UPDATE_STATE: LazyLock<Mutex<UpdateStatus>> = LazyLock::new(|| {
         last_checked_at: None,
         status: "idle".to_string(),
         message: "Ready to check for updates.".to_string(),
+        progress_pct: None,
         auto_update: false,
         check_enabled: true,
         repo: "solarr-hub/cutloop".to_string(),
@@ -46,6 +52,7 @@ pub struct UpdateStatus {
     pub last_checked_at: Option<String>,
     pub status: String,
     pub message: String,
+    pub progress_pct: Option<f64>,
     pub auto_update: bool,
     pub check_enabled: bool,
     pub repo: String,
@@ -74,9 +81,16 @@ pub fn restart_requested() -> bool {
     RESTART_FLAG.load(Ordering::SeqCst)
 }
 
+/// Graceful shutdown without restart (SIGINT / SIGTERM / Ctrl+C).
+pub fn trigger_shutdown() {
+    crate::jobs::request_shutdown();
+    SHUTDOWN_NOTIFY.notify_waiters();
+    SHUTDOWN_NOTIFY.notify_one();
+}
+
 pub fn trigger_restart() {
     RESTART_FLAG.store(true, Ordering::SeqCst);
-    SHUTDOWN_NOTIFY.notify_waiters();
+    trigger_shutdown();
 }
 
 pub fn target_asset_name() -> Option<&'static str> {
@@ -90,52 +104,85 @@ pub fn target_asset_name() -> Option<&'static str> {
 
 pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     let clean = raw.trim().trim_start_matches(['v', 'V']);
-    let main = clean.split('-').next().unwrap_or(clean);
+    let main = clean.split(['-', '+']).next().unwrap_or(clean);
     let parts: Vec<&str> = main.split('.').collect();
-    if parts.is_empty() {
-        return None;
-    }
     let major = parts.first()?.parse::<u64>().ok()?;
     let minor = parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let patch = parts.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     Some((major, minor, patch))
 }
 
+/// Pre-releases (`-rc1`) sort below the same final version.
 pub fn is_newer(latest: &str, current: &str) -> bool {
     match (parse_semver(latest), parse_semver(current)) {
-        (Some(l), Some(c)) => l > c,
+        (Some(l), Some(c)) if l != c => l > c,
+        (Some(_), Some(_)) => {
+            let pre = |s: &str| s.trim().trim_start_matches(['v', 'V']).contains('-');
+            pre(current) && !pre(latest)
+        }
         _ => false,
     }
 }
 
+/// Find `asset`'s hash in a `sha256sum` style listing (`<hash>  <file>` or `<hash> *<file>`).
+pub fn parse_sha256sums(text: &str, asset: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let mut it = line.split_whitespace();
+        let hash = it.next()?.trim().to_lowercase();
+        let file = it.next()?.trim().trim_start_matches('*');
+        (file == asset && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit())).then_some(hash)
+    })
+}
+
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
-        let old = PathBuf::from(format!("{}.old", exe.display()));
-        if old.exists() {
-            let _ = fs::remove_file(&old);
-        }
-        let tmp = PathBuf::from(format!("{}.new", exe.display()));
-        if tmp.exists() {
-            let _ = fs::remove_file(&tmp);
+        for suffix in ["old", "new"] {
+            let p = PathBuf::from(format!("{}.{suffix}", exe.display()));
+            if p.exists() {
+                let _ = fs::remove_file(&p);
+            }
         }
     }
 }
 
 pub fn get_status() -> UpdateStatus {
     let s = load_settings();
-    let mut st = UPDATE_STATE.lock().unwrap().clone();
+    let mut st = UPDATE_STATE.lock().unwrap_or_else(|p| p.into_inner()).clone();
     st.auto_update = s.auto_update;
     st.check_enabled = s.update_check_enabled;
     st.repo = s.update_repo;
     st
 }
 
+/// Mutate the shared status and broadcast it to every Studio tab.
+fn update_state(f: impl FnOnce(&mut UpdateStatus)) -> UpdateStatus {
+    let snapshot = {
+        let mut st = UPDATE_STATE.lock().unwrap_or_else(|p| p.into_inner());
+        f(&mut st);
+        st.clone()
+    };
+    crate::events::publish("update", serde_json::to_value(&snapshot).unwrap_or(json!({})));
+    snapshot
+}
+
 fn http_client(timeout_secs: u64) -> Result<Client, String> {
     Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(10))
         .user_agent(format!("CutLoop/{CURRENT_VERSION}"))
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))
+}
+
+fn fail(now: Option<String>, msg: String) -> UpdateStatus {
+    update_state(|st| {
+        st.status = "error".into();
+        st.progress_pct = None;
+        if now.is_some() {
+            st.last_checked_at = now;
+        }
+        st.message = msg;
+    })
 }
 
 pub async fn check_for_updates() -> UpdateStatus {
@@ -143,128 +190,77 @@ pub async fn check_for_updates() -> UpdateStatus {
     let repo = s.update_repo.trim().trim_matches('/').to_string();
     let now = Utc::now().to_rfc3339();
     let wanted_asset = target_asset_name();
-
-    {
-        let mut st = UPDATE_STATE.lock().unwrap();
-        st.status = "checking".to_string();
+    update_state(|st| {
+        st.status = "checking".into();
         st.repo = repo.clone();
         st.auto_update = s.auto_update;
         st.check_enabled = s.update_check_enabled;
-    }
-
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    });
     let client = match http_client(20) {
         Ok(c) => c,
-        Err(e) => {
-            let mut st = UPDATE_STATE.lock().unwrap();
-            st.status = "error".to_string();
-            st.last_checked_at = Some(now);
-            st.message = e;
-            return st.clone();
-        }
+        Err(e) => return fail(Some(now), e),
     };
-
-    match client.get(&url).header("Accept", "application/vnd.github+json").send().await {
-        Ok(resp) => {
-            let code = resp.status();
-            if code.as_u16() == 404 {
-                let mut st = UPDATE_STATE.lock().unwrap();
-                st.status = "up_to_date".to_string();
-                st.last_checked_at = Some(now);
-                st.update_available = false;
-                st.message = format!("No published GitHub release found yet for {repo} (running v{CURRENT_VERSION}).");
-                return st.clone();
-            }
-            if !code.is_success() {
-                let mut st = UPDATE_STATE.lock().unwrap();
-                st.status = "error".to_string();
-                st.last_checked_at = Some(now);
-                st.message = format!("GitHub API returned HTTP {code}");
-                return st.clone();
-            }
-            match resp.json::<GhRelease>().await {
-                Ok(rel) => {
-                    let latest = rel.tag_name.trim_start_matches(['v', 'V']).to_string();
-                    let newer = is_newer(&latest, CURRENT_VERSION);
-                    let matched_asset = wanted_asset.and_then(|name| {
-                        rel.assets
-                            .iter()
-                            .find(|a| a.name == name)
-                            .map(|a| a.browser_download_url.clone())
-                    });
-
-                    let mut st = UPDATE_STATE.lock().unwrap();
-                    st.latest_version = Some(latest.clone());
-                    st.update_available = newer;
-                    st.release_url = rel.html_url;
-                    st.release_notes = rel.body.map(|b| b.chars().take(1200).collect());
-                    st.asset_name = wanted_asset.map(|s| s.to_string());
-                    st.asset_url = matched_asset.clone();
-                    st.last_checked_at = Some(now);
-                    if newer {
-                        if matched_asset.is_some() {
-                            st.status = "update_available".to_string();
-                            st.message = format!("CutLoop v{latest} is available (running v{CURRENT_VERSION}).");
-                        } else {
-                            st.status = "update_building".to_string();
-                            st.message = format!(
-                                "Release v{latest} found, but binary for {}/{} is still building or unavailable.",
-                                std::env::consts::OS,
-                                std::env::consts::ARCH
-                            );
-                        }
-                    } else {
-                        st.status = "up_to_date".to_string();
-                        st.message = format!("You are up to date (v{CURRENT_VERSION}).");
-                    }
-                    st.clone()
-                }
-                Err(e) => {
-                    let mut st = UPDATE_STATE.lock().unwrap();
-                    st.status = "error".to_string();
-                    st.last_checked_at = Some(now);
-                    st.message = format!("Invalid GitHub release payload: {e}");
-                    st.clone()
-                }
-            }
-        }
-        Err(e) => {
-            let mut st = UPDATE_STATE.lock().unwrap();
-            st.status = "error".to_string();
-            st.last_checked_at = Some(now);
-            st.message = format!("Update check failed (offline?): {e}");
-            st.clone()
-        }
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let resp = match client.get(&url).header("Accept", "application/vnd.github+json").send().await {
+        Ok(r) => r,
+        Err(e) => return fail(Some(now), format!("Update check failed (offline?): {e}")),
+    };
+    let code = resp.status();
+    if code.as_u16() == 404 {
+        return update_state(|st| {
+            st.status = "up_to_date".into();
+            st.last_checked_at = Some(now.clone());
+            st.update_available = false;
+            st.message = format!("No published GitHub release found yet for {repo} (running v{CURRENT_VERSION}).");
+        });
     }
+    if !code.is_success() {
+        return fail(Some(now), format!("GitHub API returned HTTP {code}"));
+    }
+    let rel = match resp.json::<GhRelease>().await {
+        Ok(r) => r,
+        Err(e) => return fail(Some(now), format!("Invalid GitHub release payload: {e}")),
+    };
+    let latest = rel.tag_name.trim_start_matches(['v', 'V']).to_string();
+    let newer = is_newer(&latest, CURRENT_VERSION);
+    let matched_asset = wanted_asset.and_then(|name| rel.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.clone()));
+    update_state(|st| {
+        st.latest_version = Some(latest.clone());
+        st.update_available = newer;
+        st.release_url = rel.html_url.clone();
+        st.release_notes = rel.body.as_ref().map(|b| b.chars().take(1200).collect());
+        st.asset_name = wanted_asset.map(|s| s.to_string());
+        st.asset_url = matched_asset.clone();
+        st.last_checked_at = Some(now.clone());
+        st.progress_pct = None;
+        if newer && matched_asset.is_some() {
+            st.status = "update_available".into();
+            st.message = format!("CutLoop v{latest} is available (running v{CURRENT_VERSION}).");
+        } else if newer {
+            st.status = "update_building".into();
+            st.message = format!("Release v{latest} found, but the {}/{} binary is still building or unavailable.", std::env::consts::OS, std::env::consts::ARCH);
+        } else {
+            st.status = "up_to_date".into();
+            st.message = format!("You are up to date (v{CURRENT_VERSION}).");
+        }
+    })
 }
 
-fn verify_binary_magic(bytes: &[u8]) -> Result<(), String> {
+pub fn verify_binary_magic(bytes: &[u8]) -> Result<(), String> {
+    verify_binary_magic_for(std::env::consts::OS, bytes)
+}
+
+pub fn verify_binary_magic_for(os: &str, bytes: &[u8]) -> Result<(), String> {
     if bytes.len() < 1024 * 100 {
         return Err(format!("Downloaded file too small ({} bytes) — aborting update.", bytes.len()));
     }
-    match std::env::consts::OS {
-        "windows" => {
-            if &bytes[0..2] != b"MZ" {
-                return Err("Downloaded file is not a valid Windows executable (missing MZ header).".to_string());
-            }
-        }
-        "linux" => {
-            if &bytes[0..4] != b"\x7fELF" {
-                return Err("Downloaded file is not a valid Linux ELF binary.".to_string());
-            }
-        }
-        "macos" => {
-            let magic = &bytes[0..4];
-            let valid = magic == [0xCF, 0xFA, 0xED, 0xFE]
-                || magic == [0xCE, 0xFA, 0xED, 0xFE]
-                || magic == [0xCA, 0xFE, 0xBA, 0xBE];
-            if !valid {
-                return Err("Downloaded file is not a valid macOS Mach-O binary.".to_string());
-            }
-        }
-        _ => {}
-    }
-    Ok(())
+    let ok = match os {
+        "windows" => &bytes[0..2] == b"MZ",
+        "linux" => &bytes[0..4] == b"\x7fELF",
+        "macos" => matches!(bytes[0..4], [0xCF, 0xFA, 0xED, 0xFE] | [0xCE, 0xFA, 0xED, 0xFE] | [0xCA, 0xFE, 0xBA, 0xBE]),
+        _ => true,
+    };
+    if ok { Ok(()) } else { Err(format!("Downloaded file is not a valid {os} executable — aborting update.")) }
 }
 
 async fn fetch_expected_sha256(client: &Client, repo: &str, tag: &str, asset_name: &str) -> Option<String> {
@@ -273,18 +269,7 @@ async fn fetch_expected_sha256(client: &Client, repo: &str, tag: &str, asset_nam
     if !resp.status().is_success() {
         return None;
     }
-    let text = resp.text().await.ok()?;
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 2 {
-            let hash = parts[0].trim().to_lowercase();
-            let file = parts[1].trim().trim_start_matches('*');
-            if file == asset_name && hash.len() == 64 {
-                return Some(hash);
-            }
-        }
-    }
-    None
+    parse_sha256sums(&resp.text().await.ok()?, asset_name)
 }
 
 pub async fn apply_update(force: bool) -> Result<UpdateStatus, String> {
@@ -292,92 +277,77 @@ pub async fn apply_update(force: bool) -> Result<UpdateStatus, String> {
     if !status.update_available && !force {
         return Ok(status);
     }
-    let asset_name = status
-        .asset_name
-        .clone()
-        .ok_or_else(|| format!("No prebuilt binary target for {}/{}", std::env::consts::OS, std::env::consts::ARCH))?;
-    let asset_url = status
-        .asset_url
-        .clone()
-        .ok_or_else(|| "Release binary asset is not available yet — GitHub Actions may still be building it.".to_string())?;
-    let latest_ver = status
-        .latest_version
-        .clone()
-        .unwrap_or_else(|| "latest".to_string());
-
-    {
-        let mut st = UPDATE_STATE.lock().unwrap();
-        st.status = "downloading".to_string();
+    let asset_name = status.asset_name.clone().ok_or_else(|| format!("No prebuilt binary target for {}/{}", std::env::consts::OS, std::env::consts::ARCH))?;
+    let asset_url = status.asset_url.clone().ok_or_else(|| "Release binary asset is not available yet — GitHub Actions may still be building it.".to_string())?;
+    let latest_ver = status.latest_version.clone().unwrap_or_else(|| "latest".to_string());
+    update_state(|st| {
+        st.status = "downloading".into();
+        st.progress_pct = Some(0.0);
         st.message = format!("Downloading CutLoop v{latest_ver} ({asset_name})...");
-    }
+    });
 
-    let client = http_client(180)?;
-    let resp = client
-        .get(&asset_url)
-        .send()
-        .await
-        .map_err(|e| format!("Download failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Download failed with HTTP {}", resp.status()));
-    }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading update bytes: {e}"))?;
-
-    verify_binary_magic(&bytes)?;
-
-    // Verify SHA-256 checksum if SHA256SUMS.txt is published in the release
-    let actual_sha = hex::encode(Sha256::digest(&bytes));
+    let client = http_client(600)?;
+    // Verify the checksum listing exists *before* downloading tens of MB.
     let tag_v = format!("v{}", latest_ver.trim_start_matches(['v', 'V']));
-    if let Some(expected_sha) = fetch_expected_sha256(&client, &status.repo, &tag_v, &asset_name).await {
-        if actual_sha != expected_sha {
-            let err = format!("SHA-256 mismatch! Expected {expected_sha}, got {actual_sha}");
-            let mut st = UPDATE_STATE.lock().unwrap();
-            st.status = "error".to_string();
-            st.message = err.clone();
-            return Err(err);
+    let expected_sha = fetch_expected_sha256(&client, &status.repo, &tag_v, &asset_name).await.ok_or_else(|| {
+        let e = format!("SHA256SUMS.txt for {asset_name} is missing from release {tag_v} — refusing an unverifiable update.");
+        fail(None, e.clone());
+        e
+    })?;
+
+    let mut resp = client.get(&asset_url).send().await.map_err(|e| format!("Download failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(fail(None, format!("Download failed with HTTP {}", resp.status())).message);
+    }
+    let total = resp.content_length().unwrap_or(0);
+    let mut bytes: Vec<u8> = Vec::with_capacity(total as usize);
+    let mut last_pct = -10.0;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Failed reading update bytes: {e}"))? {
+        bytes.extend_from_slice(&chunk);
+        if total > 0 {
+            let pct = (bytes.len() as f64 / total as f64 * 100.0).min(100.0);
+            if pct - last_pct >= 5.0 {
+                last_pct = pct;
+                update_state(|st| st.progress_pct = Some((pct * 10.0).round() / 10.0));
+            }
         }
     }
 
-    // Atomic binary swap (works on both Windows and Linux/macOS!)
+    verify_binary_magic(&bytes).map_err(|e| fail(None, e).message)?;
+    let actual_sha = hex::encode(Sha256::digest(&bytes));
+    if actual_sha != expected_sha {
+        return Err(fail(None, format!("SHA-256 mismatch! Expected {expected_sha}, got {actual_sha}")).message);
+    }
+
+    // Atomic binary swap (works on Windows and Linux/macOS) with rollback.
     let current_exe = std::env::current_exe().map_err(|e| format!("Cannot locate current executable: {e}"))?;
     let new_path = PathBuf::from(format!("{}.new", current_exe.display()));
     let backup_path = PathBuf::from(format!("{}.old", current_exe.display()));
-
     fs::write(&new_path, &bytes).map_err(|e| format!("Failed writing staged binary (check folder permissions): {e}"))?;
-
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&new_path, fs::Permissions::from_mode(0o755));
     }
-
     let _ = fs::remove_file(&backup_path);
-    // Keep previous binary as .old backup before swapping new binary in place
     if let Err(e) = fs::rename(&current_exe, &backup_path) {
         let _ = fs::remove_file(&new_path);
-        return Err(format!("Failed moving active binary to backup: {e}"));
+        return Err(fail(None, format!("Failed moving active binary to backup: {e}")).message);
     }
     if let Err(e) = fs::rename(&new_path, &current_exe) {
-        // Rollback immediately on failure
         let _ = fs::rename(&backup_path, &current_exe);
-        return Err(format!("Failed activating updated binary (rolled back safely): {e}"));
+        return Err(fail(None, format!("Failed activating updated binary (rolled back safely): {e}")).message);
     }
-
-    let mut st = UPDATE_STATE.lock().unwrap();
-    st.status = "updated_pending_restart".to_string();
-    st.update_available = false;
-    st.message = format!(
-        "Updated cleanly to v{latest_ver} (SHA-256: {}...). Restarting CutLoop...",
-        &actual_sha[..12]
-    );
-    Ok(st.clone())
+    Ok(update_state(|st| {
+        st.status = "updated_pending_restart".into();
+        st.update_available = false;
+        st.progress_pct = Some(100.0);
+        st.message = format!("Updated cleanly to v{latest_ver} (SHA-256: {}...). Restarting CutLoop...", &actual_sha[..12]);
+    }))
 }
 
 pub fn spawn_background_watcher() {
     tokio::spawn(async move {
-        // Initial delayed check (8s after startup so server boots instantaneously)
         tokio::time::sleep(Duration::from_secs(8)).await;
         loop {
             let s = load_settings();
@@ -385,39 +355,83 @@ pub fn spawn_background_watcher() {
             if s.update_check_enabled {
                 let st = check_for_updates().await;
                 if st.update_available && st.asset_url.is_some() && s.auto_update {
-                    // Never interrupt an active render or critique job!
-                    let active_jobs = db::list_jobs(30)
-                        .into_iter()
-                        .filter(|j| j.status == "running")
-                        .count();
-                    if active_jobs == 0 {
-                        println!(
-                            "[Auto-Updater] New release v{} found — downloading and installing automatically...",
-                            st.latest_version.clone().unwrap_or_default()
-                        );
+                    // Never interrupt an active render, critique or harvest job.
+                    let active = db::count_active_jobs();
+                    if active == 0 {
+                        tracing::info!(version = ?st.latest_version, "auto-updater installing new release");
                         match apply_update(false).await {
                             Ok(done) if done.status == "updated_pending_restart" => {
-                                println!("[Auto-Updater] {} Triggering clean restart.", done.message);
+                                tracing::info!("{} Triggering clean restart.", done.message);
                                 tokio::time::sleep(Duration::from_millis(500)).await;
                                 trigger_restart();
                                 return;
                             }
                             Ok(_) => {}
-                            Err(e) => {
-                                eprintln!("[Auto-Updater] Auto-update failed (will retry later): {e}");
-                            }
+                            Err(e) => tracing::warn!(error = %e, "auto-update failed (will retry later)"),
                         }
                     } else {
-                        let mut guard = UPDATE_STATE.lock().unwrap();
-                        guard.message = format!(
-                            "v{} ready for auto-update — waiting for {} active job(s) to finish.",
-                            st.latest_version.unwrap_or_default(),
-                            active_jobs
-                        );
+                        update_state(|g| {
+                            g.message = format!("v{} ready for auto-update — waiting for {active} active job(s) to finish.", st.latest_version.clone().unwrap_or_default());
+                        });
                     }
                 }
             }
             tokio::time::sleep(Duration::from_secs(interval_min * 60)).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_parsing_and_ordering() {
+        assert_eq!(parse_semver("v1.2.3"), Some((1, 2, 3)));
+        assert_eq!(parse_semver("0.3"), Some((0, 3, 0)));
+        assert_eq!(parse_semver("2.0.0-rc.1+build5"), Some((2, 0, 0)));
+        assert_eq!(parse_semver("garbage"), None);
+        assert!(is_newer("0.3.0", "0.2.0"));
+        assert!(is_newer("v0.10.0", "0.9.9"), "numeric, not lexicographic");
+        assert!(!is_newer("0.2.0", "0.2.0"));
+        assert!(!is_newer("0.1.9", "0.2.0"));
+        assert!(is_newer("1.0.0", "1.0.0-rc1"), "final beats its pre-release");
+        assert!(!is_newer("1.0.0-rc2", "1.0.0"));
+        assert!(!is_newer("bad", "0.1.0"));
+    }
+
+    #[test]
+    fn sha256sums_parsing() {
+        let h = "a".repeat(64);
+        let txt = format!("{h}  cutloop-linux-x86_64\n{}  *cutloop-windows-x86_64.exe\nshort  cutloop-macos-arm64\n", "B".repeat(64));
+        assert_eq!(parse_sha256sums(&txt, "cutloop-linux-x86_64"), Some(h));
+        assert_eq!(parse_sha256sums(&txt, "cutloop-windows-x86_64.exe"), Some("b".repeat(64)));
+        assert_eq!(parse_sha256sums(&txt, "cutloop-macos-arm64"), None, "malformed hash rejected");
+        assert_eq!(parse_sha256sums(&txt, "missing"), None);
+    }
+
+    #[test]
+    fn binary_magic_checks() {
+        let mut pe = vec![0u8; 200 * 1024];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        assert!(verify_binary_magic_for("windows", &pe).is_ok());
+        assert!(verify_binary_magic_for("linux", &pe).is_err());
+        let mut elf = vec![0u8; 200 * 1024];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        assert!(verify_binary_magic_for("linux", &elf).is_ok());
+        let mut macho = vec![0u8; 200 * 1024];
+        macho[..4].copy_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]);
+        assert!(verify_binary_magic_for("macos", &macho).is_ok());
+        assert!(verify_binary_magic_for("windows", b"MZ").unwrap_err().contains("too small"));
+    }
+
+    #[test]
+    fn asset_names_match_release_workflow() {
+        let wf = include_str!("../.github/workflows/release.yml");
+        for name in ["cutloop-windows-x86_64.exe", "cutloop-linux-x86_64", "cutloop-macos-arm64"] {
+            assert!(wf.contains(name), "release.yml must publish {name}");
+        }
+        assert!(wf.contains("SHA256SUMS.txt"));
+    }
 }

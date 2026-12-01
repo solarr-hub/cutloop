@@ -1,74 +1,136 @@
+//! Axum HTTP API + embedded Web Studio PWA.
+
+use crate::audio_lib;
 use crate::auth::{
-    COOKIE_NAME, SESSION_TTL_SEC, check_rate_limit, clear_failed_login, client_ip_from_headers,
-    create_session_token, is_password_enabled, record_failed_login, set_password,
+    COOKIE_NAME, SESSION_TTL_SEC, check_rate_limit, clear_failed_login, client_ip, create_session_token, is_password_enabled, record_failed_login, set_password,
     verify_headers_session, verify_password,
 };
-use crate::config::{exports_dir, load_settings, save_env_updates, uploads_dir};
+use crate::config::{backups_dir, load_settings, save_env_updates, uploads_dir};
 use crate::db::{self, ClipRecord};
-use crate::learning::{dataset_summary, handle_critique, learn_from_reference_short};
-use crate::probes::run_signal_probes;
-use crate::renderer::{default_plan, encoder_name, list_plugins, render_plan};
+use crate::events;
+use crate::harvester;
+use crate::jobs;
+use crate::learning::{self, dataset_summary};
+use crate::publisher;
+use crate::renderer::{encoder_name, list_plugins};
 use crate::router::probe_endpoint;
+use crate::telemetry;
 use crate::updater;
+use crate::util::{has_extension, sanitize_filename};
 use crate::vault::{
-    build_graph, consolidate_channel_rules, ensure_channel_vault, list_channels, list_notes,
-    load_channel_profile, read_note_rel, save_channel_profile, save_note_rel, search_notes,
-    slugify,
+    build_graph, consolidate_channel_rules, ensure_channel_vault, list_channels, list_notes, load_channel_profile, read_note_rel, resolve_wikilink, rule_views,
+    save_channel_profile, save_note_rel, search_notes, slugify,
 };
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Multipart, Path as AxPath, Query};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path as AxPath, Query, Request};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
-use std::process::Command;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 #[derive(RustEmbed)]
 #[folder = "assets/web/"]
 struct WebAssets;
 
-fn unauth() -> Response {
-    (StatusCode::UNAUTHORIZED, Json(json!({"error": "Unauthorized"}))).into_response()
+#[derive(Clone, Debug)]
+pub struct ClientIp(pub String);
+
+/// Boxed error response (keeps `Result` small on the hot path).
+pub struct ApiErr(Box<Response>);
+
+impl IntoResponse for ApiErr {
+    fn into_response(self) -> Response {
+        *self.0
+    }
 }
 
-fn gpu_snapshot() -> Value {
-    let out = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
-            "--format=csv,noheader,nounits",
-        ])
-        .output();
-    if let Ok(o) = out {
-        if o.status.success() {
-            let line = String::from_utf8_lossy(&o.stdout);
-            if let Some(first) = line.lines().next() {
-                let p: Vec<&str> = first.split(',').map(|s| s.trim()).collect();
-                if p.len() >= 5 {
-                    return json!({
-                        "name": p[0],
-                        "util_pct": p[1].parse::<f64>().unwrap_or(0.0) as i64,
-                        "mem_used_mb": p[2].parse::<f64>().unwrap_or(0.0) as i64,
-                        "mem_total_mb": p[3].parse::<f64>().unwrap_or(0.0) as i64,
-                        "temp_c": p[4].parse::<f64>().unwrap_or(0.0) as i64
-                    });
-                }
-            }
-        }
-    }
-    Value::Null
+type ApiResult = Result<Response, ApiErr>;
+
+fn err_resp(code: StatusCode, msg: impl Into<String>) -> Response {
+    (code, Json(json!({"ok": false, "error": msg.into()}))).into_response()
 }
+
+fn err(code: StatusCode, msg: impl Into<String>) -> ApiErr {
+    ApiErr(Box::new(err_resp(code, msg)))
+}
+
+fn bad(msg: impl Into<String>) -> ApiErr {
+    err(StatusCode::BAD_REQUEST, msg)
+}
+
+fn not_found(msg: impl Into<String>) -> ApiErr {
+    err(StatusCode::NOT_FOUND, msg)
+}
+
+fn ok(v: Value) -> ApiResult {
+    Ok(Json(v).into_response())
+}
+
+fn accepted(v: Value) -> ApiResult {
+    Ok((StatusCode::ACCEPTED, Json(v)).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Middleware
+// ---------------------------------------------------------------------------
+
+/// Routes reachable without a session.
+pub fn is_public_path(path: &str) -> bool {
+    path == "/"
+        || path == "/sw.js"
+        || path == "/health"
+        || path == "/api/auth/status"
+        || path == "/api/auth/login"
+        || path == "/api/auth/logout"
+        || path == "/api/worker/heartbeat"
+        || path.starts_with("/static/")
+        || path.starts_with("/public/")
+}
+
+async fn guard(mut req: Request, next: Next) -> Response {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+    let ip = client_ip(req.headers(), peer, load_settings().trust_proxy);
+    req.extensions_mut().insert(ClientIp(ip));
+    let path = req.uri().path().to_string();
+    if !is_public_path(&path) && !verify_headers_session(req.headers()) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.insert("referrer-policy", HeaderValue::from_static("same-origin"));
+    if path == "/" {
+        h.insert(
+            "content-security-policy",
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
+            ),
+        );
+    }
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// Static, health, auth
+// ---------------------------------------------------------------------------
 
 async fn index_html() -> impl IntoResponse {
     match WebAssets::get("index.html") {
-        Some(f) => Html(String::from_utf8_lossy(&f.data).to_string()).into_response(),
+        Some(f) => ([(header::CACHE_CONTROL, "no-cache")], Html(String::from_utf8_lossy(&f.data).to_string())).into_response(),
         None => (StatusCode::NOT_FOUND, "index.html missing").into_response(),
     }
 }
@@ -78,21 +140,18 @@ async fn static_asset(AxPath(path): AxPath<String>) -> impl IntoResponse {
     match WebAssets::get(clean) {
         Some(f) => {
             let mime = mime_guess::from_path(clean).first_or_octet_stream();
-            ([(header::CONTENT_TYPE, mime.as_ref().to_string())], f.data.into_owned()).into_response()
+            ([(header::CONTENT_TYPE, mime.as_ref().to_string()), (header::CACHE_CONTROL, "no-cache".to_string())], f.data.into_owned()).into_response()
         }
         None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
     }
 }
 
 async fn health() -> impl IntoResponse {
-    Json(json!({"ok": true, "service": "cutloop-rust", "version": env!("CARGO_PKG_VERSION")}))
+    Json(json!({"ok": true, "service": "cutloop-rust", "version": env!("CARGO_PKG_VERSION"), "schema": db::schema_version()}))
 }
 
 async fn auth_status(headers: HeaderMap) -> impl IntoResponse {
-    Json(json!({
-        "password_enabled": is_password_enabled(),
-        "authenticated": verify_headers_session(&headers)
-    }))
+    Json(json!({"password_enabled": is_password_enabled(), "authenticated": verify_headers_session(&headers)}))
 }
 
 #[derive(Deserialize)]
@@ -100,22 +159,21 @@ struct LoginReq {
     password: String,
 }
 
-async fn auth_login(headers: HeaderMap, Json(body): Json<LoginReq>) -> Response {
-    let ip = client_ip_from_headers(&headers);
+async fn auth_login(headers: HeaderMap, Extension(ClientIp(ip)): Extension<ClientIp>, Json(body): Json<LoginReq>) -> Response {
     if let Err(mins) = check_rate_limit(&ip) {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"ok": false, "error": format!("Locked out. Try again in {mins} min.")}))).into_response();
+        return err_resp(StatusCode::TOO_MANY_REQUESTS, format!("Locked out. Try again in {mins} min."));
     }
-    if !verify_password(&body.password) {
+    let pw = body.password.clone();
+    // PBKDF2 (200k rounds) is CPU-heavy: keep it off the async workers.
+    let valid = tokio::task::spawn_blocking(move || verify_password(&pw)).await.unwrap_or(false);
+    if !valid {
         record_failed_login(&ip);
-        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "Incorrect password."}))).into_response();
+        tracing::warn!(ip = %ip, "failed Studio login");
+        return err_resp(StatusCode::UNAUTHORIZED, "Incorrect password.");
     }
     clear_failed_login(&ip);
-    let token = create_session_token();
     let secure = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https");
-    let cookie = format!(
-        "{COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SEC}{}",
-        if secure { "; Secure" } else { "" }
-    );
+    let cookie = format!("{COOKIE_NAME}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SEC}{}", create_session_token(), if secure { "; Secure" } else { "" });
     let mut resp = Json(json!({"ok": true})).into_response();
     if let Ok(val) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
@@ -125,40 +183,76 @@ async fn auth_login(headers: HeaderMap, Json(body): Json<LoginReq>) -> Response 
 
 async fn auth_logout() -> Response {
     let mut resp = Json(json!({"ok": true})).into_response();
-    let cookie = format!("{COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
-    if let Ok(val) = HeaderValue::from_str(&cookie) {
+    if let Ok(val) = HeaderValue::from_str(&format!("{COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
     resp
 }
 
-async fn auth_set_password(headers: HeaderMap, Json(body): Json<LoginReq>) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
-    match set_password(&body.password) {
-        Ok(()) => Json(json!({"ok": true, "password_enabled": true})).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
-    }
+async fn auth_set_password(Json(body): Json<LoginReq>) -> ApiResult {
+    let pw = body.password;
+    tokio::task::spawn_blocking(move || set_password(&pw)).await.map_err(|e| bad(e.to_string()))?.map_err(bad)?;
+    ok(json!({"ok": true, "password_enabled": true}))
 }
 
-async fn api_system(headers: HeaderMap) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
+// ---------------------------------------------------------------------------
+// Live events (SSE)
+// ---------------------------------------------------------------------------
+
+/// Live event stream. Each connection is fed by a small task that ends on shutdown, so
+/// graceful shutdown never hangs on open Studio tabs.
+async fn api_events() -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
+    let mut sub = events::subscribe();
+    let mut shutdown = jobs::shutdown_signal();
+    tokio::spawn(async move {
+        let hello = Event::default().event("hello").data(json!({"version": updater::CURRENT_VERSION, "node": crate::config::node_id()}).to_string());
+        if tx.send(Ok(hello)).await.is_err() || *shutdown.borrow() {
+            return;
+        }
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                r = sub.recv() => {
+                    let ev = match r {
+                        Ok(ev) => Event::default().event(ev.kind.clone()).id(ev.id.to_string()).json_data(&ev).unwrap_or_else(|_| Event::default().event("error").data("{}")),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Event::default().event("lagged").data("{}"),
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    if tx.send(Ok(ev)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+}
+
+// ---------------------------------------------------------------------------
+// System, telemetry, cleanup, backups
+// ---------------------------------------------------------------------------
+
+async fn api_system() -> ApiResult {
     let s = load_settings();
     let channels = list_channels();
     let clips = db::list_clips(None);
-    let jobs = db::list_jobs(20);
+    let jobs = db::list_jobs(25);
     let total_dpo: u64 = channels.iter().map(|c| c["stats"]["dpo_pairs"].as_u64().unwrap_or(0)).sum();
     let total_refs: u64 = channels.iter().map(|c| c["stats"]["reference_shorts"].as_u64().unwrap_or(0)).sum();
-    let active_jobs = jobs.iter().filter(|j| j.status == "running").count();
-
-    Json(json!({
+    let snap = tokio::task::spawn_blocking(telemetry::snapshot).await.unwrap_or(json!({}));
+    let gpu = snap["gpus"].get(0).cloned().unwrap_or(Value::Null);
+    ok(json!({
         "platform": std::env::consts::OS,
         "version": updater::CURRENT_VERSION,
         "runtime": "Rust (native)",
         "encoder": encoder_name(),
-        "gpu": gpu_snapshot(),
+        "gpu": gpu,
+        "telemetry": snap,
         "queue_backend": s.queue_backend,
         "update": updater::get_status(),
         "plugins": list_plugins(),
+        "stt": {"configured": crate::captions::stt_configured(), "provider": s.stt_provider},
         "models": {
             "editor": format!("{} · {}", s.editor_provider, s.editor_model),
             "vision": format!("{} · {}", s.vision_provider, s.vision_model),
@@ -169,17 +263,73 @@ async fn api_system(headers: HeaderMap) -> Response {
         "counts": {
             "channels": channels.len(),
             "clips": clips.len(),
+            "pending_clips": clips.iter().filter(|c| c.status == "pending").count(),
             "dpo_pairs": total_dpo,
             "reference_shorts": total_refs,
-            "active_jobs": active_jobs
+            "active_jobs": db::count_active_jobs()
         },
         "jobs": jobs
-    })).into_response()
+    }))
 }
 
-async fn api_list_channels(headers: HeaderMap) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
-    Json(json!({"channels": list_channels()})).into_response()
+async fn api_telemetry() -> ApiResult {
+    let snap = tokio::task::spawn_blocking(|| (telemetry::snapshot(), telemetry::storage(), telemetry::learning_curves())).await.map_err(|e| bad(e.to_string()))?;
+    let models = telemetry::model_health().await;
+    ok(json!({"system": snap.0, "storage": snap.1, "learning_curves": snap.2, "models": models}))
+}
+
+#[derive(Deserialize, Default)]
+struct CleanupReq {
+    #[serde(default = "def_true")]
+    dry_run: bool,
+}
+fn def_true() -> bool {
+    true
+}
+
+async fn api_cleanup(body: Option<Json<CleanupReq>>) -> ApiResult {
+    let dry = body.map(|b| b.0.dry_run).unwrap_or(true);
+    let res = tokio::task::spawn_blocking(move || telemetry::run_cleanup(dry)).await.map_err(|e| bad(e.to_string()))?;
+    if !dry {
+        tracing::info!(freed = res["freed_bytes"].as_u64().unwrap_or(0), "disk cleanup executed");
+    }
+    ok(res)
+}
+
+pub fn run_backup_now() -> Result<PathBuf, String> {
+    let dest = backups_dir().join(format!("cutloop-{}.db", chrono::Utc::now().format("%Y%m%d")));
+    db::backup_to(&dest)?;
+    rotate_backups(load_settings().db_backup_keep.max(1));
+    Ok(dest)
+}
+
+/// Keep only the newest `keep` daily backups.
+pub fn rotate_backups(keep: usize) -> usize {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(backups_dir())
+        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.file_name().map(|n| n.to_string_lossy().starts_with("cutloop-")).unwrap_or(false) && has_extension(p, &["db"])).collect())
+        .unwrap_or_default();
+    files.sort();
+    let mut removed = 0;
+    while files.len() > keep {
+        let p = files.remove(0);
+        if std::fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+async fn api_backup() -> ApiResult {
+    let p = tokio::task::spawn_blocking(run_backup_now).await.map_err(|e| bad(e.to_string()))?.map_err(bad)?;
+    ok(json!({"ok": true, "path": p.to_string_lossy()}))
+}
+
+// ---------------------------------------------------------------------------
+// Channels & references
+// ---------------------------------------------------------------------------
+
+async fn api_list_channels() -> ApiResult {
+    ok(json!({"channels": list_channels()}))
 }
 
 #[derive(Deserialize)]
@@ -194,15 +344,23 @@ struct CreateChannelReq {
     #[serde(default)]
     platforms: Vec<String>,
 }
-fn def_niche() -> String { "General Shorts".into() }
-fn def_pipe() -> String { "vod_clip".into() }
-fn def_layout() -> String { "full_action".into() }
+fn def_niche() -> String {
+    "General Shorts".into()
+}
+fn def_pipe() -> String {
+    "vod_clip".into()
+}
+fn def_layout() -> String {
+    "full_action".into()
+}
 
-async fn api_create_channel(headers: HeaderMap, Json(body): Json<CreateChannelReq>) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
+async fn api_create_channel(Json(body): Json<CreateChannelReq>) -> ApiResult {
+    if body.display_name.trim().is_empty() {
+        return Err(bad("Channel name is required"));
+    }
     let slug = slugify(&body.display_name);
-    ensure_channel_vault(&slug, &body.display_name, &body.niche, &body.pipeline, &body.platforms, &body.layout_mode);
-    Json(json!({"ok": true, "slug": slug, "channels": list_channels()})).into_response()
+    ensure_channel_vault(&slug, body.display_name.trim(), &body.niche, &body.pipeline, &body.platforms, &body.layout_mode);
+    ok(json!({"ok": true, "slug": slug, "channels": list_channels()}))
 }
 
 #[derive(Deserialize)]
@@ -210,13 +368,10 @@ struct UpdateProfileReq {
     profile: Value,
 }
 
-async fn api_update_profile(headers: HeaderMap, AxPath(slug): AxPath<String>, Json(body): Json<UpdateProfileReq>) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
-    if let Err(e) = save_channel_profile(&slug, &body.profile) {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
-    }
+async fn api_update_profile(AxPath(slug): AxPath<String>, Json(body): Json<UpdateProfileReq>) -> ApiResult {
+    save_channel_profile(&slug, &body.profile).map_err(bad)?;
     let _ = consolidate_channel_rules(&slug);
-    Json(json!({"ok": true, "profile": load_channel_profile(&slug)})).into_response()
+    ok(json!({"ok": true, "profile": load_channel_profile(&slug)}))
 }
 
 #[derive(Deserialize)]
@@ -228,62 +383,110 @@ struct RefUrlReq {
     #[serde(default = "def_true")]
     apply_to_profile: bool,
 }
-fn def_true() -> bool { true }
 
-async fn api_ref_url(headers: HeaderMap, Json(body): Json<RefUrlReq>) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
-    let jid = db::create_job("reference_clone", &body.channel_slug, "", &format!("Cloning {}", body.url));
-    match learn_from_reference_short(&body.channel_slug, None, &body.url, &body.label, body.apply_to_profile).await {
-        Ok(res) => {
-            db::update_job(&jid, "done", "probes+vl", "Reference Short style cloned into Taste Vault");
-            Json(res).into_response()
-        }
-        Err(e) => {
-            db::update_job(&jid, "failed", "", &e);
-            (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response()
-        }
+async fn api_ref_url(Json(body): Json<RefUrlReq>) -> ApiResult {
+    if body.url.trim().is_empty() || body.channel_slug.trim().is_empty() {
+        return Err(bad("channel_slug and url are required"));
     }
+    let job = jobs::enqueue("reference_clone", &slugify(&body.channel_slug), "", json!({"channel_slug": body.channel_slug, "url": body.url, "label": body.label, "apply_to_profile": body.apply_to_profile}))
+        .await
+        .map_err(bad)?;
+    accepted(json!({"ok": true, "job": job}))
 }
 
-async fn api_ref_upload(headers: HeaderMap, mut mp: Multipart) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
-    let mut channel_slug = String::new();
-    let mut label = String::new();
-    let mut apply = true;
-    let mut saved_path: Option<std::path::PathBuf> = None;
+/// Stream one multipart file field straight to disk (no full-file buffering in RAM).
+async fn save_field(mut field: axum::extract::multipart::Field<'_>, dest: &Path) -> Result<u64, String> {
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
+    }
+    let mut f = tokio::fs::File::create(dest).await.map_err(|e| e.to_string())?;
+    let mut total = 0u64;
+    while let Some(chunk) = field.chunk().await.map_err(|e| format!("Upload interrupted: {e}"))? {
+        total += chunk.len() as u64;
+        f.write_all(&chunk).await.map_err(|e| e.to_string())?;
+    }
+    f.flush().await.map_err(|e| e.to_string())?;
+    Ok(total)
+}
 
-    while let Ok(Some(field)) = mp.next_field().await {
+/// Read a multipart form: text fields into a map, the `file` field streamed into `incoming/`.
+async fn read_upload(mut mp: Multipart) -> Result<(HashMap<String, String>, Option<(PathBuf, String)>), String> {
+    let mut fields = HashMap::new();
+    let mut file: Option<(PathBuf, String)> = None;
+    while let Some(field) = mp.next_field().await.map_err(|e| format!("Bad multipart body: {e}"))? {
         let name = field.name().unwrap_or("").to_string();
-        if name == "channel_slug" {
-            channel_slug = field.text().await.unwrap_or_default();
-        } else if name == "label" {
-            label = field.text().await.unwrap_or_default();
-        } else if name == "apply_to_profile" {
-            apply = field.text().await.unwrap_or_else(|_| "true".into()) != "false";
-        } else if name == "file" {
-            let fname = field.file_name().unwrap_or("short.mp4").to_string();
-            let clean = Path::new(&fname).file_name().unwrap_or_default().to_string_lossy().to_string();
-            let bytes = field.bytes().await.unwrap_or_default();
-            let rdir = uploads_dir().join("references").join(slugify(&channel_slug));
-            let _ = std::fs::create_dir_all(&rdir);
-            let dest = rdir.join(format!("ref_{}_{}", &Uuid::new_v4().simple().to_string()[..8], clean));
-            if std::fs::write(&dest, &bytes).is_ok() {
-                saved_path = Some(dest);
+        if name == "file" {
+            let fname = sanitize_filename(field.file_name().unwrap_or("upload.mp4"));
+            let dest = uploads_dir().join("incoming").join(format!("{}_{fname}", &Uuid::new_v4().simple().to_string()[..8]));
+            let n = save_field(field, &dest).await?;
+            if n == 0 {
+                let _ = tokio::fs::remove_file(&dest).await;
+                return Err("Uploaded file is empty".into());
+            }
+            file = Some((dest, fname));
+        } else {
+            fields.insert(name, field.text().await.unwrap_or_default());
+        }
+    }
+    Ok((fields, file))
+}
+
+async fn move_into(src: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
+    tokio::fs::create_dir_all(dir).await.map_err(|e| e.to_string())?;
+    let dest = dir.join(name);
+    if tokio::fs::rename(src, &dest).await.is_err() {
+        tokio::fs::copy(src, &dest).await.map_err(|e| e.to_string())?;
+        let _ = tokio::fs::remove_file(src).await;
+    }
+    Ok(dest)
+}
+
+async fn api_ref_upload(mp: Multipart) -> ApiResult {
+    let (f, file) = read_upload(mp).await.map_err(bad)?;
+    let (tmp, fname) = file.ok_or_else(|| bad("Attach a video file"))?;
+    let cslug = slugify(f.get("channel_slug").map(String::as_str).unwrap_or(""));
+    let dest = move_into(&tmp, &uploads_dir().join("references").join(&cslug), &format!("ref_{}_{fname}", &Uuid::new_v4().simple().to_string()[..8])).await.map_err(bad)?;
+    let job = jobs::enqueue(
+        "reference_clone",
+        &cslug,
+        "",
+        json!({"channel_slug": cslug, "path": dest.to_string_lossy(), "label": f.get("label").cloned().unwrap_or_default(), "apply_to_profile": f.get("apply_to_profile").map(|v| v != "false").unwrap_or(true)}),
+    )
+    .await
+    .map_err(bad)?;
+    accepted(json!({"ok": true, "job": job}))
+}
+
+// ---------------------------------------------------------------------------
+// Clips, versions, critique, manual edits
+// ---------------------------------------------------------------------------
+
+fn media_url(clip_id: &str, version: i64) -> String {
+    format!("/media/{clip_id}?ver={version}")
+}
+
+fn with_eye_urls(clip_id: &str, version: i64, vl: &Value) -> Value {
+    let mut vl = vl.clone();
+    if let Some(frames) = vl["frames"].as_array_mut() {
+        for f in frames.iter_mut() {
+            if let Some(file) = f["file"].as_str().map(String::from) {
+                f["url"] = json!(format!("/media/{clip_id}/eyes/{version}/{file}"));
             }
         }
     }
-
-    let jid = db::create_job("reference_clone", &channel_slug, "", "Analyzing uploaded Reference Short");
-    match learn_from_reference_short(&channel_slug, saved_path, "", &label, apply).await {
-        Ok(res) => {
-            db::update_job(&jid, "done", "probes+vl", "Reference Short learned");
-            Json(res).into_response()
-        }
-        Err(e) => {
-            db::update_job(&jid, "failed", "", &e);
-            (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response()
-        }
+    if let Some(sheet) = vl["contact_sheet"].as_str().map(String::from) {
+        vl["contact_sheet_url"] = json!(format!("/media/{clip_id}/eyes/{version}/{sheet}"));
     }
+    vl
+}
+
+pub fn clip_json(c: &ClipRecord) -> Value {
+    let mut v = serde_json::to_value(c).unwrap_or(json!({}));
+    v["media_url"] = json!(if c.export_path.is_empty() { String::new() } else { media_url(&c.id, c.version) });
+    v["vl_report"] = with_eye_urls(&c.id, c.version, &c.vl_report);
+    v["feedback"] = json!(db::list_feedback(&c.id));
+    v["has_thumbnail"] = json!(publisher::thumbnail_path(c).is_file());
+    v
 }
 
 #[derive(Deserialize)]
@@ -294,103 +497,33 @@ struct ChannelQuery {
     q: String,
 }
 
-async fn api_list_clips(headers: HeaderMap, Query(q): Query<ChannelQuery>) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
+async fn api_list_clips(Query(q): Query<ChannelQuery>) -> ApiResult {
     let list = db::list_clips(if q.channel.is_empty() { None } else { Some(&q.channel) });
-    let clips: Vec<Value> = list
-        .into_iter()
-        .map(|c| {
-            let media_url = if c.export_path.is_empty() {
-                "".into()
-            } else {
-                format!("/media/{}?v={}", c.id, c.version)
-            };
-            let fb = db::list_feedback(&c.id);
-            let mut v = serde_json::to_value(&c).unwrap_or(json!({}));
-            v["media_url"] = json!(media_url);
-            v["feedback"] = json!(fb);
-            v
-        })
-        .collect();
-    Json(json!({"clips": clips})).into_response()
+    ok(json!({"clips": list.iter().map(clip_json).collect::<Vec<_>>()}))
 }
 
-async fn api_import_clip(headers: HeaderMap, mut mp: Multipart) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
-    let mut channel_slug = String::from("starter");
-    let mut title = String::from("Imported Short");
-    let mut pipeline = String::from("vod_clip");
-    let mut layout_mode = String::from("full_action");
-    let mut file_bytes: Vec<u8> = Vec::new();
-    let mut file_name = String::from("clip.mp4");
+async fn api_get_clip(AxPath(id): AxPath<String>) -> ApiResult {
+    let c = db::get_clip(&id).ok_or_else(|| not_found("Clip not found"))?;
+    ok(json!({"clip": clip_json(&c)}))
+}
 
-    while let Ok(Some(field)) = mp.next_field().await {
-        match field.name().unwrap_or("") {
-            "channel_slug" => channel_slug = field.text().await.unwrap_or_default(),
-            "title" => title = field.text().await.unwrap_or_default(),
-            "pipeline" => pipeline = field.text().await.unwrap_or_default(),
-            "layout_mode" => layout_mode = field.text().await.unwrap_or_default(),
-            "file" => {
-                if let Some(n) = field.file_name() {
-                    file_name = Path::new(n).file_name().unwrap_or_default().to_string_lossy().to_string();
-                }
-                file_bytes = field.bytes().await.unwrap_or_default().to_vec();
-            }
-            _ => {}
-        }
-    }
-
-    let cslug = slugify(&channel_slug);
-    ensure_channel_vault(&cslug, &cslug, "General", &pipeline, &[], &layout_mode);
-    let prefix: String = cslug.chars().take(4).collect::<String>().to_uppercase();
-    let clip_id = format!("{prefix}-{}", &Uuid::new_v4().simple().to_string()[..5].to_uppercase());
-
-    let src_dir = uploads_dir().join("sources").join(&cslug);
-    let _ = std::fs::create_dir_all(&src_dir);
-    let src_path = src_dir.join(format!("{clip_id}_{file_name}"));
-    if let Err(e) = std::fs::write(&src_path, &file_bytes) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response();
-    }
-
-    let prof = load_channel_profile(&cslug);
-    let mut plan = default_plan(&pipeline, &prof, &src_path.to_string_lossy(), &title, &layout_mode);
-    let src_probes = run_signal_probes(&src_path);
-    let dur = src_probes["video"]["duration_sec"].as_f64().unwrap_or(15.0).clamp(2.0, 60.0);
-    if plan["cuts"].is_array() {
-        plan["cuts"] = json!([{"start": 0.0, "end": dur, "speed": 1.0}]);
-    }
-
-    let out_mp4 = exports_dir().join(&cslug).join(format!("{clip_id}_v1.mp4"));
-    if let Err(e) = render_plan(&plan, &out_mp4) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response();
-    }
-    let out_probes = run_signal_probes(&out_mp4);
-
-    let saved = db::upsert_clip(&ClipRecord {
-        id: clip_id.clone(),
-        channel_slug: cslug,
-        pipeline,
-        title,
-        status: "pending".into(),
-        version: 1,
-        source_path: src_path.to_string_lossy().to_string(),
-        export_path: out_mp4.to_string_lossy().to_string(),
-        plan,
-        probes: out_probes,
-        vl_report: json!({}),
-        reject_count: 0,
-        created_at: 0.0,
-        updated_at: 0.0,
+async fn api_import_clip(mp: Multipart) -> ApiResult {
+    let (f, file) = read_upload(mp).await.map_err(bad)?;
+    let (tmp, fname) = file.ok_or_else(|| bad("Attach a video file"))?;
+    let cslug = slugify(f.get("channel_slug").map(String::as_str).unwrap_or("starter"));
+    let clip_id = learning::new_clip_id(&cslug);
+    let src = move_into(&tmp, &uploads_dir().join("sources").join(&cslug), &format!("{clip_id}_{fname}")).await.map_err(bad)?;
+    let get = |k: &str, d: &str| f.get(k).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| d.to_string());
+    let payload = json!({
+        "clip_id": clip_id,
+        "channel_slug": cslug,
+        "title": get("title", "Imported Short"),
+        "pipeline": get("pipeline", "vod_clip"),
+        "layout_mode": get("layout_mode", "full_action"),
+        "source_path": src.to_string_lossy()
     });
-
-    match saved {
-        Ok(c) => {
-            let mut v = serde_json::to_value(&c).unwrap_or(json!({}));
-            v["media_url"] = json!(format!("/media/{clip_id}?v=1"));
-            Json(json!({"ok": true, "clip": v})).into_response()
-        }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
-    }
+    let job = jobs::enqueue("import_render", &cslug, &clip_id, payload).await.map_err(bad)?;
+    accepted(json!({"ok": true, "clip_id": clip_id, "job": job}))
 }
 
 #[derive(Deserialize)]
@@ -402,88 +535,312 @@ struct CritiqueReq {
     #[serde(default)]
     force_teacher: bool,
 }
-fn def_reedit() -> String { "RE_EDIT".into() }
+fn def_reedit() -> String {
+    "RE_EDIT".into()
+}
 
-async fn api_critique(headers: HeaderMap, AxPath(clip_id): AxPath<String>, Json(body): Json<CritiqueReq>) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
-    let Some(clip) = db::get_clip(&clip_id) else {
-        return (StatusCode::NOT_FOUND, Json(json!({"error": "Clip not found"}))).into_response();
-    };
-    let jid = db::create_job("critique_loop", &clip.channel_slug, &clip_id, &format!("{}: {}", body.verdict, body.critique));
-    match handle_critique(&clip_id, &body.verdict, &body.critique, body.force_teacher).await {
-        Ok(res) => {
-            db::update_job(&jid, "done", res["engine"].as_str().unwrap_or(""), res["reasoning"].as_str().unwrap_or("Done"));
-            Json(res).into_response()
+async fn api_critique(AxPath(clip_id): AxPath<String>, Json(body): Json<CritiqueReq>) -> ApiResult {
+    let clip = db::get_clip(&clip_id).ok_or_else(|| not_found("Clip not found"))?;
+    let verdict = body.verdict.to_uppercase();
+    match verdict.as_str() {
+        "APPROVE" | "TRASH" => {
+            learning::apply_verdict(&clip_id, &verdict, body.critique.trim()).map_err(bad)?;
+            ok(json!({"ok": true, "clip": clip_json(&db::get_clip(&clip_id).unwrap_or(clip))}))
         }
-        Err(e) => {
-            db::update_job(&jid, "failed", "", &e);
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response()
+        "RE_EDIT" => {
+            if body.critique.trim().is_empty() {
+                return Err(bad("Write what needs fixing (e.g. 'music too loud')"));
+            }
+            let job = jobs::enqueue(
+                "critique",
+                &clip.channel_slug,
+                &clip_id,
+                json!({"clip_id": clip_id, "verdict": "RE_EDIT", "critique": body.critique.trim(), "force_teacher": body.force_teacher}),
+            )
+            .await
+            .map_err(bad)?;
+            accepted(json!({"ok": true, "job": job}))
         }
+        other => Err(bad(format!("Unknown verdict {other}"))),
     }
 }
 
-/// Native HTTP 206 Partial Content Range streaming for crisp 9:16 video scrubbing on desktop & mobile!
-async fn stream_media(headers: HeaderMap, AxPath(clip_id): AxPath<String>) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
-    let Some(clip) = db::get_clip(&clip_id) else {
-        return (StatusCode::NOT_FOUND, "Clip not found").into_response();
-    };
-    let Ok(mut file) = File::open(&clip.export_path) else {
-        return (StatusCode::NOT_FOUND, "Export missing").into_response();
-    };
-    let Ok(meta) = file.metadata() else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "Stat failed").into_response();
-    };
-    let file_size = meta.len();
+async fn api_versions(AxPath(clip_id): AxPath<String>) -> ApiResult {
+    let clip = db::get_clip(&clip_id).ok_or_else(|| not_found("Clip not found"))?;
+    let versions: Vec<Value> = db::list_versions(&clip_id)
+        .into_iter()
+        .map(|v| {
+            json!({
+                "version": v.version,
+                "media_url": media_url(&clip_id, v.version),
+                "available": Path::new(&v.export_path).is_file(),
+                "note": v.note,
+                "engine": v.engine,
+                "created_at": v.created_at,
+                "plan": v.plan,
+                "probes": v.probes,
+                "vl_report": with_eye_urls(&clip_id, v.version, &v.vl_report)
+            })
+        })
+        .collect();
+    ok(json!({"clip_id": clip_id, "current": clip.version, "versions": versions}))
+}
 
-    if let Some(range_str) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        if let Some(spec) = range_str.strip_prefix("bytes=") {
-            let parts: Vec<&str> = spec.split('-').collect();
-            let start: u64 = parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let end: u64 = parts
-                .get(1)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or_else(|| (start + 2 * 1024 * 1024 - 1).min(file_size.saturating_sub(1)))
-                .min(file_size.saturating_sub(1));
-            if start < file_size && start <= end {
-                let len = (end - start + 1) as usize;
-                let mut buf = vec![0u8; len];
-                if file.seek(SeekFrom::Start(start)).is_ok() && file.read_exact(&mut buf).is_ok() {
-                    return Response::builder()
-                        .status(StatusCode::PARTIAL_CONTENT)
-                        .header(header::CONTENT_TYPE, "video/mp4")
-                        .header(header::ACCEPT_RANGES, "bytes")
-                        .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{file_size}"))
-                        .header(header::CONTENT_LENGTH, len.to_string())
-                        .body(Body::from(buf))
-                        .unwrap();
+#[derive(Deserialize)]
+struct ManualEditReq {
+    plan: Value,
+    #[serde(default)]
+    note: String,
+}
+
+async fn api_manual_edit(AxPath(clip_id): AxPath<String>, Json(body): Json<ManualEditReq>) -> ApiResult {
+    let clip = db::get_clip(&clip_id).ok_or_else(|| not_found("Clip not found"))?;
+    if !body.plan.is_object() {
+        return Err(bad("plan must be an object"));
+    }
+    let note = if body.note.trim().is_empty() { "Manual timeline / crop edit".to_string() } else { body.note.trim().to_string() };
+    let job = jobs::enqueue("manual_edit", &clip.channel_slug, &clip_id, json!({"clip_id": clip_id, "plan": body.plan, "note": note})).await.map_err(bad)?;
+    accepted(json!({"ok": true, "job": job}))
+}
+
+#[derive(Deserialize)]
+struct FrameQuery {
+    #[serde(default)]
+    t: f64,
+    #[serde(default = "def_frame_w")]
+    w: u32,
+}
+fn def_frame_w() -> u32 {
+    640
+}
+
+async fn api_source_frame(AxPath(clip_id): AxPath<String>, Query(q): Query<FrameQuery>) -> ApiResult {
+    let clip = db::get_clip(&clip_id).ok_or_else(|| not_found("Clip not found"))?;
+    let src = PathBuf::from(&clip.source_path);
+    if !src.is_file() {
+        return Err(not_found("Source media missing"));
+    }
+    let out = tokio::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-ss", &format!("{:.3}", q.t.max(0.0)), "-i"])
+        .arg(&src)
+        .args(["-frames:v", "1", "-vf", &format!("scale={}:-2", q.w.clamp(160, 1920)), "-f", "image2", "-c:v", "mjpeg", "pipe:1"])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| bad(format!("ffmpeg unavailable: {e}")))?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return Err(bad("Could not extract a frame at that time"));
+    }
+    Ok(([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "max-age=60")], out.stdout).into_response())
+}
+
+async fn api_source_info(AxPath(clip_id): AxPath<String>) -> ApiResult {
+    let clip = db::get_clip(&clip_id).ok_or_else(|| not_found("Clip not found"))?;
+    let src = PathBuf::from(&clip.source_path);
+    let meta = tokio::task::spawn_blocking(move || crate::probes::ffprobe_json(&src)).await.unwrap_or(json!({}));
+    let v = meta["streams"].as_array().and_then(|a| a.iter().find(|s| s["codec_type"] == "video")).cloned().unwrap_or(json!({}));
+    ok(json!({"width": v["width"], "height": v["height"], "duration_sec": crate::probes::duration_from_meta(&meta), "plan": clip.plan}))
+}
+
+// ---------------------------------------------------------------------------
+// Media streaming (HTTP 206 ranges, async chunked)
+// ---------------------------------------------------------------------------
+
+/// Parse a single `Range: bytes=...` header. `Err(())` = unsatisfiable (416).
+pub fn parse_range(spec: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
+    let s = spec.trim().strip_prefix("bytes=")?;
+    let first = s.split(',').next()?.trim();
+    let (a, b) = first.split_once('-')?;
+    if size == 0 {
+        return Some(Err(()));
+    }
+    let r = if a.is_empty() {
+        let n: u64 = b.parse().ok()?;
+        if n == 0 {
+            return Some(Err(()));
+        }
+        (size.saturating_sub(n), size - 1)
+    } else {
+        let start: u64 = a.parse().ok()?;
+        let end: u64 = if b.is_empty() { size - 1 } else { b.parse::<u64>().ok()?.min(size - 1) };
+        if start >= size || start > end {
+            return Some(Err(()));
+        }
+        (start, end)
+    };
+    Some(Ok(r))
+}
+
+async fn stream_file(path: &Path, headers: &HeaderMap, content_type: &str) -> Response {
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return (StatusCode::NOT_FOUND, "File missing").into_response();
+    };
+    let size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|r| parse_range(r, size));
+    let (status, start, end) = match range {
+        Some(Ok((s, e))) => (StatusCode::PARTIAL_CONTENT, s, e),
+        Some(Err(())) => {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{size}"))
+                .body(Body::empty())
+                .unwrap_or_default();
+        }
+        None => (StatusCode::OK, 0, size.saturating_sub(1)),
+    };
+    let len = if size == 0 { 0 } else { end - start + 1 };
+    if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Seek failed").into_response();
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+    tokio::spawn(async move {
+        let mut remaining = len;
+        let mut buf = vec![0u8; 256 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            match file.read(&mut buf[..want]).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    remaining -= n as u64;
+                    if tx.send(Ok(buf[..n].to_vec())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    break;
                 }
             }
         }
-    }
-
-    let mut buf = Vec::new();
-    let _ = file.read_to_end(&mut buf);
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "video/mp4")
+    });
+    let mut b = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, buf.len().to_string())
-        .body(Body::from(buf))
-        .unwrap()
+        .header(header::CONTENT_LENGTH, len.to_string());
+    if status == StatusCode::PARTIAL_CONTENT {
+        b = b.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
+    }
+    b.body(Body::from_stream(ReceiverStream::new(rx))).unwrap_or_default()
 }
 
-// --- Taste Vault Routes ---
-async fn api_vault_graph(headers: HeaderMap, Query(q): Query<ChannelQuery>) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
-    Json(build_graph(if q.channel.is_empty() { None } else { Some(&q.channel) })).into_response()
+#[derive(Deserialize)]
+struct VerQuery {
+    #[serde(default)]
+    ver: Option<i64>,
 }
 
-async fn api_vault_notes(headers: HeaderMap, Query(q): Query<ChannelQuery>) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
+async fn stream_media(headers: HeaderMap, AxPath(clip_id): AxPath<String>, Query(q): Query<VerQuery>) -> Response {
+    let Some(clip) = db::get_clip(&clip_id) else {
+        return (StatusCode::NOT_FOUND, "Clip not found").into_response();
+    };
+    let path = match q.ver.filter(|v| *v != clip.version) {
+        Some(v) => match db::get_version(&clip_id, v) {
+            Some(cv) => cv.export_path,
+            None => return (StatusCode::NOT_FOUND, "Version not found").into_response(),
+        },
+        None => clip.export_path,
+    };
+    stream_file(Path::new(&path), &headers, "video/mp4").await
+}
+
+async fn eyes_frame(AxPath((clip_id, ver, file)): AxPath<(String, i64, String)>) -> Response {
+    let export = match db::get_version(&clip_id, ver) {
+        Some(v) => v.export_path,
+        None => match db::get_clip(&clip_id).filter(|c| c.version == ver) {
+            Some(c) => c.export_path,
+            None => return (StatusCode::NOT_FOUND, "Version not found").into_response(),
+        },
+    };
+    let clean = sanitize_filename(&file);
+    if !has_extension(Path::new(&clean), &["jpg", "jpeg", "png"]) {
+        return (StatusCode::BAD_REQUEST, "Invalid frame").into_response();
+    }
+    let p = learning::eyes_dir(Path::new(&export)).join(clean);
+    match tokio::fs::read(&p).await {
+        Ok(b) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "max-age=3600")], b).into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "Frame missing").into_response(),
+    }
+}
+
+async fn clip_thumb(AxPath(clip_id): AxPath<String>) -> Response {
+    let Some(clip) = db::get_clip(&clip_id) else {
+        return (StatusCode::NOT_FOUND, "Clip not found").into_response();
+    };
+    match tokio::fs::read(publisher::thumbnail_path(&clip)).await {
+        Ok(b) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-cache")], b).into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "No thumbnail yet").into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SignedQuery {
+    v: i64,
+    exp: u64,
+    sig: String,
+}
+
+/// Signed, time-limited public links (webhooks / Buffer can fetch media without a session).
+async fn public_media(headers: HeaderMap, AxPath((clip_id, kind)): AxPath<(String, String)>, Query(q): Query<SignedQuery>) -> Response {
+    if !publisher::verify_media_signature(&clip_id, &kind, q.v, q.exp, &q.sig) {
+        return (StatusCode::FORBIDDEN, "Invalid or expired link").into_response();
+    }
+    let Some(clip) = db::get_clip(&clip_id) else {
+        return (StatusCode::NOT_FOUND, "Clip not found").into_response();
+    };
+    match kind.as_str() {
+        "video" => {
+            let path = if q.v == clip.version { clip.export_path.clone() } else { db::get_version(&clip_id, q.v).map(|v| v.export_path).unwrap_or_default() };
+            stream_file(Path::new(&path), &headers, "video/mp4").await
+        }
+        "thumb" => stream_file(&publisher::thumbnail_path(&clip), &headers, "image/jpeg").await,
+        _ => (StatusCode::NOT_FOUND, "Unknown media kind").into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Jobs
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct LimitQuery {
+    #[serde(default = "def_limit")]
+    limit: usize,
+}
+fn def_limit() -> usize {
+    50
+}
+
+async fn api_jobs(Query(q): Query<LimitQuery>) -> ApiResult {
+    ok(json!({"jobs": db::list_jobs(q.limit.clamp(1, 500)), "capacity": jobs::worker_capacity(), "busy": jobs::busy_workers()}))
+}
+
+async fn api_job(AxPath(id): AxPath<String>) -> ApiResult {
+    let j = db::get_job(&id).ok_or_else(|| not_found("Job not found"))?;
+    ok(json!({"job": j}))
+}
+
+async fn api_job_retry(AxPath(id): AxPath<String>) -> ApiResult {
+    let j = jobs::retry(&id).await.map_err(bad)?;
+    accepted(json!({"ok": true, "job": j}))
+}
+
+// ---------------------------------------------------------------------------
+// Taste Vault
+// ---------------------------------------------------------------------------
+
+async fn api_vault_graph(Query(q): Query<ChannelQuery>) -> ApiResult {
+    ok(build_graph(if q.channel.is_empty() { None } else { Some(&q.channel) }))
+}
+
+async fn api_vault_notes(Query(q): Query<ChannelQuery>) -> ApiResult {
     let ch = if q.channel.is_empty() { None } else { Some(q.channel.as_str()) };
     let notes = if q.q.trim().is_empty() { list_notes(ch) } else { search_notes(&q.q, ch, 40) };
-    Json(json!({"notes": notes})).into_response()
+    let slim: Vec<Value> = notes
+        .iter()
+        .map(|n| json!({"rel_path": n.rel_path, "id": n.id, "title": n.title, "tags": n.tags, "links": n.links, "status": n.status(), "mtime": n.mtime}))
+        .collect();
+    ok(json!({"notes": slim}))
 }
 
 #[derive(Deserialize)]
@@ -491,12 +848,9 @@ struct NotePathQuery {
     path: String,
 }
 
-async fn api_get_note(headers: HeaderMap, Query(q): Query<NotePathQuery>) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
-    match read_note_rel(&q.path) {
-        Some(n) => Json(json!({"note": n})).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({"error": "Note not found"}))).into_response(),
-    }
+async fn api_get_note(Query(q): Query<NotePathQuery>) -> ApiResult {
+    let n = read_note_rel(&q.path).ok_or_else(|| not_found("Note not found"))?;
+    ok(json!({"note": n}))
 }
 
 #[derive(Deserialize)]
@@ -505,56 +859,95 @@ struct SaveNoteReq {
     raw: String,
 }
 
-async fn api_save_note(headers: HeaderMap, Json(body): Json<SaveNoteReq>) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
-    match save_note_rel(&body.path, &body.raw) {
-        Ok(n) => Json(json!({"ok": true, "note": n})).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+async fn api_save_note(Json(body): Json<SaveNoteReq>) -> ApiResult {
+    let n = save_note_rel(&body.path, &body.raw).map_err(bad)?;
+    ok(json!({"ok": true, "note": n}))
+}
+
+#[derive(Deserialize)]
+struct ResolveQuery {
+    stem: String,
+    #[serde(default)]
+    channel: String,
+}
+
+async fn api_resolve_link(Query(q): Query<ResolveQuery>) -> ApiResult {
+    let ch = if q.channel.is_empty() { None } else { Some(q.channel.as_str()) };
+    let p = resolve_wikilink(&q.stem, ch).or_else(|| resolve_wikilink(&q.stem, None)).ok_or_else(|| not_found("No note for that [[link]]"))?;
+    ok(json!({"path": p}))
+}
+
+async fn api_rules(Query(q): Query<ChannelQuery>) -> ApiResult {
+    if q.channel.is_empty() {
+        return Err(bad("channel is required"));
     }
+    ok(json!({"rules": rule_views(&q.channel)}))
 }
 
-async fn api_consolidate(headers: HeaderMap, AxPath(slug): AxPath<String>) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
-    match consolidate_channel_rules(&slug) {
-        Ok(c) => Json(json!({"ok": true, "compiled": c})).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
-    }
+async fn api_consolidate(AxPath(slug): AxPath<String>) -> ApiResult {
+    let c = consolidate_channel_rules(&slug).map_err(bad)?;
+    ok(json!({"ok": true, "compiled": c}))
 }
 
-async fn api_datasets(headers: HeaderMap, AxPath(slug): AxPath<String>) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
-    Json(dataset_summary(&slug)).into_response()
+async fn api_datasets(AxPath(slug): AxPath<String>) -> ApiResult {
+    ok(dataset_summary(&slug))
 }
 
-// --- Providers Routes ---
-async fn api_get_providers(headers: HeaderMap) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
+// ---------------------------------------------------------------------------
+// Providers
+// ---------------------------------------------------------------------------
+
+pub const PROVIDER_KEYS: &[&str] = &[
+    "EDITOR_PROVIDER", "EDITOR_BASE_URL", "EDITOR_API_KEY", "EDITOR_MODEL",
+    "VISION_PROVIDER", "VISION_BASE_URL", "VISION_API_KEY", "VISION_MODEL", "VISION_CONTACT_SHEET", "VISION_SEND_AUDIO",
+    "TEACHER_ENABLED", "TEACHER_BASE_URL", "TEACHER_API_KEY", "TEACHER_MODEL",
+    "OPENPIPE_ENABLED", "OPENPIPE_BASE_URL", "OPENPIPE_API_KEY",
+    "TTS_PROVIDER", "ELEVENLABS_API_KEY", "ELEVENLABS_VOICE_ID",
+    "STT_PROVIDER", "STT_BASE_URL", "STT_API_KEY", "STT_MODEL", "WHISPER_CPP_BIN", "WHISPER_CPP_MODEL",
+    "QUEUE_BACKEND", "REDIS_URL", "MAX_CONCURRENT_WORKERS", "WORKER_NODE_ID", "VIDEO_ENCODER", "MAX_UPLOAD_MB",
+    "UPDATE_CHECK_ENABLED", "AUTO_UPDATE", "UPDATE_CHECK_INTERVAL_MIN", "UPDATE_REPO",
+    "CUTLOOP_TRUST_PROXY", "DB_BACKUP_KEEP", "TELEMETRY_INTERVAL_SEC",
+    "PUBLIC_BASE_URL", "PUBLISH_WEBHOOK_URL", "PUBLISH_WEBHOOK_SECRET", "BUFFER_ACCESS_TOKEN",
+    "YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN", "YOUTUBE_PRIVACY",
+    "ONBOARDING_COMPLETED", "AGENT_TEAM_PRESET", "AGENT_COUNT", "TARGET_CHANNELS", "AGENT_ROLE_MODELS_JSON",
+    "DISCORD_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+    "TTS_BASE_URL", "TTS_API_KEY", "TTS_VOICE", "PEXELS_API_KEY", "PIXABAY_API_KEY",
+    "WORKER_HUB_TOKEN", "AUTO_LORA_ENABLED", "AUTO_LORA_MIN_PAIRS", "BACKUP_SYNC_DIR",
+    "REMOTE_TUNNEL_MODE", "CLOUDFLARE_TUNNEL_TOKEN", "AUTO_POST_APPROVED", "POSTS_PER_DAY_DEFAULT",
+    "CLOUD_STORAGE_PROVIDER", "CLOUD_STORAGE_REMOTE",
+    "LLAMACPP_CTX_SIZE", "LLAMACPP_MAX_TOKENS", "LLAMACPP_GPU_LAYERS",
+];
+
+async fn api_get_providers() -> ApiResult {
     let s = load_settings();
-    Json(json!({
-        "editor_provider": s.editor_provider,
-        "editor_base_url": s.editor_base_url,
-        "editor_model": s.editor_model,
-        "vision_provider": s.vision_provider,
-        "vision_base_url": s.vision_base_url,
-        "vision_model": s.vision_model,
-        "teacher_enabled": s.teacher_enabled,
-        "teacher_base_url": s.teacher_base_url,
-        "teacher_model": s.teacher_model,
-        "teacher_has_key": !s.teacher_api_key.is_empty(),
-        "openpipe_enabled": s.openpipe_enabled,
-        "openpipe_base_url": s.openpipe_base_url,
-        "openpipe_has_key": !s.openpipe_api_key.is_empty(),
-        "tts_provider": s.tts_provider,
-        "elevenlabs_voice_id": s.elevenlabs_voice_id,
-        "elevenlabs_has_key": !s.elevenlabs_api_key.is_empty(),
-        "queue_backend": s.queue_backend,
-        "max_concurrent_workers": s.max_concurrent_workers,
-        "video_encoder": s.video_encoder,
-        "update_check_enabled": s.update_check_enabled,
-        "auto_update": s.auto_update,
-        "update_check_interval_min": s.update_check_interval_min,
-        "update_repo": s.update_repo
-    })).into_response()
+    ok(json!({
+        "editor_provider": s.editor_provider, "editor_base_url": s.editor_base_url, "editor_model": s.editor_model,
+        "vision_provider": s.vision_provider, "vision_base_url": s.vision_base_url, "vision_model": s.vision_model,
+        "vision_contact_sheet": s.vision_contact_sheet, "vision_send_audio": s.vision_send_audio,
+        "teacher_enabled": s.teacher_enabled, "teacher_base_url": s.teacher_base_url, "teacher_model": s.teacher_model, "teacher_has_key": !s.teacher_api_key.is_empty(),
+        "openpipe_enabled": s.openpipe_enabled, "openpipe_base_url": s.openpipe_base_url, "openpipe_has_key": !s.openpipe_api_key.is_empty(),
+        "tts_provider": s.tts_provider, "elevenlabs_voice_id": s.elevenlabs_voice_id, "elevenlabs_has_key": !s.elevenlabs_api_key.is_empty(),
+        "stt_provider": s.stt_provider, "stt_base_url": s.stt_base_url, "stt_model": s.stt_model, "stt_has_key": !s.stt_api_key.is_empty(),
+        "whisper_cpp_bin": s.whisper_cpp_bin, "whisper_cpp_model": s.whisper_cpp_model, "stt_configured": crate::captions::stt_configured(),
+        "queue_backend": s.queue_backend, "redis_url_set": !s.redis_url.is_empty(), "max_concurrent_workers": s.max_concurrent_workers, "worker_node_id": s.worker_node_id,
+        "video_encoder": s.video_encoder, "max_upload_mb": s.max_upload_mb,
+        "update_check_enabled": s.update_check_enabled, "auto_update": s.auto_update, "update_check_interval_min": s.update_check_interval_min, "update_repo": s.update_repo,
+        "trust_proxy": s.trust_proxy, "db_backup_keep": s.db_backup_keep,
+        "public_base_url": s.public_base_url, "publish_webhook_url": s.publish_webhook_url, "webhook_has_secret": !s.publish_webhook_secret.is_empty(),
+        "buffer_has_token": !s.buffer_access_token.is_empty(),
+        "youtube_configured": !s.youtube_client_id.is_empty() && !s.youtube_client_secret.is_empty() && !s.youtube_refresh_token.is_empty(),
+        "youtube_privacy": s.youtube_privacy,
+        "onboarding_completed": s.onboarding_completed,
+        "agent_team_preset": s.agent_team_preset, "agent_count": s.agent_count, "target_channels": s.target_channels,
+        "discord_configured": !s.discord_webhook_url.is_empty(), "telegram_configured": !s.telegram_bot_token.is_empty() && !s.telegram_chat_id.is_empty(),
+        "tts_base_url": s.tts_base_url, "tts_voice": s.tts_voice,
+        "pexels_configured": !s.pexels_api_key.is_empty(), "pixabay_configured": !s.pixabay_api_key.is_empty(),
+        "auto_lora_enabled": s.auto_lora_enabled, "auto_lora_min_pairs": s.auto_lora_min_pairs,
+        "cloud_storage_provider": s.cloud_storage_provider, "cloud_storage_remote": s.cloud_storage_remote,
+        "remote_tunnel_mode": s.remote_tunnel_mode, "cloudflare_has_token": !s.cloudflare_tunnel_token.is_empty(),
+        "auto_post_approved": s.auto_post_approved, "posts_per_day_default": s.posts_per_day_default,
+        "llamacpp_ctx_size": s.llamacpp_ctx_size, "llamacpp_max_tokens": s.llamacpp_max_tokens, "llamacpp_gpu_layers": s.llamacpp_gpu_layers
+    }))
 }
 
 #[derive(Deserialize)]
@@ -562,28 +955,14 @@ struct UpdateProvidersReq {
     updates: HashMap<String, String>,
 }
 
-async fn api_save_providers(headers: HeaderMap, Json(body): Json<UpdateProvidersReq>) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
-    let allowed: HashSet<&str> = [
-        "EDITOR_PROVIDER", "EDITOR_BASE_URL", "EDITOR_API_KEY", "EDITOR_MODEL",
-        "VISION_PROVIDER", "VISION_BASE_URL", "VISION_API_KEY", "VISION_MODEL",
-        "TEACHER_ENABLED", "TEACHER_BASE_URL", "TEACHER_API_KEY", "TEACHER_MODEL",
-        "OPENPIPE_ENABLED", "OPENPIPE_BASE_URL", "OPENPIPE_API_KEY",
-        "TTS_PROVIDER", "ELEVENLABS_API_KEY", "ELEVENLABS_VOICE_ID",
-        "QUEUE_BACKEND", "MAX_CONCURRENT_WORKERS", "VIDEO_ENCODER",
-        "UPDATE_CHECK_ENABLED", "AUTO_UPDATE", "UPDATE_CHECK_INTERVAL_MIN", "UPDATE_REPO",
-    ]
-    .into_iter()
-    .collect();
-    let filtered: HashMap<String, String> = body
-        .updates
-        .into_iter()
-        .filter(|(k, _)| allowed.contains(k.as_str()))
-        .collect();
-    match save_env_updates(&filtered) {
-        Ok(()) => Json(json!({"ok": true, "updated_keys": filtered.keys().collect::<Vec<_>>()})).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
-    }
+async fn api_save_providers(Json(body): Json<UpdateProvidersReq>) -> ApiResult {
+    let allowed: HashSet<&str> = PROVIDER_KEYS.iter().copied().collect();
+    let rejected: Vec<String> = body.updates.keys().filter(|k| !allowed.contains(k.as_str())).cloned().collect();
+    let filtered: HashMap<String, String> = body.updates.into_iter().filter(|(k, _)| allowed.contains(k.as_str())).collect();
+    save_env_updates(&filtered).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let mut keys: Vec<&String> = filtered.keys().collect();
+    keys.sort();
+    ok(json!({"ok": true, "updated_keys": keys, "rejected_keys": rejected, "restart_needed": filtered.keys().any(|k| ["QUEUE_BACKEND", "MAX_CONCURRENT_WORKERS", "REDIS_URL", "MAX_UPLOAD_MB", "VIDEO_ENCODER"].contains(&k.as_str()))}))
 }
 
 #[derive(Deserialize)]
@@ -593,20 +972,20 @@ struct TestProvReq {
     api_key: String,
 }
 
-async fn api_test_provider(headers: HeaderMap, Json(body): Json<TestProvReq>) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
-    Json(probe_endpoint(&body.base_url, &body.api_key).await).into_response()
+async fn api_test_provider(Json(body): Json<TestProvReq>) -> ApiResult {
+    ok(probe_endpoint(&body.base_url, &body.api_key).await)
 }
 
-// --- Auto-Updater Routes ---
-async fn api_update_status(headers: HeaderMap) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
-    Json(updater::get_status()).into_response()
+// ---------------------------------------------------------------------------
+// Auto-updater
+// ---------------------------------------------------------------------------
+
+async fn api_update_status() -> ApiResult {
+    ok(serde_json::to_value(updater::get_status()).unwrap_or(json!({})))
 }
 
-async fn api_update_check(headers: HeaderMap) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
-    Json(updater::check_for_updates().await).into_response()
+async fn api_update_check() -> ApiResult {
+    ok(serde_json::to_value(updater::check_for_updates().await).unwrap_or(json!({})))
 }
 
 #[derive(Deserialize, Default)]
@@ -615,25 +994,293 @@ struct ApplyUpdateReq {
     force: bool,
 }
 
-async fn api_update_apply(headers: HeaderMap, body: Option<Json<ApplyUpdateReq>>) -> Response {
-    if !verify_headers_session(&headers) { return unauth(); }
+async fn api_update_apply(body: Option<Json<ApplyUpdateReq>>) -> ApiResult {
     let force = body.map(|b| b.0.force).unwrap_or(false);
-    match updater::apply_update(force).await {
-        Ok(st) => {
-            let restarting = st.status == "updated_pending_restart";
-            if restarting {
-                tokio::spawn(async {
-                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-                    updater::trigger_restart();
-                });
-            }
-            Json(json!({"ok": true, "restarting": restarting, "update": st})).into_response()
+    let active = db::count_active_jobs();
+    if active > 0 && !force {
+        return Err(err(StatusCode::CONFLICT, format!("{active} job(s) are queued or running — wait for them to finish, or force the update.")));
+    }
+    let st = updater::apply_update(force).await.map_err(bad)?;
+    let restarting = st.status == "updated_pending_restart";
+    if restarting {
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            updater::trigger_restart();
+        });
+    }
+    ok(json!({"ok": true, "restarting": restarting, "update": st}))
+}
+
+// ---------------------------------------------------------------------------
+// BGM / SFX asset library
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct AssetQuery {
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    path: String,
+}
+
+async fn api_assets(Query(q): Query<AssetQuery>) -> ApiResult {
+    let ch = q.channel.clone();
+    let list = tokio::task::spawn_blocking(move || audio_lib::list_assets(if ch.is_empty() { None } else { Some(ch.as_str()) })).await.unwrap_or_default();
+    ok(json!({"assets": list}))
+}
+
+async fn api_asset_upload(mp: Multipart) -> ApiResult {
+    let (f, file) = read_upload(mp).await.map_err(bad)?;
+    let (tmp, fname) = file.ok_or_else(|| bad("Attach an audio file"))?;
+    let kind = f.get("kind").cloned().unwrap_or_else(|| "bgm".into());
+    let ch = f.get("channel_slug").cloned().unwrap_or_default();
+    let dest = match audio_lib::upload_destination(&kind, if ch.is_empty() { None } else { Some(ch.as_str()) }, &fname) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(bad(e));
         }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    };
+    let parent = dest.parent().map(Path::to_path_buf).unwrap_or_default();
+    let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(fname);
+    move_into(&tmp, &parent, &name).await.map_err(bad)?;
+    ok(json!({"ok": true, "assets": audio_lib::list_assets(if ch.is_empty() { None } else { Some(ch.as_str()) })}))
+}
+
+async fn api_asset_delete(Query(q): Query<AssetQuery>) -> ApiResult {
+    audio_lib::delete_asset(&q.path).map_err(bad)?;
+    ok(json!({"ok": true}))
+}
+
+async fn api_asset_file(headers: HeaderMap, Query(q): Query<AssetQuery>) -> Response {
+    match audio_lib::asset_abs_path(&q.path) {
+        Ok(p) => {
+            let mime = mime_guess::from_path(&p).first_or_octet_stream().to_string();
+            stream_file(&p, &headers, &mime).await
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
     }
 }
 
+// ---------------------------------------------------------------------------
+// VOD Harvester
+// ---------------------------------------------------------------------------
+
+async fn api_vods(Query(q): Query<ChannelQuery>) -> ApiResult {
+    ok(json!({"vods": db::list_vods(if q.channel.is_empty() { None } else { Some(&q.channel) })}))
+}
+
+async fn api_vod(AxPath(id): AxPath<String>) -> ApiResult {
+    let v = db::get_vod(&id).ok_or_else(|| not_found("VOD not found"))?;
+    ok(json!({"vod": v}))
+}
+
+#[derive(Deserialize)]
+struct VodUrlReq {
+    channel_slug: String,
+    url: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    min_sec: Option<f64>,
+    #[serde(default)]
+    max_sec: Option<f64>,
+    #[serde(default)]
+    top_k: Option<u64>,
+    #[serde(default = "def_true")]
+    use_transcript: bool,
+}
+
+fn harvest_payload(vod_id: &str, min: Option<f64>, max: Option<f64>, top_k: Option<u64>, use_transcript: bool) -> Value {
+    json!({"vod_id": vod_id, "min_sec": min.unwrap_or(30.0).clamp(5.0, 600.0), "max_sec": max.unwrap_or(90.0).clamp(5.0, 900.0), "top_k": top_k.unwrap_or(8).clamp(1, 20), "use_transcript": use_transcript})
+}
+
+async fn api_vod_url(Json(b): Json<VodUrlReq>) -> ApiResult {
+    let url = b.url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(bad("Paste a full http(s) VOD / stream URL"));
+    }
+    ensure_channel_vault(&b.channel_slug, &b.channel_slug, "General", "vod_clip", &[], "full_action");
+    let vod = harvester::create_vod(&b.channel_slug, url, "", &b.title).map_err(bad)?;
+    let job = jobs::enqueue("vod_harvest", &vod.channel_slug, "", harvest_payload(&vod.id, b.min_sec, b.max_sec, b.top_k, b.use_transcript)).await.map_err(bad)?;
+    accepted(json!({"ok": true, "vod": vod, "job": job}))
+}
+
+async fn api_vod_upload(mp: Multipart) -> ApiResult {
+    let (f, file) = read_upload(mp).await.map_err(bad)?;
+    let (tmp, fname) = file.ok_or_else(|| bad("Attach a long-form video file"))?;
+    let ch = slugify(f.get("channel_slug").map(String::as_str).unwrap_or("starter"));
+    ensure_channel_vault(&ch, &ch, "General", "vod_clip", &[], "full_action");
+    let vod = harvester::create_vod(&ch, "", "", f.get("title").map(String::as_str).filter(|t| !t.is_empty()).unwrap_or(&fname)).map_err(bad)?;
+    let dest = move_into(&tmp, &harvester::vod_dir(&ch), &format!("{}_{fname}", vod.id)).await.map_err(bad)?;
+    let mut v = vod.clone();
+    v.source_path = dest.to_string_lossy().to_string();
+    db::upsert_vod(&v).map_err(bad)?;
+    let num = |k: &str| f.get(k).and_then(|s| s.parse::<f64>().ok());
+    let job = jobs::enqueue(
+        "vod_harvest",
+        &ch,
+        "",
+        harvest_payload(&v.id, num("min_sec"), num("max_sec"), num("top_k").map(|x| x as u64), f.get("use_transcript").map(|s| s != "false").unwrap_or(true)),
+    )
+    .await
+    .map_err(bad)?;
+    accepted(json!({"ok": true, "vod": v, "job": job}))
+}
+
+#[derive(Deserialize)]
+struct VodRenderReq {
+    indices: Vec<usize>,
+    #[serde(default = "def_layout")]
+    layout_mode: String,
+    #[serde(default)]
+    title_prefix: String,
+}
+
+async fn api_vod_render(AxPath(id): AxPath<String>, Json(b): Json<VodRenderReq>) -> ApiResult {
+    let vod = db::get_vod(&id).ok_or_else(|| not_found("VOD not found"))?;
+    let cands = vod.candidates.as_array().cloned().unwrap_or_default();
+    if b.indices.is_empty() {
+        return Err(bad("Select at least one candidate window"));
+    }
+    let mut out = Vec::new();
+    for idx in b.indices.iter().take(20) {
+        let Some(c) = cands.iter().find(|c| c["index"].as_u64() == Some(*idx as u64)) else { continue };
+        let clip_id = learning::new_clip_id(&vod.channel_slug);
+        let title = format!(
+            "{}{} @{}",
+            if b.title_prefix.trim().is_empty() { String::new() } else { format!("{} ", b.title_prefix.trim()) },
+            if vod.title.is_empty() { "VOD highlight".to_string() } else { vod.title.chars().take(60).collect() },
+            fmt_ts(c["start"].as_f64().unwrap_or(0.0))
+        );
+        let payload = json!({
+            "clip_id": clip_id,
+            "channel_slug": vod.channel_slug,
+            "title": title,
+            "pipeline": "vod_clip",
+            "layout_mode": b.layout_mode,
+            "source_path": vod.source_path,
+            "cuts": [{"start": c["start"], "end": c["end"], "speed": 1.0}],
+            "vod": {"vod_id": vod.id, "candidate": idx, "reasons": c["reasons"]}
+        });
+        let job = jobs::enqueue("import_render", &vod.channel_slug, &clip_id, payload).await.map_err(bad)?;
+        out.push(json!({"clip_id": clip_id, "job_id": job.id}));
+    }
+    accepted(json!({"ok": true, "queued": out}))
+}
+
+fn fmt_ts(t: f64) -> String {
+    let s = t.max(0.0) as u64;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+async fn stream_vod(headers: HeaderMap, AxPath(id): AxPath<String>) -> Response {
+    match db::get_vod(&id) {
+        Some(v) if !v.source_path.is_empty() => stream_file(Path::new(&v.source_path), &headers, "video/mp4").await,
+        _ => (StatusCode::NOT_FOUND, "VOD media not found").into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Publisher
+// ---------------------------------------------------------------------------
+
+async fn api_publish_get(AxPath(clip_id): AxPath<String>) -> ApiResult {
+    let clip = db::get_clip(&clip_id).ok_or_else(|| not_found("Clip not found"))?;
+    let s = load_settings();
+    ok(json!({
+        "clip_id": clip_id,
+        "package": db::get_package(&clip_id),
+        "history": db::list_publications(&clip_id),
+        "thumbnail_url": if publisher::thumbnail_path(&clip).is_file() { Some(format!("/media/{clip_id}/thumb")) } else { None },
+        "targets": {
+            "webhook": !s.publish_webhook_url.is_empty(),
+            "buffer": !s.buffer_access_token.is_empty() && !s.public_base_url.is_empty(),
+            "youtube": !s.youtube_refresh_token.is_empty()
+        }
+    }))
+}
+
+async fn api_publish_package(AxPath(clip_id): AxPath<String>) -> ApiResult {
+    let clip = db::get_clip(&clip_id).ok_or_else(|| not_found("Clip not found"))?;
+    let job = jobs::enqueue("publish_package", &clip.channel_slug, &clip_id, json!({"clip_id": clip_id})).await.map_err(bad)?;
+    accepted(json!({"ok": true, "job": job}))
+}
+
+#[derive(Deserialize)]
+struct SavePackageReq {
+    package: Value,
+}
+
+async fn api_publish_save(AxPath(clip_id): AxPath<String>, Json(b): Json<SavePackageReq>) -> ApiResult {
+    db::get_clip(&clip_id).ok_or_else(|| not_found("Clip not found"))?;
+    let mut pkg = b.package;
+    // Re-enforce platform limits on human edits too.
+    for p in publisher::PLATFORMS {
+        if pkg["platforms"][*p].is_object() {
+            pkg["platforms"][*p] = publisher::enforce_limits(p, &pkg["platforms"][*p], &[]);
+        }
+    }
+    pkg["edited_by_human"] = json!(true);
+    db::save_package(&clip_id, &pkg).map_err(bad)?;
+    ok(json!({"ok": true, "package": pkg}))
+}
+
+async fn api_publish_bundle(AxPath(clip_id): AxPath<String>) -> ApiResult {
+    let clip = db::get_clip(&clip_id).ok_or_else(|| not_found("Clip not found"))?;
+    let pkg = db::get_package(&clip_id).ok_or_else(|| bad("Generate the package first"))?;
+    let zip = publisher::build_bundle(&clip, &pkg).await.map_err(bad)?;
+    db::log_publication(&clip_id, "all", "bundle", "ok", &json!({"zip": zip.to_string_lossy()}));
+    ok(json!({"ok": true, "zip_url": format!("/api/publish/{clip_id}/bundle.zip"), "folder": publisher::bundle_dir(&clip).to_string_lossy()}))
+}
+
+async fn api_publish_bundle_zip(headers: HeaderMap, AxPath(clip_id): AxPath<String>) -> Response {
+    let Some(clip) = db::get_clip(&clip_id) else {
+        return (StatusCode::NOT_FOUND, "Clip not found").into_response();
+    };
+    let zip = publisher::bundle_dir(&clip).with_extension("zip");
+    let mut resp = stream_file(&zip, &headers, "application/zip").await;
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{}_v{}_bundle.zip\"", clip.id, clip.version)) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+    }
+    resp
+}
+
+#[derive(Deserialize)]
+struct PushReq {
+    target: String,
+    #[serde(default)]
+    platforms: Vec<String>,
+}
+
+async fn api_publish_push(AxPath(clip_id): AxPath<String>, Json(b): Json<PushReq>) -> ApiResult {
+    let clip = db::get_clip(&clip_id).ok_or_else(|| not_found("Clip not found"))?;
+    let pkg = db::get_package(&clip_id).ok_or_else(|| bad("Generate the package first"))?;
+    let platforms = if b.platforms.is_empty() { publisher::PLATFORMS.iter().map(|s| s.to_string()).collect() } else { b.platforms.clone() };
+    let res = match b.target.as_str() {
+        "webhook" => publisher::push_webhook(&clip, &pkg).await,
+        "youtube" => publisher::push_youtube(&clip, &pkg).await,
+        "buffer" => publisher::push_buffer(&clip, &pkg, &platforms).await,
+        other => Err(format!("Unknown publish target {other}")),
+    };
+    match res {
+        Ok(v) => {
+            db::log_publication(&clip_id, &platforms.join(","), &b.target, "ok", &v);
+            ok(json!({"ok": true, "result": v}))
+        }
+        Err(e) => {
+            db::log_publication(&clip_id, &platforms.join(","), &b.target, "failed", &json!({"error": e}));
+            Err(bad(e))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Router
+// ---------------------------------------------------------------------------
+
 pub fn build_router() -> Router {
+    let max_upload = (load_settings().max_upload_mb as usize).saturating_mul(1024 * 1024);
     Router::new()
         .route("/", get(index_html))
         .route("/static/{*path}", get(static_asset))
@@ -642,7 +1289,11 @@ pub fn build_router() -> Router {
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/set-password", post(auth_set_password))
+        .route("/api/events", get(api_events))
         .route("/api/system", get(api_system))
+        .route("/api/system/telemetry", get(api_telemetry))
+        .route("/api/system/cleanup", post(api_cleanup))
+        .route("/api/system/backup", post(api_backup))
         .route("/api/update/status", get(api_update_status))
         .route("/api/update/check", post(api_update_check))
         .route("/api/update/apply", post(api_update_apply))
@@ -652,14 +1303,77 @@ pub fn build_router() -> Router {
         .route("/api/references/upload", post(api_ref_upload))
         .route("/api/clips", get(api_list_clips))
         .route("/api/clips/import", post(api_import_clip))
+        .route("/api/clips/{id}", get(api_get_clip))
         .route("/api/clips/{id}/critique", post(api_critique))
+        .route("/api/clips/{id}/versions", get(api_versions))
+        .route("/api/clips/{id}/manual-edit", post(api_manual_edit))
+        .route("/api/clips/{id}/source-frame", get(api_source_frame))
+        .route("/api/clips/{id}/source-info", get(api_source_info))
+        .route("/api/jobs", get(api_jobs))
+        .route("/api/jobs/{id}", get(api_job))
+        .route("/api/jobs/{id}/retry", post(api_job_retry))
         .route("/media/{id}", get(stream_media))
+        .route("/media/{id}/thumb", get(clip_thumb))
+        .route("/media/{id}/eyes/{ver}/{file}", get(eyes_frame))
+        .route("/media/vod/{id}", get(stream_vod))
+        .route("/public/media/{id}/{kind}", get(public_media))
         .route("/api/vault/graph", get(api_vault_graph))
         .route("/api/vault/notes", get(api_vault_notes))
         .route("/api/vault/note", get(api_get_note).put(api_save_note))
+        .route("/api/vault/resolve", get(api_resolve_link))
+        .route("/api/vault/rules", get(api_rules))
         .route("/api/vault/consolidate/{slug}", post(api_consolidate))
         .route("/api/datasets/{slug}", get(api_datasets))
         .route("/api/providers", get(api_get_providers).post(api_save_providers))
         .route("/api/providers/test", post(api_test_provider))
-        .layer(DefaultBodyLimit::max(512 * 1024 * 1024)) // Allow up to 512 MB Short/VOD uploads
+        .route("/api/assets", get(api_assets).delete(api_asset_delete))
+        .route("/api/assets/upload", post(api_asset_upload))
+        .route("/api/assets/file", get(api_asset_file))
+        .route("/api/vods", get(api_vods))
+        .route("/api/vods/url", post(api_vod_url))
+        .route("/api/vods/upload", post(api_vod_upload))
+        .route("/api/vods/{id}", get(api_vod))
+        .route("/api/vods/{id}/render", post(api_vod_render))
+        .route("/api/publish/{id}", get(api_publish_get).put(api_publish_save))
+        .route("/api/publish/{id}/package", post(api_publish_package))
+        .route("/api/publish/{id}/bundle", post(api_publish_bundle))
+        .route("/api/publish/{id}/bundle.zip", get(api_publish_bundle_zip))
+        .route("/api/publish/{id}/push", post(api_publish_push))
+        .merge(crate::server_v1::v1_routes())
+        .layer(middleware::from_fn(guard))
+        .layer(DefaultBodyLimit::max(max_upload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_parsing() {
+        assert_eq!(parse_range("bytes=0-99", 1000), Some(Ok((0, 99))));
+        assert_eq!(parse_range("bytes=900-", 1000), Some(Ok((900, 999))));
+        assert_eq!(parse_range("bytes=-100", 1000), Some(Ok((900, 999))));
+        assert_eq!(parse_range("bytes=-5000", 1000), Some(Ok((0, 999))));
+        assert_eq!(parse_range("bytes=0-5000", 1000), Some(Ok((0, 999))));
+        assert_eq!(parse_range("bytes=1000-", 1000), Some(Err(())));
+        assert_eq!(parse_range("bytes=5-1", 1000), Some(Err(())));
+        assert_eq!(parse_range("items=0-1", 1000), None);
+        assert_eq!(parse_range("bytes=0-1", 0), Some(Err(())));
+    }
+
+    #[test]
+    fn public_paths() {
+        assert!(is_public_path("/"));
+        assert!(is_public_path("/static/app.js"));
+        assert!(is_public_path("/public/media/x/video"));
+        assert!(!is_public_path("/api/system"));
+        assert!(!is_public_path("/media/abc"));
+        assert!(!is_public_path("/api/events"));
+    }
+
+    #[test]
+    fn timestamps() {
+        assert_eq!(fmt_ts(65.0), "1:05");
+        assert_eq!(fmt_ts(3725.0), "1:02:05");
+    }
 }

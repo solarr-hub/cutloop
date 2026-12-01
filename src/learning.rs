@@ -1,18 +1,26 @@
+//! Closed-loop self-learning: Student edit → render → 0-VRAM probes → VL Eyes v2 (with free
+//! local auto-retries) → human critique / manual gold edits → DPO / SFT / OpenPipe datasets +
+//! Taste Vault rules (with contradiction resolution).
+
+use crate::audio_lib::resolve_asset;
 use crate::config::{exports_dir, uploads_dir};
-use crate::db::{self, ClipRecord};
+use crate::db::{self, ClipRecord, FeedbackEvent};
+use crate::harvester::parse_ytdlp_progress;
+use crate::jobs::JobCtx;
 use crate::probes::run_signal_probes;
-use crate::renderer::render_plan;
-use crate::router::{chat_json, editor_endpoint, evaluate_video_with_eyes, teacher_endpoint};
+use crate::renderer::{RenderReport, default_plan, render_plan};
+use crate::router::{EyesOptions, chat_json, editor_endpoint, evaluate_video_with_eyes, teacher_endpoint};
 use crate::vault::{
-    channel_dir, consolidate_channel_rules, ensure_channel_vault, get_compiled_context,
-    load_channel_profile, save_channel_profile, slugify, write_note,
+    NewRule, RuleSignal, channel_dir, classify_critique, consolidate_channel_rules, ensure_channel_vault, get_compiled_context, load_channel_profile, record_learned_rule,
+    save_channel_profile, slugify, write_note,
 };
 use chrono::Utc;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use uuid::Uuid;
 
 fn append_jsonl(path: &Path, obj: &Value) {
@@ -24,20 +32,12 @@ fn append_jsonl(path: &Path, obj: &Value) {
     }
 }
 
-pub fn log_dpo_pair(
-    channel_slug: &str,
-    prompt: &str,
-    chosen: &Value,
-    rejected: &Value,
-    critique: &str,
-    distilled_by: &str,
-) {
+pub fn log_dpo_pair(channel_slug: &str, prompt: &str, chosen: &Value, rejected: &Value, critique: &str, distilled_by: &str) {
     let ds = channel_dir(channel_slug).join("datasets");
-    let now = Utc::now().to_rfc3339();
     append_jsonl(
         &ds.join("editor_dpo.jsonl"),
         &json!({
-            "timestamp": now,
+            "timestamp": Utc::now().to_rfc3339(),
             "channel": channel_slug,
             "critique": critique,
             "distilled_by": distilled_by,
@@ -60,9 +60,8 @@ pub fn log_dpo_pair(
 }
 
 pub fn log_critic_label(channel_slug: &str, clip_id: &str, probes: &Value, verdict: &str, critique: &str) {
-    let ds = channel_dir(channel_slug).join("datasets");
     append_jsonl(
-        &ds.join("critic_sft.jsonl"),
+        &channel_dir(channel_slug).join("datasets").join("critic_sft.jsonl"),
         &json!({
             "timestamp": Utc::now().to_rfc3339(),
             "channel": channel_slug,
@@ -77,49 +76,45 @@ pub fn log_critic_label(channel_slug: &str, clip_id: &str, probes: &Value, verdi
 pub fn dataset_summary(channel_slug: &str) -> Value {
     let cslug = slugify(channel_slug);
     let ds = channel_dir(&cslug).join("datasets");
-    let mut files = serde_json::Map::new();
+    let mut files = Map::new();
     let mut recent_dpo: Vec<Value> = Vec::new();
-
+    let mut gold = 0usize;
     for name in ["editor_dpo.jsonl", "critic_sft.jsonl", "openpipe_sft.jsonl"] {
         let p = ds.join(name);
-        let lines: Vec<String> = fs::read_to_string(&p)
-            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(String::from).collect())
-            .unwrap_or_default();
+        let lines: Vec<String> = fs::read_to_string(&p).map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(String::from).collect()).unwrap_or_default();
         if name == "editor_dpo.jsonl" {
-            recent_dpo = lines
-                .iter()
-                .rev()
-                .take(10)
-                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                .collect();
+            gold = lines.iter().filter(|l| l.contains("\"distilled_by\":\"human-gold\"")).count();
+            recent_dpo = lines.iter().rev().take(10).filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect();
         }
         files.insert(name.into(), json!({"count": lines.len(), "path": p.to_string_lossy()}));
     }
-
     json!({
         "channel": cslug,
         "files": files,
+        "gold_pairs": gold,
         "recent_dpo": recent_dpo,
         "train_command": format!("python training/unsloth_dpo.py --channel {cslug} --base-model unsloth/Qwen3-14B-unsloth-bnb-4bit --export-gguf")
     })
 }
 
+/// Apply a patch (`{"bgm.volume": 0.2}` dotted keys or nested objects) onto a plan.
 pub fn deep_merge_patch(plan: &Value, patch: &Value) -> Value {
-    let mut out = plan.clone();
+    let mut out = if plan.is_object() { plan.clone() } else { json!({}) };
     let Some(map) = patch.as_object() else {
         return out;
     };
     for (k, v) in map {
         if k.contains('.') {
-            let parts: Vec<&str> = k.split('.').collect();
+            let parts: Vec<&str> = k.split('.').filter(|p| !p.is_empty()).collect();
+            let Some((last, parents)) = parts.split_last() else { continue };
             let mut cur = &mut out;
-            for p in &parts[..parts.len() - 1] {
+            for p in parents {
                 if !cur.get(*p).map(|x| x.is_object()).unwrap_or(false) {
                     cur[*p] = json!({});
                 }
                 cur = &mut cur[*p];
             }
-            cur[*parts.last().unwrap()] = v.clone();
+            cur[*last] = v.clone();
         } else if v.is_object() && out.get(k).map(|x| x.is_object()).unwrap_or(false) {
             out[k] = deep_merge_patch(&out[k], v);
         } else {
@@ -129,27 +124,98 @@ pub fn deep_merge_patch(plan: &Value, patch: &Value) -> Value {
     out
 }
 
-fn heuristic_patch(plan: &Value, critique: &str) -> (Value, String) {
-    let low = critique.to_lowercase();
-    let mut patch = serde_json::Map::new();
-    let mut notes = Vec::new();
-    let cur_bgm = plan["bgm"]["volume"].as_f64().unwrap_or(0.30);
-    let cur_sil = plan["silence_trim"]["min_silence_sec"].as_f64().unwrap_or(0.40);
+fn get_path<'a>(v: &'a Value, dotted: &str) -> &'a Value {
+    dotted.split('.').fold(v, |acc, k| &acc[k])
+}
 
-    if ["music", "bgm", "loud", "quieter", "quiet"].iter().any(|w| low.contains(w)) {
-        let nb = ((cur_bgm * 0.55).max(0.05) * 100.0).round() / 100.0;
-        patch.insert("bgm.volume".into(), json!(nb));
-        notes.push(format!("Lowered BGM volume {cur_bgm} -> {nb}"));
-    }
-    if ["slow", "pacing", "empty", "dead air", "boring", "faster"].iter().any(|w| low.contains(w)) {
-        let ns = ((cur_sil - 0.12).max(0.18) * 100.0).round() / 100.0;
-        patch.insert("silence_trim.min_silence_sec".into(), json!(ns));
-        notes.push(format!("Tightened silence trim {cur_sil}s -> {ns}s"));
-    }
-    if ["blurry", "quality", "low res", "clips look bad"].iter().any(|w| low.contains(w)) {
-        patch.insert("visual.min_height".into(), json!(1080));
-        patch.insert("visual.min_sharpness".into(), json!(60));
-        notes.push("Raised visual quality gate to 1080p + sharpness >= 60".into());
+fn r2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// Concrete plan changes for one structured rule signal.
+pub fn patch_for_signal(plan: &Value, sig: &RuleSignal) -> (Map<String, Value>, String) {
+    let mut p = Map::new();
+    let inc = sig.direction == "increase" || sig.direction == "enable";
+    let note = match sig.key.as_str() {
+        "bgm.volume" => {
+            let cur = get_path(plan, "bgm.volume").as_f64().unwrap_or(0.30);
+            let nv = if inc { r2((cur * 1.35).max(cur + 0.04).min(1.0)) } else { r2((cur * 0.6).max(0.03)) };
+            p.insert("bgm.volume".into(), json!(nv));
+            format!("BGM volume {cur} → {nv}")
+        }
+        "bgm.ducking" => {
+            let ratio = get_path(plan, "bgm.ducking.ratio").as_f64().unwrap_or(8.0);
+            let th = get_path(plan, "bgm.ducking.threshold").as_f64().unwrap_or(0.04);
+            let (nr, nt) = if inc { (r2((ratio * 1.5).min(20.0)), (th * 0.7).max(0.005)) } else { (r2((ratio * 0.7).max(2.0)), (th * 1.4).min(0.5)) };
+            p.insert("bgm.ducking.enabled".into(), json!(true));
+            p.insert("bgm.ducking.ratio".into(), json!(nr));
+            p.insert("bgm.ducking.threshold".into(), json!((nt * 1000.0).round() / 1000.0));
+            format!("Sidechain ducking ratio {ratio} → {nr}")
+        }
+        "pacing.silence_trim" => {
+            let cur = get_path(plan, "silence_trim.min_silence_sec").as_f64().unwrap_or(0.40);
+            let nv = if inc { r2((cur - 0.12).max(0.18)) } else { r2((cur + 0.15).min(1.5)) };
+            p.insert("silence_trim.enabled".into(), json!(true));
+            p.insert("silence_trim.min_silence_sec".into(), json!(nv));
+            format!("{} silence trim {cur}s → {nv}s", if inc { "Tightened" } else { "Loosened" })
+        }
+        "visual.quality_gate" => {
+            p.insert("visual.min_height".into(), json!(1080));
+            p.insert("visual.min_sharpness".into(), json!(60));
+            "Raised visual quality gate to 1080p + sharpness ≥ 60".into()
+        }
+        "captions.size" => {
+            let cur = get_path(plan, "captions.font_size").as_f64().unwrap_or(92.0);
+            let nv = if inc { (cur + 16.0).min(200.0) } else { (cur - 16.0).max(48.0) };
+            p.insert("captions.font_size".into(), json!(nv as i64));
+            p.insert("captions.enabled".into(), json!(true));
+            format!("Caption size {cur} → {nv}")
+        }
+        "captions.words_per_chunk" => {
+            let cur = get_path(plan, "captions.words_per_chunk").as_i64().unwrap_or(3);
+            let nv = if inc { (cur + 1).min(6) } else { (cur - 1).max(1) };
+            p.insert("captions.words_per_chunk".into(), json!(nv));
+            format!("Caption chunk {cur} → {nv} words")
+        }
+        "captions.position" => {
+            let cur = get_path(plan, "captions.safe_y_px").as_i64().unwrap_or(1320);
+            let nv = if inc { (cur + 80).min(1760) } else { (cur - 80).max(160) };
+            p.insert("captions.safe_y_px".into(), json!(nv));
+            format!("Caption Y {cur}px → {nv}px")
+        }
+        "captions.enabled" => {
+            p.insert("captions.enabled".into(), json!(inc));
+            format!("Captions {}", if inc { "on" } else { "off" })
+        }
+        "captions.censor" => {
+            p.insert("captions.censor".into(), json!(inc));
+            format!("Profanity censoring {}", if inc { "on" } else { "off" })
+        }
+        "sfx.hook" => {
+            p.insert("sfx.hook.enabled".into(), json!(inc));
+            format!("Hook SFX {}", if inc { "on" } else { "off" })
+        }
+        "audio.loudness" => {
+            let cur = get_path(plan, "audio.target_lufs").as_f64().unwrap_or(-14.0);
+            let nv = if inc { (cur + 1.5).min(-9.0) } else { (cur - 1.5).max(-20.0) };
+            p.insert("audio.target_lufs".into(), json!(nv));
+            format!("Target loudness {cur} → {nv} LUFS")
+        }
+        _ => String::new(),
+    };
+    (p, note)
+}
+
+/// Deterministic local fallback editor: natural-language critique → plan patch.
+pub fn heuristic_patch(plan: &Value, critique: &str) -> (Value, String) {
+    let mut patch = Map::new();
+    let mut notes = Vec::new();
+    for sig in classify_critique(critique) {
+        let (p, n) = patch_for_signal(plan, &sig);
+        patch.extend(p);
+        if !n.is_empty() {
+            notes.push(n);
+        }
     }
     if notes.is_empty() {
         notes.push("Logged critique into channel Taste Vault".into());
@@ -157,274 +223,673 @@ fn heuristic_patch(plan: &Value, critique: &str) -> (Value, String) {
     (Value::Object(patch), notes.join("; "))
 }
 
-async fn propose_patch(
-    channel_slug: &str,
-    plan: &Value,
-    probes: &Value,
-    critique: &str,
-    use_teacher: bool,
-) -> (Value, String, String, String) {
+/// Structured signals implied by a plan change (so LLM patches also become vault rules).
+pub fn signals_from_plan_diff(old: &Value, new: &Value) -> Vec<RuleSignal> {
+    let mut out = Vec::new();
+    let num_dir = |k: &str, invert: bool| -> Option<&'static str> {
+        let (a, b) = (get_path(old, k).as_f64()?, get_path(new, k).as_f64()?);
+        if (a - b).abs() < 1e-9 {
+            return None;
+        }
+        Some(if (b > a) ^ invert { "increase" } else { "decrease" })
+    };
+    for (path, key, invert) in [
+        ("bgm.volume", "bgm.volume", false),
+        ("bgm.ducking.ratio", "bgm.ducking", false),
+        ("silence_trim.min_silence_sec", "pacing.silence_trim", true),
+        ("captions.font_size", "captions.size", false),
+        ("captions.words_per_chunk", "captions.words_per_chunk", false),
+        ("captions.safe_y_px", "captions.position", false),
+        ("audio.target_lufs", "audio.loudness", false),
+    ] {
+        if let Some(d) = num_dir(path, invert) {
+            out.push(RuleSignal::new(key, d));
+        }
+    }
+    for (path, key) in [("sfx.hook.enabled", "sfx.hook"), ("captions.censor", "captions.censor"), ("captions.enabled", "captions.enabled")] {
+        if let (Some(a), Some(b)) = (get_path(old, path).as_bool(), get_path(new, path).as_bool())
+            && a != b {
+                out.push(RuleSignal::new(key, if b { "enable" } else { "disable" }));
+            }
+    }
+    if old["cuts"] != new["cuts"] && new["cuts"].is_array() {
+        out.push(RuleSignal::new("edit.cuts", "set"));
+    }
+    if old["composition"] != new["composition"] && new["composition"].is_object() {
+        out.push(RuleSignal::new("edit.crop", "set"));
+    }
+    out
+}
+
+/// Make sure a model patch actually moves in the direction the human asked for.
+pub fn enforce_direction(plan: &Value, patch: &Value, signals: &[RuleSignal]) -> (Value, Vec<String>) {
+    let merged = deep_merge_patch(plan, patch);
+    let applied = signals_from_plan_diff(plan, &merged);
+    let mut out = patch.as_object().cloned().unwrap_or_default();
+    let mut fixes = Vec::new();
+    for sig in signals {
+        if applied.iter().any(|a| a == sig) {
+            continue;
+        }
+        let (p, note) = patch_for_signal(plan, sig);
+        if !p.is_empty() {
+            for (k, v) in p {
+                out.insert(k, v);
+            }
+            fixes.push(format!("direction guard: {note}"));
+        }
+    }
+    (Value::Object(out), fixes)
+}
+
+async fn propose_patch(channel_slug: &str, plan: &Value, probes: &Value, critique: &str, use_teacher: bool) -> (Value, String, String, String) {
     let prof = load_channel_profile(channel_slug);
     let vault_ctx = get_compiled_context(channel_slug, critique);
-    let (ep, is_teacher) = if use_teacher {
-        match teacher_endpoint() {
-            Some(t) => (t, true),
-            None => (editor_endpoint(Some(&prof)), false),
-        }
-    } else {
-        (editor_endpoint(Some(&prof)), false)
+    let (ep, is_teacher) = match (use_teacher, teacher_endpoint()) {
+        (true, Some(t)) => (t, true),
+        _ => (editor_endpoint(Some(&prof)), false),
     };
-
-    let sys = "You are CutLoop's Video Edit Patch Director. Return STRICT JSON: {\"patch\":{\"bgm.volume\":0.18},\"reasoning\":\"...\"}. Make decisive numeric adjustments matching the critique.";
+    let sys = "You are CutLoop's Video Edit Patch Director. Return STRICT JSON: {\"patch\":{\"bgm.volume\":0.18},\"reasoning\":\"...\"}. Use dotted plan keys. Make decisive numeric adjustments matching the critique's direction exactly.";
     let user_msg = format!(
-        "TASTE VAULT:\n{vault_ctx}\n\nCURRENT PLAN:\n{}\n\nPROBES:\n{}\n\nCRITIQUE:\n{critique}",
+        "TASTE VAULT (active rules only):\n{vault_ctx}\n\nCURRENT PLAN:\n{}\n\nPROBES:\n{}\n\nCRITIQUE:\n{critique}",
         serde_json::to_string_pretty(plan).unwrap_or_default(),
         serde_json::to_string_pretty(probes).unwrap_or_default()
     );
-    let msgs = json!([
-        {"role": "system", "content": sys},
-        {"role": "user", "content": user_msg}
-    ]);
+    let msgs = json!([{"role": "system", "content": sys}, {"role": "user", "content": user_msg}]);
     let tags = json!({"channel": channel_slug, "role": if is_teacher { "teacher" } else { "student" }});
-
+    let signals = classify_critique(critique);
     match chat_json(msgs, &ep, 0.25, Some(tags)).await {
         Ok((parsed, _)) => {
             let patch = if parsed["patch"].is_object() { parsed["patch"].clone() } else { json!({}) };
-            let reason = parsed["reasoning"].as_str().unwrap_or("Applied model patch").to_string();
+            let (patch, fixes) = enforce_direction(plan, &patch, &signals);
+            let mut reason = parsed["reasoning"].as_str().unwrap_or("Applied model patch").to_string();
+            if !fixes.is_empty() {
+                reason.push_str(&format!(" ({})", fixes.join("; ")));
+            }
             let lbl = format!("{}:{}:{}", if is_teacher { "teacher" } else { "student" }, ep.name, ep.model);
             (patch, reason, lbl, user_msg)
         }
         Err(err) => {
             let (patch, reason) = heuristic_patch(plan, critique);
-            (patch, format!("{reason} (local heuristic fallback — {err})"), "heuristic-fallback".into(), user_msg)
+            (patch, format!("{reason} (local heuristic fallback — {})", err.chars().take(120).collect::<String>()), "heuristic-fallback".into(), user_msg)
         }
     }
 }
 
-pub async fn learn_from_reference_short(
-    channel_slug: &str,
-    video_path: Option<PathBuf>,
-    url: &str,
-    label: &str,
-    apply_to_profile: bool,
-) -> Result<Value, String> {
-    let cslug = slugify(channel_slug);
-    ensure_channel_vault(&cslug, &cslug, "General", "vod_clip", &[], "full_action");
+pub fn new_clip_id(channel_slug: &str) -> String {
+    let prefix: String = slugify(channel_slug).chars().filter(|c| c.is_ascii_alphanumeric()).take(4).collect::<String>().to_uppercase();
+    let prefix = if prefix.is_empty() { "CLIP".to_string() } else { prefix };
+    format!("{prefix}-{}", Uuid::new_v4().simple().to_string()[..6].to_uppercase())
+}
 
-    let target_mp4 = match video_path {
-        Some(p) => p,
-        None => {
-            if url.trim().is_empty() {
-                return Err("Provide either a video file or a Short URL.".into());
-            }
-            let rdir = uploads_dir().join("references").join(&cslug);
-            let _ = fs::create_dir_all(&rdir);
-            let out_mp4 = rdir.join(format!("ref_{}.mp4", &Uuid::new_v4().simple().to_string()[..8]));
-            let res = Command::new("yt-dlp")
-                .args([
-                    "-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-                    "--merge-output-format", "mp4",
-                    "-o", &out_mp4.to_string_lossy(),
-                    url,
-                ])
-                .output()
-                .map_err(|e| format!("yt-dlp not found or failed: {e}"))?;
-            if !res.status.success() || !out_mp4.exists() {
-                return Err(format!("yt-dlp download failed: {}", String::from_utf8_lossy(&res.stderr)));
-            }
-            out_mp4
-        }
+pub fn export_path(channel_slug: &str, clip_id: &str, version: i64) -> PathBuf {
+    exports_dir().join(slugify(channel_slug)).join(format!("{clip_id}_v{version}.mp4"))
+}
+
+/// Folder holding the VL Eyes thumbnails of one rendered version.
+pub fn eyes_dir(export: &Path) -> PathBuf {
+    let stem = export.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "clip".into());
+    export.with_file_name(format!("{stem}_eyes"))
+}
+
+struct Inspected {
+    report: RenderReport,
+    probes: Value,
+    vl: Value,
+}
+
+async fn render_probe_inspect(ctx: &JobCtx, plan: &Value, out: &Path, prof: &Value, rules: &str, focus: &str, eyes: bool) -> Result<Inspected, String> {
+    let report = render_plan(plan, out, ctx).await?;
+    ctx.progress(86.0, "Running 0-VRAM signal probes...");
+    let o = out.to_path_buf();
+    let probes = tokio::task::spawn_blocking(move || run_signal_probes(&o)).await.map_err(|e| e.to_string())?;
+    ctx.progress(90.0, "Signal probes complete");
+    let mut vl = if eyes {
+        evaluate_video_with_eyes(out, &probes, rules, Some(prof), focus, EyesOptions { frames_dir: Some(eyes_dir(out)), words: &report.words, ctx }).await
+    } else {
+        json!({})
     };
+    vl["render"] = report.to_json();
+    Ok(Inspected { report, probes, vl })
+}
 
-    let probes = run_signal_probes(&target_mp4);
-    let mut prof = load_channel_profile(&cslug);
-    let vl_style = evaluate_video_with_eyes(
-        &target_mp4,
-        &probes,
-        "Reverse-engineer this Reference Short's editing style, layout, hook, captions, and pacing.",
-        Some(&prof),
-        "Identify layout mode, 0-3s hook style, caption speed, and pacing rhythm.",
-    )
-    .await;
+// ---------------------------------------------------------------------------
+// Job: import + render v1
+// ---------------------------------------------------------------------------
 
-    if apply_to_profile {
-        let dur = probes["video"]["duration_sec"].as_f64().unwrap_or(40.0);
-        let cuts_pm = probes["pacing"]["cuts_per_min"].as_f64().unwrap_or(18.0);
-        let mean_db = probes["audio"]["mean_volume_db"].as_f64().unwrap_or(-14.0);
-        if !prof["audio"].is_object() { prof["audio"] = json!({}); }
-        if !prof["pacing"].is_object() { prof["pacing"] = json!({}); }
-        prof["audio"]["target_lufs"] = json!((mean_db.clamp(-18.0, -11.0) * 10.0).round() / 10.0);
-        prof["pacing"]["target_cuts_per_min"] = json!((cuts_pm.clamp(6.0, 45.0) * 10.0).round() / 10.0);
-        prof["pacing"]["target_runtime_sec"] = json!([(dur * 0.75).max(15.0) as i64, (dur * 1.25).min(180.0) as i64]);
-        let _ = save_channel_profile(&cslug, &prof);
+pub async fn job_import_render(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
+    let cslug = slugify(payload["channel_slug"].as_str().unwrap_or("starter"));
+    let clip_id = payload["clip_id"].as_str().map(String::from).unwrap_or_else(|| new_clip_id(&cslug));
+    let title = payload["title"].as_str().unwrap_or("Imported Short").to_string();
+    let pipeline = payload["pipeline"].as_str().unwrap_or("vod_clip").to_string();
+    let layout = payload["layout_mode"].as_str().unwrap_or("full_action").to_string();
+    let src = payload["source_path"].as_str().ok_or("source_path missing")?.to_string();
+    if !Path::new(&src).is_file() {
+        return Err(format!("Source file not found: {src}"));
+    }
+    ensure_channel_vault(&cslug, &cslug, "General", &pipeline, &[], &layout);
+    let prof = load_channel_profile(&cslug);
+    let mut plan = default_plan(&pipeline, &prof, &src, &title, &layout);
+
+    ctx.progress(3.0, "Probing source media...");
+    let s2 = src.clone();
+    let src_dur = tokio::task::spawn_blocking(move || crate::probes::media_duration(Path::new(&s2))).await.unwrap_or(0.0);
+    if pipeline == "vod_clip" {
+        if let Some(cuts) = payload["cuts"].as_array().filter(|c| !c.is_empty()) {
+            plan["cuts"] = json!(cuts);
+        } else {
+            let dur = if src_dur > 0.0 { src_dur.clamp(1.0, 60.0) } else { 15.0 };
+            plan["cuts"] = json!([{"start": 0.0, "end": dur, "speed": 1.0}]);
+        }
+    } else if src_dur > 0.0 {
+        plan["beats"][0]["duration_sec"] = json!(src_dur.clamp(1.0, 180.0));
+    }
+    if let Some(src_info) = payload["vod"].as_object() {
+        plan["source_vod"] = Value::Object(src_info.clone());
     }
 
-    let ref_name = if label.trim().is_empty() {
-        target_mp4.file_stem().unwrap_or_default().to_string_lossy().to_string()
-    } else {
-        label.trim().to_string()
-    };
+    let out = export_path(&cslug, &clip_id, 1);
+    let rules = get_compiled_context(&cslug, "");
+    let eyes = payload["eyes"].as_bool().unwrap_or(true);
+    let ins = render_probe_inspect(ctx, &plan, &out, &prof, &rules, "", eyes).await?;
 
-    let body = format!(
-        "- **Style DNA:** Runtime `{}s` · Cut cadence `{} cuts/min` · Mean audio `{} dB` · Sharpness `{}`\n\
-         - **Source:** `{}`\n\
-         - **VL Visual Analysis:** {}\n\
-         - Linked to [[RULES_COMPILED]] and [[core_rules]].\n\n\
-         ## Extracted Probe Telemetry\n```json\n{}\n```",
-        probes["video"]["duration_sec"],
-        probes["pacing"]["cuts_per_min"],
-        probes["audio"]["mean_volume_db"],
-        probes["video"]["sharpness_score"],
-        if url.is_empty() { target_mp4.file_name().unwrap_or_default().to_string_lossy().to_string() } else { url.to_string() },
-        vl_style["summary"].as_str().unwrap_or("Analyzed via Signal Probes"),
-        serde_json::to_string_pretty(&probes).unwrap_or_default()
-    );
-
-    let note = write_note(
-        &cslug,
-        "references",
-        &format!("ref-{ref_name}"),
-        &format!("Reference Short — {ref_name}"),
-        &body,
-        &["reference-short".into(), "style-dna".into(), cslug.clone()],
-    )?;
-    let _ = consolidate_channel_rules(&cslug);
-
+    let saved = db::upsert_clip(&ClipRecord {
+        id: clip_id.clone(),
+        channel_slug: cslug.clone(),
+        pipeline,
+        title,
+        status: "pending".into(),
+        version: 1,
+        source_path: src,
+        export_path: out.to_string_lossy().to_string(),
+        plan,
+        probes: ins.probes,
+        vl_report: ins.vl,
+        reject_count: 0,
+        created_at: 0.0,
+        updated_at: 0.0,
+    })?;
+    db::record_version(&saved, "v1 import", "render")?;
+    crate::events::publish("clip", json!({"clip_id": clip_id, "channel_slug": cslug, "version": 1, "action": "rendered"}));
     Ok(json!({
-        "ok": true,
-        "note_path": note.to_string_lossy(),
-        "probes": probes,
-        "vl_style": vl_style,
-        "updated_profile": prof
+        "clip": saved,
+        "version_note": "v1 import",
+        "engine": "render",
+        "summary": format!("Rendered {clip_id} v1 ({:.1}s, {} segment(s))", ins.report.duration_sec, ins.report.segments.len())
     }))
 }
 
-pub async fn handle_critique(
-    clip_id: &str,
-    verdict: &str,
-    critique: &str,
-    force_teacher: bool,
-) -> Result<Value, String> {
+// ---------------------------------------------------------------------------
+// Inline verdicts (fast) + critique job (slow)
+// ---------------------------------------------------------------------------
+
+pub fn apply_verdict(clip_id: &str, verdict: &str, critique: &str) -> Result<Value, String> {
+    let clip = db::get_clip(clip_id).ok_or_else(|| format!("Clip {clip_id} not found"))?;
+    let cslug = clip.channel_slug.clone();
+    log_critic_label(&cslug, clip_id, &clip.probes, verdict, critique);
+    let mut updated = clip.clone();
+    match verdict {
+        "APPROVE" => updated.status = "approved".into(),
+        "TRASH" => {
+            updated.status = "trashed".into();
+            updated.reject_count += 1;
+            let _ = write_note(
+                &cslug,
+                "mistakes",
+                &format!("trashed-{clip_id}"),
+                &format!("Trashed Clip — {clip_id}"),
+                &format!("- **Why trashed:** {}\n- Linked to [[RULES_COMPILED]] so future scouts avoid similar clips.", if critique.is_empty() { "No reason given" } else { critique }),
+                &["trashed".into(), "mistake".into(), cslug.clone()],
+            );
+            let _ = consolidate_channel_rules(&cslug);
+        }
+        other => return Err(format!("Verdict {other} must go through the critique job")),
+    }
+    let saved = db::upsert_clip(&updated)?;
+    db::log_feedback(&FeedbackEvent {
+        clip_id,
+        channel_slug: &cslug,
+        verdict,
+        critique: if critique.is_empty() && verdict == "APPROVE" { "Approved" } else { critique },
+        actor: "human",
+        prev_plan: &clip.plan,
+        new_plan: &clip.plan,
+        distilled_by: "",
+    });
+    crate::events::publish("clip", json!({"clip_id": clip_id, "channel_slug": cslug, "action": verdict.to_lowercase()}));
+    Ok(json!({"ok": true, "clip": saved, "learned": true}))
+}
+
+pub async fn job_critique(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
+    let clip_id = payload["clip_id"].as_str().ok_or("clip_id missing")?;
+    let critique = payload["critique"].as_str().unwrap_or("").trim().to_string();
+    let verdict = payload["verdict"].as_str().unwrap_or("RE_EDIT").to_string();
+    let force_teacher = payload["force_teacher"].as_bool().unwrap_or(false);
     let clip = db::get_clip(clip_id).ok_or_else(|| format!("Clip {clip_id} not found"))?;
     let cslug = clip.channel_slug.clone();
     let prof = load_channel_profile(&cslug);
-
-    log_critic_label(&cslug, clip_id, &clip.probes, verdict, critique);
-
-    if verdict == "APPROVE" {
-        let mut updated = clip.clone();
-        updated.status = "approved".into();
-        let saved = db::upsert_clip(&updated)?;
-        db::log_feedback(clip_id, &cslug, "APPROVE", if critique.is_empty() { "Approved" } else { critique }, "human", &clip.plan, &clip.plan, "");
-        return Ok(json!({"ok": true, "clip": saved, "learned": true}));
-    }
-
-    if verdict == "TRASH" {
-        let mut updated = clip.clone();
-        updated.status = "trashed".into();
-        updated.reject_count += 1;
-        let saved = db::upsert_clip(&updated)?;
-        let _ = write_note(
-            &cslug,
-            "mistakes",
-            &format!("trashed-{clip_id}"),
-            &format!("Trashed Clip — {clip_id}"),
-            &format!("- **Why trashed:** {critique}\n- Linked to [[RULES_COMPILED]] so future scouts avoid similar clips."),
-            &["trashed".into(), "mistake".into(), cslug.clone()],
-        );
-        let _ = consolidate_channel_rules(&cslug);
-        db::log_feedback(clip_id, &cslug, "TRASH", critique, "human", &clip.plan, &clip.plan, "");
-        return Ok(json!({"ok": true, "clip": saved, "learned": true}));
-    }
+    log_critic_label(&cslug, clip_id, &clip.probes, &verdict, &critique);
 
     let next_reject = clip.reject_count + 1;
     let escalate = prof["learning"]["escalate_to_teacher_on_reject"].as_bool().unwrap_or(true);
     let use_teacher = force_teacher || (next_reject >= 2 && escalate && teacher_endpoint().is_some());
 
-    let (patch, mut reasoning, engine_lbl, prompt_used) =
-        propose_patch(&cslug, &clip.plan, &clip.probes, critique, use_teacher).await;
+    ctx.progress(4.0, if use_teacher { "Frontier Teacher drafting a patch..." } else { "Local Student drafting a patch..." });
+    let (patch, mut reasoning, engine_lbl, prompt_used) = propose_patch(&cslug, &clip.plan, &clip.probes, &critique, use_teacher).await;
     let mut new_plan = deep_merge_patch(&clip.plan, &patch);
+    ctx.progress(10.0, &format!("Patch: {}", reasoning.chars().take(120).collect::<String>()));
+
+    if clip.source_path.is_empty() || !Path::new(&clip.source_path).exists() {
+        return Err("Clip source media is missing — cannot re-render".into());
+    }
     let new_ver = clip.version + 1;
+    let out = export_path(&cslug, clip_id, new_ver);
+    let rules = get_compiled_context(&cslug, &critique);
+    let mut ins = render_probe_inspect(ctx, &new_plan, &out, &prof, &rules, &critique, true).await?;
 
-    let out_mp4 = exports_dir().join(&cslug).join(format!("{clip_id}_v{new_ver}.mp4"));
-    let mut new_export = clip.export_path.clone();
-    let mut new_probes = clip.probes.clone();
-    let mut vl_report = clip.vl_report.clone();
-
-    if !clip.source_path.is_empty() && Path::new(&clip.source_path).exists() {
-        render_plan(&new_plan, &out_mp4)?;
-        new_export = out_mp4.to_string_lossy().to_string();
-        new_probes = run_signal_probes(&out_mp4);
-
-        // Local VL Eyes auto-check + up to 2x free local auto-retry loop
-        let max_auto = prof["learning"]["auto_retry_limit"].as_u64().unwrap_or(2) as usize;
-        let rules_txt = get_compiled_context(&cslug, critique);
-        vl_report = evaluate_video_with_eyes(&out_mp4, &new_probes, &rules_txt, Some(&prof), critique).await;
-        for attempt in 0..max_auto {
-            if vl_report["verdict"] == "APPROVE" {
-                break;
-            }
-            let defects = vl_report["defects"].as_array().cloned().unwrap_or_default();
-            if defects.is_empty() {
-                break;
-            }
-            let dtext: String = defects
-                .iter()
-                .filter_map(|d| d["issue"].as_str())
-                .collect::<Vec<_>>()
-                .join("; ");
-            let (ap, ar, _, _) = propose_patch(&cslug, &new_plan, &new_probes, &dtext, false).await;
-            if ap.as_object().map(|m| m.is_empty()).unwrap_or(true) {
-                break;
-            }
-            new_plan = deep_merge_patch(&new_plan, &ap);
-            render_plan(&new_plan, &out_mp4)?;
-            new_probes = run_signal_probes(&out_mp4);
-            vl_report = evaluate_video_with_eyes(&out_mp4, &new_probes, &rules_txt, Some(&prof), critique).await;
-            reasoning.push_str(&format!(" | Auto-retry {}: {ar}", attempt + 1));
+    // Free local auto-retry loop driven by VL Eyes defects
+    let max_auto = prof["learning"]["auto_retry_limit"].as_u64().unwrap_or(2).min(5) as usize;
+    for attempt in 0..max_auto {
+        if ins.vl["verdict"] == "APPROVE" {
+            break;
         }
+        let defects = ins.vl["defects"].as_array().cloned().unwrap_or_default();
+        if defects.is_empty() {
+            break;
+        }
+        let dtext: String = defects.iter().filter_map(|d| d["issue"].as_str()).collect::<Vec<_>>().join("; ");
+        ctx.step(&format!("VL Eyes auto-retry {}: {}", attempt + 1, dtext.chars().take(100).collect::<String>()));
+        let (ap, ar, _, _) = propose_patch(&cslug, &new_plan, &ins.probes, &dtext, false).await;
+        if ap.as_object().map(|m| m.is_empty()).unwrap_or(true) {
+            break;
+        }
+        new_plan = deep_merge_patch(&new_plan, &ap);
+        ins = render_probe_inspect(ctx, &new_plan, &out, &prof, &rules, &critique, true).await?;
+        reasoning.push_str(&format!(" | Auto-retry {}: {ar}", attempt + 1));
     }
 
-    log_dpo_pair(&cslug, &prompt_used, &new_plan, &clip.plan, critique, &engine_lbl);
+    log_dpo_pair(&cslug, &prompt_used, &new_plan, &clip.plan, &critique, &engine_lbl);
 
+    // Structured Taste Vault rule with contradiction resolution
+    let mut signals = classify_critique(&critique);
+    for s in signals_from_plan_diff(&clip.plan, &new_plan) {
+        if !signals.iter().any(|x| x.key == s.key) && !s.key.starts_with("edit.") {
+            signals.push(s);
+        }
+    }
+    let actor = if engine_lbl.starts_with("teacher") { "teacher" } else { "human" };
     let ts_slug = Utc::now().format("%Y%m%d-%H%M%S");
-    let _ = write_note(
+    let rule = record_learned_rule(
         &cslug,
-        "mistakes",
-        &format!("fix-{clip_id}-{ts_slug}"),
-        &format!("Learned Fix — {clip_id}"),
-        &format!(
-            "- **Critique:** {critique}\n- **Winning Fix ({engine_lbl}):** {reasoning}\n- **Patch:** `{}`\n- Linked to [[RULES_COMPILED]] and [[core_rules]].",
-            serde_json::to_string(&patch).unwrap_or_default()
-        ),
-        &["mistake".into(), "learned-fix".into(), cslug.clone()],
-    );
+        &NewRule {
+            subfolder: "mistakes",
+            note_slug: &format!("fix-{clip_id}-{ts_slug}"),
+            title: &format!("Learned Fix — {clip_id}"),
+            body: &format!(
+                "- **Critique:** {critique}\n- **Winning Fix ({engine_lbl}):** {reasoning}\n- **Patch:** `{}`\n- Linked to [[RULES_COMPILED]] and [[core_rules]].",
+                serde_json::to_string(&patch).unwrap_or_default()
+            ),
+            tags: &["mistake".into(), "learned-fix".into(), cslug.clone()],
+            signals: &signals,
+            actor,
+        },
+    )
+    .ok();
     let _ = consolidate_channel_rules(&cslug);
 
-    db::log_feedback(clip_id, &cslug, verdict, critique, "human", &clip.plan, &new_plan, &engine_lbl);
+    db::log_feedback(&FeedbackEvent {
+        clip_id,
+        channel_slug: &cslug,
+        verdict: &verdict,
+        critique: &critique,
+        actor: "human",
+        prev_plan: &clip.plan,
+        new_plan: &new_plan,
+        distilled_by: &engine_lbl,
+    });
     let saved = db::upsert_clip(&ClipRecord {
-        id: clip.id.clone(),
-        channel_slug: cslug,
-        pipeline: clip.pipeline.clone(),
-        title: clip.title.clone(),
         status: "pending".into(),
         version: new_ver,
-        source_path: clip.source_path.clone(),
-        export_path: new_export,
+        export_path: out.to_string_lossy().to_string(),
         plan: new_plan,
-        probes: new_probes,
-        vl_report,
+        probes: ins.probes,
+        vl_report: ins.vl,
         reject_count: next_reject,
-        created_at: clip.created_at,
         updated_at: 0.0,
+        ..clip.clone()
     })?;
-
+    let note = format!("critique: {}", critique.chars().take(80).collect::<String>());
+    db::record_version(&saved, &note, &engine_lbl)?;
+    crate::events::publish("clip", json!({"clip_id": clip_id, "channel_slug": cslug, "version": new_ver, "action": "rendered"}));
     Ok(json!({
         "ok": true,
         "clip": saved,
         "patch": patch,
         "reasoning": reasoning,
         "engine": engine_lbl,
-        "escalated_to_teacher": use_teacher
+        "escalated_to_teacher": use_teacher,
+        "rule": rule,
+        "version_note": note,
+        "summary": format!("v{new_ver}: {}", reasoning.chars().take(140).collect::<String>())
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Job: manual gold-standard edit from the timeline / crop editor
+// ---------------------------------------------------------------------------
+
+/// Overlay only safe, editable keys from a UI-submitted plan (never arbitrary file paths).
+pub fn sanitize_manual_plan(old: &Value, submitted: &Value, channel: &str) -> Value {
+    let mut plan = old.clone();
+    for key in ["cuts", "composition", "silence_trim", "captions"] {
+        if submitted[key].is_array() || submitted[key].is_object() {
+            plan[key] = submitted[key].clone();
+        }
+    }
+    if let Some(cuts) = plan["cuts"].as_array_mut() {
+        for c in cuts.iter_mut() {
+            let s = c["start"].as_f64().unwrap_or(0.0).max(0.0);
+            let e = c["end"].as_f64().unwrap_or(s + 1.0).max(s + 0.1);
+            c["start"] = json!(r2(s));
+            c["end"] = json!(r2(e));
+            c["speed"] = json!(c["speed"].as_f64().unwrap_or(1.0).clamp(0.5, 2.0));
+        }
+    }
+    if let Some(v) = submitted["audio"]["target_lufs"].as_f64() {
+        plan["audio"]["target_lufs"] = json!(v.clamp(-24.0, -8.0));
+    }
+    if submitted["bgm"].is_object() {
+        let b = &submitted["bgm"];
+        if let Some(v) = b["volume"].as_f64() {
+            plan["bgm"]["volume"] = json!(v.clamp(0.0, 1.5));
+        }
+        if b["ducking"].is_object() {
+            plan["bgm"]["ducking"] = b["ducking"].clone();
+        }
+        if let Some(track) = b["track"].as_str() {
+            match resolve_asset(Some(channel), "bgm", track) {
+                Some(p) => {
+                    plan["bgm"]["track"] = json!(track);
+                    plan["bgm"]["path"] = json!(p.to_string_lossy());
+                }
+                None if track.is_empty() => {
+                    plan["bgm"]["track"] = json!("");
+                    plan["bgm"]["path"] = json!("");
+                }
+                None => {}
+            }
+        }
+        if let Some(en) = b["enabled"].as_bool() {
+            plan["bgm"]["enabled"] = json!(en && !plan["bgm"]["path"].as_str().unwrap_or("").is_empty());
+        }
+    }
+    for slot in ["hook", "transitions"] {
+        let s = &submitted["sfx"][slot];
+        if !s.is_object() {
+            continue;
+        }
+        if let Some(file) = s["file"].as_str() {
+            let resolved = resolve_asset(Some(channel), "sfx", file).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+            plan["sfx"][slot]["file"] = json!(file);
+            plan["sfx"][slot]["path"] = json!(resolved);
+        }
+        if let Some(g) = s["gain_db"].as_f64() {
+            plan["sfx"][slot]["gain_db"] = json!(g.clamp(-30.0, 12.0));
+        }
+        if let Some(en) = s["enabled"].as_bool() {
+            plan["sfx"][slot]["enabled"] = json!(en && !plan["sfx"][slot]["path"].as_str().unwrap_or("").is_empty());
+        }
+    }
+    plan
+}
+
+pub async fn job_manual_edit(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
+    let clip_id = payload["clip_id"].as_str().ok_or("clip_id missing")?;
+    let note_txt = payload["note"].as_str().unwrap_or("Manual edit").trim().to_string();
+    let clip = db::get_clip(clip_id).ok_or_else(|| format!("Clip {clip_id} not found"))?;
+    let cslug = clip.channel_slug.clone();
+    let prof = load_channel_profile(&cslug);
+    let new_plan = sanitize_manual_plan(&clip.plan, &payload["plan"], &cslug);
+    if new_plan == clip.plan {
+        return Err("No changes in the manual edit".into());
+    }
+    let new_ver = clip.version + 1;
+    let out = export_path(&cslug, clip_id, new_ver);
+    let rules = get_compiled_context(&cslug, &note_txt);
+    let ins = render_probe_inspect(ctx, &new_plan, &out, &prof, &rules, &note_txt, true).await?;
+
+    let prompt = format!(
+        "TASTE VAULT:\n{}\n\nCURRENT PLAN:\n{}\n\nCRITIQUE:\n{note_txt}",
+        get_compiled_context(&cslug, &note_txt),
+        serde_json::to_string_pretty(&clip.plan).unwrap_or_default()
+    );
+    log_dpo_pair(&cslug, &prompt, &new_plan, &clip.plan, &note_txt, "human-gold");
+    log_critic_label(&cslug, clip_id, &clip.probes, "MANUAL_EDIT", &note_txt);
+    let signals = signals_from_plan_diff(&clip.plan, &new_plan);
+    let rule = record_learned_rule(
+        &cslug,
+        &NewRule {
+            subfolder: "patterns",
+            note_slug: &format!("gold-{clip_id}-{}", Utc::now().format("%Y%m%d-%H%M%S")),
+            title: &format!("Gold Manual Edit — {clip_id}"),
+            body: &format!(
+                "- **Human gold-standard edit:** {note_txt}\n- **Changed:** {}\n- Logged as a `chosen` DPO example. Linked to [[RULES_COMPILED]].",
+                signals.iter().map(|s| format!("{} {}", s.key, s.arrow())).collect::<Vec<_>>().join(", ")
+            ),
+            tags: &["gold".into(), "manual-edit".into(), cslug.clone()],
+            signals: &signals,
+            actor: "human-gold",
+        },
+    )
+    .ok();
+    let _ = consolidate_channel_rules(&cslug);
+    db::log_feedback(&FeedbackEvent {
+        clip_id,
+        channel_slug: &cslug,
+        verdict: "MANUAL_EDIT",
+        critique: &note_txt,
+        actor: "human",
+        prev_plan: &clip.plan,
+        new_plan: &new_plan,
+        distilled_by: "human-gold",
+    });
+    let saved = db::upsert_clip(&ClipRecord {
+        status: "pending".into(),
+        version: new_ver,
+        export_path: out.to_string_lossy().to_string(),
+        plan: new_plan,
+        probes: ins.probes,
+        vl_report: ins.vl,
+        updated_at: 0.0,
+        ..clip.clone()
+    })?;
+    db::record_version(&saved, &format!("manual: {note_txt}"), "human-gold")?;
+    crate::events::publish("clip", json!({"clip_id": clip_id, "channel_slug": cslug, "version": new_ver, "action": "rendered"}));
+    Ok(json!({"ok": true, "clip": saved, "rule": rule, "engine": "human-gold", "version_note": format!("manual: {note_txt}"), "summary": format!("Gold manual edit rendered as v{new_ver}")}))
+}
+
+// ---------------------------------------------------------------------------
+// Job: reference Short style cloner
+// ---------------------------------------------------------------------------
+
+async fn ytdlp_download(ctx: &JobCtx, url: &str, out_mp4: &Path, pct_from: f64, pct_to: f64) -> Result<(), String> {
+    let mut child = tokio::process::Command::new("yt-dlp")
+        .args(["--newline", "--no-playlist", "-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best", "--merge-output-format", "mp4", "-o"])
+        .arg(out_mp4)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("yt-dlp not found on PATH: {e}"))?;
+    let stdout = child.stdout.take().ok_or("no yt-dlp stdout")?;
+    let mut lines = BufReader::new(stdout).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if let Some(p) = parse_ytdlp_progress(&line) {
+            ctx.progress(pct_from + (pct_to - pct_from) * p / 100.0, &format!("Downloading {p:.0}%"));
+        }
+    }
+    let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
+    if !out.status.success() || !out_mp4.exists() {
+        return Err(format!("yt-dlp download failed: {}", String::from_utf8_lossy(&out.stderr).chars().take(400).collect::<String>()));
+    }
+    Ok(())
+}
+
+pub async fn job_reference_clone(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
+    let cslug = slugify(payload["channel_slug"].as_str().unwrap_or(""));
+    let url = payload["url"].as_str().unwrap_or("").trim().to_string();
+    let label = payload["label"].as_str().unwrap_or("").trim().to_string();
+    let apply = payload["apply_to_profile"].as_bool().unwrap_or(true);
+    ensure_channel_vault(&cslug, &cslug, "General", "vod_clip", &[], "full_action");
+
+    let target = match payload["path"].as_str().filter(|p| !p.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => {
+            if url.is_empty() {
+                return Err("Provide either a video file or a Short URL.".into());
+            }
+            let rdir = uploads_dir().join("references").join(&cslug);
+            fs::create_dir_all(&rdir).map_err(|e| e.to_string())?;
+            let out = rdir.join(format!("ref_{}.mp4", &Uuid::new_v4().simple().to_string()[..8]));
+            ytdlp_download(ctx, &url, &out, 2.0, 40.0).await?;
+            out
+        }
+    };
+    if !target.is_file() {
+        return Err(format!("Reference video not found: {}", target.display()));
+    }
+    ctx.progress(45.0, "Probing reference Short...");
+    let t2 = target.clone();
+    let probes = tokio::task::spawn_blocking(move || run_signal_probes(&t2)).await.map_err(|e| e.to_string())?;
+    let mut prof = load_channel_profile(&cslug);
+    let vl_style = evaluate_video_with_eyes(
+        &target,
+        &probes,
+        "Reverse-engineer this Reference Short's editing style, layout, hook, captions, and pacing.",
+        Some(&prof),
+        "Identify layout mode, 0-3s hook style, caption speed/style, and pacing rhythm.",
+        EyesOptions { frames_dir: Some(eyes_dir(&target)), words: &[], ctx },
+    )
+    .await;
+
+    if apply {
+        let dur = probes["video"]["duration_sec"].as_f64().unwrap_or(40.0);
+        let cuts_pm = probes["pacing"]["cuts_per_min"].as_f64().unwrap_or(18.0);
+        let loud = probes["audio"]["integrated_lufs"].as_f64().or(probes["audio"]["mean_volume_db"].as_f64()).unwrap_or(-14.0);
+        for k in ["audio", "pacing"] {
+            if !prof[k].is_object() {
+                prof[k] = json!({});
+            }
+        }
+        prof["audio"]["target_lufs"] = json!((loud.clamp(-18.0, -11.0) * 10.0).round() / 10.0);
+        prof["pacing"]["target_cuts_per_min"] = json!((cuts_pm.clamp(6.0, 45.0) * 10.0).round() / 10.0);
+        prof["pacing"]["target_runtime_sec"] = json!([(dur * 0.75).max(15.0) as i64, (dur * 1.25).min(180.0) as i64]);
+        save_channel_profile(&cslug, &prof)?;
+    }
+    let ref_name = if label.is_empty() { target.file_stem().unwrap_or_default().to_string_lossy().to_string() } else { label };
+    let body = format!(
+        "- **Style DNA:** Runtime `{}s` · Cut cadence `{} cuts/min` · Loudness `{} LUFS` · Sharpness `{}`\n\
+         - **Source:** `{}`\n\
+         - **VL Visual Analysis:** {}\n\
+         - Linked to [[RULES_COMPILED]] and [[core_rules]].\n\n\
+         ## Extracted Probe Telemetry\n```json\n{}\n```",
+        probes["video"]["duration_sec"],
+        probes["pacing"]["cuts_per_min"],
+        probes["audio"]["integrated_lufs"],
+        probes["video"]["sharpness_score"],
+        if url.is_empty() { target.file_name().unwrap_or_default().to_string_lossy().to_string() } else { url.clone() },
+        vl_style["summary"].as_str().unwrap_or("Analyzed via Signal Probes"),
+        serde_json::to_string_pretty(&probes).unwrap_or_default()
+    );
+    let note = write_note(&cslug, "references", &format!("ref-{ref_name}"), &format!("Reference Short — {ref_name}"), &body, &["reference-short".into(), "style-dna".into(), cslug.clone()])?;
+    let _ = consolidate_channel_rules(&cslug);
+    Ok(json!({
+        "ok": true,
+        "note_path": note.to_string_lossy(),
+        "probes": probes,
+        "vl_style": vl_style,
+        "updated_profile": prof,
+        "engine": vl_style["engine"],
+        "summary": format!("Reference Short '{ref_name}' cloned into the {cslug} Taste Vault")
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_patch_dotted_and_nested() {
+        let plan = json!({"bgm": {"volume": 0.3, "enabled": true}, "cuts": [1]});
+        let out = deep_merge_patch(&plan, &json!({"bgm.volume": 0.1, "audio": {"target_lufs": -13}, "new.deep.key": 1, "cuts": [2]}));
+        assert_eq!(out["bgm"]["volume"], 0.1);
+        assert_eq!(out["bgm"]["enabled"], true);
+        assert_eq!(out["audio"]["target_lufs"], -13);
+        assert_eq!(out["new"]["deep"]["key"], 1);
+        assert_eq!(out["cuts"], json!([2]));
+        assert_eq!(deep_merge_patch(&json!([1, 2]), &json!({"a": 1}))["a"], 1, "non-object plan never panics");
+        assert_eq!(deep_merge_patch(&plan, &json!({"..": 5})), plan, "empty dotted segments ignored");
+    }
+
+    #[test]
+    fn heuristic_patch_respects_direction() {
+        let plan = json!({"bgm": {"volume": 0.30}, "silence_trim": {"min_silence_sec": 0.40}});
+        let (down, _) = heuristic_patch(&plan, "music is too loud");
+        assert!(down["bgm.volume"].as_f64().unwrap() < 0.30);
+        let (up, note) = heuristic_patch(&plan, "actually make the music slightly louder");
+        assert!(up["bgm.volume"].as_f64().unwrap() > 0.30, "louder must raise volume: {note}");
+        let (tight, _) = heuristic_patch(&plan, "pacing is too slow");
+        assert_eq!(tight["silence_trim.min_silence_sec"], 0.28);
+        let (none, note) = heuristic_patch(&plan, "love it");
+        assert!(none.as_object().unwrap().is_empty());
+        assert!(note.contains("Logged"));
+    }
+
+    #[test]
+    fn plan_diff_signals() {
+        let old = json!({"bgm": {"volume": 0.3}, "silence_trim": {"min_silence_sec": 0.4}, "sfx": {"hook": {"enabled": false}}, "cuts": [{"start": 0}]});
+        let new = json!({"bgm": {"volume": 0.2}, "silence_trim": {"min_silence_sec": 0.25}, "sfx": {"hook": {"enabled": true}}, "cuts": [{"start": 1}]});
+        let s = signals_from_plan_diff(&old, &new);
+        assert!(s.contains(&RuleSignal::new("bgm.volume", "decrease")));
+        assert!(s.contains(&RuleSignal::new("pacing.silence_trim", "increase")), "smaller min silence = tighter pacing");
+        assert!(s.contains(&RuleSignal::new("sfx.hook", "enable")));
+        assert!(s.contains(&RuleSignal::new("edit.cuts", "set")));
+    }
+
+    #[test]
+    fn direction_guard_overrides_wrong_model_patch() {
+        let plan = json!({"bgm": {"volume": 0.3}});
+        let wrong = json!({"bgm.volume": 0.1});
+        let (fixed, fixes) = enforce_direction(&plan, &wrong, &[RuleSignal::new("bgm.volume", "increase")]);
+        assert!(fixed["bgm.volume"].as_f64().unwrap() > 0.3);
+        assert_eq!(fixes.len(), 1);
+        let right = json!({"bgm.volume": 0.5});
+        let (kept, none) = enforce_direction(&plan, &right, &[RuleSignal::new("bgm.volume", "increase")]);
+        assert_eq!(kept["bgm.volume"], 0.5);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn manual_plan_sanitizer_blocks_paths() {
+        let old = json!({"source_path": "/safe/src.mp4", "bgm": {"path": "", "volume": 0.3}, "cuts": [{"start": 0, "end": 5}]});
+        let sub = json!({"source_path": "/etc/passwd", "cuts": [{"start": -3, "end": 2, "speed": 9}], "bgm": {"volume": 7.0, "path": "/etc/shadow"}, "audio": {"target_lufs": 0}});
+        let p = sanitize_manual_plan(&old, &sub, "ch");
+        assert_eq!(p["source_path"], "/safe/src.mp4");
+        assert_eq!(p["bgm"]["path"], "");
+        assert_eq!(p["bgm"]["volume"], 1.5);
+        assert_eq!(p["cuts"][0]["start"], 0.0);
+        assert_eq!(p["cuts"][0]["speed"], 2.0);
+        assert_eq!(p["audio"]["target_lufs"], -8.0);
+    }
+
+    #[test]
+    fn ids_and_paths() {
+        let id = new_clip_id("How Cars Work");
+        assert!(id.starts_with("HOWC-") && id.len() == 11);
+        assert!(new_clip_id("!!!").starts_with("CHAN-"), "slugify fallback 'channel'");
+        let e = PathBuf::from("/x/AB-1_v2.mp4");
+        assert_eq!(eyes_dir(&e), PathBuf::from("/x/AB-1_v2_eyes"));
+    }
 }

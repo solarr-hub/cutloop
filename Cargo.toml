@@ -1,10 +1,15 @@
 [package]
 name = "cutloop"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
 description = "Blazing-fast, 100% Rust, local-first multi-channel AI Video Studio with Obsidian-compatible Taste Vault, Reference Short Cloning, and DPO/LoRA self-learning."
 readme = "README.md"
+repository = "https://github.com/solarr-hub/cutloop"
+
+[lib]
+name = "cutloop"
+path = "src/lib.rs"
 
 [[bin]]
 name = "cutloop"
@@ -16,14 +21,19 @@ mimalloc = { version = "0.1", default-features = false }
 
 # Async multi-agent web & streaming runtime
 tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
 axum = { version = "0.8", features = ["multipart"] }
+
+# Structured logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 
 # Embed the entire Desktop + Mobile PWA Studio UI inside a single native binary
 rust-embed = "8"
 mime_guess = "2"
 
 # Universal OpenAI-compatible HTTP client (pure rustls — zero OpenSSL DLLs!)
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart", "stream"] }
 
 # Bundled SQLite WAL state store (zero external DB required)
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -45,9 +55,22 @@ rand = "0.8"
 hex = "0.4"
 base64 = "0.22"
 
-# Pure-Rust fast Laplacian sharpness image analyzer (zero Python/OpenCV needed)
+# Pure-Rust fast Laplacian sharpness image analyzer + contact sheets (zero Python/OpenCV needed)
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 tempfile = "3"
+
+# Live CPU / RAM / disk telemetry
+sysinfo = { version = "0.33", default-features = false, features = ["system", "disk"] }
+
+# Ready-to-post publishing bundles & Channel Brain packs
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# Pure-Rust standards-compliant SVG QR code generator for instant mobile phone pairing
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
 
 # Maximum bare-metal speed release profile
 [profile.release]
@@ -56,3 +79,7 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Optimize dependencies in debug/test builds (PBKDF2, image decoding) while keeping our crate fast to compile
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,666 @@
+/* CutLoop v1.0 Studio Extensions: Onboarding, Agent Teams, Auto-Post/Stats, 6D AI Rater, Cloud & Remote Phone QR */
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+  function showToast(msg) {
+    const t = $("toast");
+    if (!t) return;
+    t.textContent = msg;
+    t.classList.remove("hidden");
+    clearTimeout(window.__clToast);
+    window.__clToast = setTimeout(() => t.classList.add("hidden"), 3800);
+  }
+
+  async function api(path, opts = {}) {
+    const headers = opts.body instanceof FormData ? {} : { "Content-Type": "application/json", ...(opts.headers || {}) };
+    const res = await fetch(path, { credentials: "same-origin", ...opts, headers });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || data.detail || `HTTP ${res.status}`);
+    return data;
+  }
+
+  // Register root-scoped PWA Service Worker for Mobile & Desktop installability
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+
+  // Wire new v1.0 tabs cleanly alongside existing tabs
+  const EXTRA_TITLES = {
+    agents: "Agent Teams, Skills & Content Tools",
+    social: "Unlimited Auto-Post & Max Stat Tracking",
+    remote: "Remote Phone Access, Cloud Sync & Packs",
+  };
+  document.querySelectorAll("[data-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tab = btn.dataset.tab;
+      if (EXTRA_TITLES[tab]) {
+        const pt = $("pageTitle");
+        if (pt) pt.textContent = EXTRA_TITLES[tab];
+        if (tab === "agents") loadAgentsTab();
+        if (tab === "social") loadSocialTab();
+        if (tab === "remote") loadRemoteTab();
+      }
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // 1. Guided First-Run Onboarding Wizard + Hardware-Aware Model Picker
+  // -------------------------------------------------------------------------
+  let hwCache = null;
+  let selectedTierId = null;
+
+  async function openWizard() {
+    const modal = $("onboardingModal");
+    if (!modal) return;
+    modal.classList.remove("hidden");
+    $("wizHwBox").innerHTML = `<div class="sub">Scanning CPU, RAM, GPU/VRAM, Encoder, Ollama, FFmpeg…</div>`;
+    try {
+      hwCache = await api("/api/onboarding/hardware");
+      selectedTierId = hwCache.recommended_tier;
+      renderWizardHardware();
+    } catch (e) {
+      $("wizHwBox").innerHTML = `<div class="sub">Scan failed: ${esc(e.message)}</div>`;
+    }
+  }
+
+  function renderWizardHardware() {
+    if (!hwCache) return;
+    const d = hwCache.dependencies || {};
+    const gpuNames = (hwCache.gpus || []).map((g) => `${g.name} (${Math.round((g.mem_total_mb || 0) / 1024)} GB)`).join(", ") || "None (CPU + RAM mode)";
+    $("wizHwBox").innerHTML = `
+      <div class="grid-3" style="margin-bottom:10px;">
+        <div class="item"><div class="sub">CPU</div><strong>${esc(hwCache.cpu?.brand || "CPU")}</strong><div class="sub mono">${esc(hwCache.cpu?.logical_cores || "?")} threads</div></div>
+        <div class="item"><div class="sub">System RAM</div><strong>${esc(hwCache.memory?.total_gb || 0)} GB</strong><div class="sub mono">Encoder: ${esc(hwCache.encoder)}</div></div>
+        <div class="item"><div class="sub">GPU / VRAM</div><strong>${esc(hwCache.total_vram_gb || 0)} GB VRAM</strong><div class="sub mono">${esc(gpuNames)}</div></div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        ${["ffmpeg", "yt_dlp", "ollama_running", "lmstudio_running", "llamacpp_running", "cloudflared", "tailscale", "rclone"]
+          .map((k) => `<span class="tag ${d[k] ? "tag-green" : ""}">${d[k] ? "✓" : "○"} ${esc(k.replace("_running", ""))}</span>`)
+          .join("")}
+      </div>
+    `;
+    const tiers = hwCache.tiers || [];
+    $("wizTiers").innerHTML = tiers
+      .map((t) => `
+        <div class="tier-card ${t.id === selectedTierId ? "selected" : ""}" data-tier="${esc(t.id)}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <strong>${esc(t.name)}</strong>
+            ${t.id === hwCache.recommended_tier ? `<span class="tag tag-green">Recommended for your PC</span>` : ""}
+          </div>
+          <div class="sub" style="margin:4px 0;">${esc(t.notes)}</div>
+          <div class="sub mono">Editor: ${esc(t.editor_model)} · Eyes: ${esc(t.vision_model)} · Team: ${esc(t.recommended_preset)} (${t.recommended_agents} agents)</div>
+        </div>
+      `)
+      .join("");
+    $("wizTiers").querySelectorAll("[data-tier]").forEach((el) => {
+      el.addEventListener("click", () => {
+        selectedTierId = el.dataset.tier;
+        applySelectedTierToInputs();
+        renderWizardHardware();
+      });
+    });
+    applySelectedTierToInputs();
+  }
+
+  function applySelectedTierToInputs() {
+    if (!hwCache) return;
+    const t = (hwCache.tiers || []).find((x) => x.id === selectedTierId);
+    if (!t) return;
+    $("wizProv").value = t.provider;
+    $("wizBaseUrl").value = t.base_url;
+    $("wizEdModel").value = t.editor_model;
+    $("wizVisModel").value = t.vision_model;
+    $("wizTeamPreset").value = t.recommended_preset;
+    $("wizAgentCount").value = t.recommended_agents;
+    $("wizTargetChannels").value = t.recommended_channels;
+  }
+
+  $("openWizardBtn")?.addEventListener("click", openWizard);
+  $("closeWizardBtn")?.addEventListener("click", () => $("onboardingModal").classList.add("hidden"));
+
+  $("wizPullBtn")?.addEventListener("click", async () => {
+    const model = $("wizEdModel").value.trim();
+    if (!model) return showToast("Enter a model name first");
+    $("wizPullBtn").disabled = true;
+    $("wizPullStatus").textContent = `Pulling ${model} via Ollama (this may take a few minutes)...`;
+    try {
+      await api("/api/onboarding/pull-model", { method: "POST", body: JSON.stringify({ model }) });
+      $("wizPullStatus").textContent = `✓ Pulled ${model} successfully!`;
+      showToast(`Pulled ${model} via Ollama!`);
+    } catch (e) {
+      $("wizPullStatus").textContent = `Pull info: ${e.message}`;
+    } finally {
+      $("wizPullBtn").disabled = false;
+    }
+  });
+
+  $("wizDemoBtn")?.addEventListener("click", async () => {
+    $("wizDemoBtn").disabled = true;
+    showToast("Generating 30-second interactive Demo Short...");
+    try {
+      const r = await api("/api/onboarding/demo", { method: "POST" });
+      $("onboardingModal").classList.add("hidden");
+      showToast(`Demo clip ${r.clip.id} rendered (6D Grade: ${r.rating.grade} · ${r.rating.overall_score}/100)!`);
+      $("refreshBtn")?.click();
+    } catch (e) {
+      showToast(e.message);
+    } finally {
+      $("wizDemoBtn").disabled = false;
+    }
+  });
+
+  $("wizSaveForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const updates = {
+      EDITOR_PROVIDER: $("wizProv").value.trim(),
+      EDITOR_BASE_URL: $("wizBaseUrl").value.trim(),
+      EDITOR_MODEL: $("wizEdModel").value.trim(),
+      VISION_BASE_URL: $("wizBaseUrl").value.trim(),
+      VISION_MODEL: $("wizVisModel").value.trim(),
+      AGENT_TEAM_PRESET: $("wizTeamPreset").value,
+      AGENT_COUNT: $("wizAgentCount").value,
+      TARGET_CHANNELS: $("wizTargetChannels").value,
+      AUTO_UPDATE: $("wizAutoUpdate").value,
+      LLAMACPP_MAX_TOKENS: $("wizMaxTokens").value || "4096",
+    };
+    if ($("wizApiKey").value.trim()) {
+      updates.EDITOR_API_KEY = $("wizApiKey").value.trim();
+      updates.VISION_API_KEY = $("wizApiKey").value.trim();
+    }
+    try {
+      await api("/api/onboarding/complete", { method: "POST", body: JSON.stringify({ updates }) });
+      if ($("wizPass").value.trim().length >= 8) {
+        await api("/api/auth/set-password", { method: "POST", body: JSON.stringify({ password: $("wizPass").value.trim() }) });
+      }
+      $("onboardingModal").classList.add("hidden");
+      showToast("Onboarding complete! Studio configured for your hardware.");
+      $("refreshBtn")?.click();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  // Auto-open onboarding wizard on very first launch (if not yet completed & 0 channels)
+  setTimeout(async () => {
+    try {
+      const [hw, ch] = await Promise.all([api("/api/onboarding/hardware"), api("/api/channels")]);
+      if (!hw.onboarding_completed && (ch.channels || []).length === 0) {
+        hwCache = hw;
+        selectedTierId = hw.recommended_tier;
+        $("onboardingModal")?.classList.remove("hidden");
+        renderWizardHardware();
+      }
+    } catch {}
+  }, 1200);
+
+  // -------------------------------------------------------------------------
+  // 2. Agent Teams, Specialized Tools (Niche / Title / Desc / Script) & Skills
+  // -------------------------------------------------------------------------
+  async function loadAgentsTab() {
+    try {
+      const [team, scheds] = await Promise.all([api("/api/agents/team"), api("/api/schedules")]);
+      $("agPreset").value = team.preset || "growth_squad";
+      $("agCount").value = team.agent_count || 5;
+      $("agChannels").value = team.target_channels || 5;
+      $("agWorkers").value = team.max_concurrent_workers || 2;
+
+      $("agRolesGrid").innerHTML = (team.roles || [])
+        .map((r) => `
+          <div class="item">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+              <strong>${esc(r.name)}</strong>
+              <span class="tag">${esc(r.category)}</span>
+            </div>
+            <div class="sub" style="margin:4px 0 8px;">${esc(r.description)}</div>
+            <input class="input" data-role-model="${esc(r.id)}" placeholder="Default Editor model (or override e.g. qwen3:30b-a3b)" value="${esc(r.model_override || "")}" />
+          </div>
+        `)
+        .join("");
+
+      $("skillsList").innerHTML = (team.skills || [])
+        .map((s) => `
+          <div class="item">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <strong>${esc(s.name)}</strong>
+              <span class="tag ${s.enabled ? "tag-green" : ""}">${s.enabled ? "active" : "off"}</span>
+            </div>
+            <div class="sub mono">Triggers: ${(s.triggers || []).join(", ")}</div>
+            <div class="sub" style="margin-top:4px;">${esc((s.body || "").slice(0, 140))}</div>
+          </div>
+        `)
+        .join("") || `<div class="sub">No skills yet.</div>`;
+
+      $("schedulesList").innerHTML = (scheds.schedules || [])
+        .map((s) => `
+          <div class="item" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <div><strong>${esc(s.kind)}</strong> · <span class="mono">${esc(s.channel_slug || "global")}</span><div class="sub">Every ${s.interval_min} min</div></div>
+            <button class="btn btn-sm" data-del-sched="${esc(s.id)}">✕</button>
+          </div>
+        `)
+        .join("") || `<div class="sub">No autonomous heartbeat schedules yet.</div>`;
+
+      $("schedulesList").querySelectorAll("[data-del-sched]").forEach((b) =>
+        b.addEventListener("click", async () => {
+          await api(`/api/schedules/${encodeURIComponent(b.dataset.delSched)}`, { method: "DELETE" });
+          loadAgentsTab();
+        })
+      );
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  $("agentTeamForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const role_models = {};
+    document.querySelectorAll("[data-role-model]").forEach((inp) => {
+      if (inp.value.trim()) role_models[inp.dataset.roleModel] = inp.value.trim();
+    });
+    try {
+      await api("/api/agents/team", {
+        method: "POST",
+        body: JSON.stringify({
+          preset: $("agPreset").value,
+          agent_count: Number($("agCount").value) || 5,
+          target_channels: Number($("agChannels").value) || 5,
+          max_concurrent_workers: Number($("agWorkers").value) || 2,
+          role_models,
+        }),
+      });
+      showToast("Saved Agent Team preset & role models!");
+      loadAgentsTab();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("nicheFinderForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("agentToolOut").textContent = "Scouting high-retention niches...";
+    try {
+      const r = await api("/api/agents/niche-finder", {
+        method: "POST",
+        body: JSON.stringify({ interests: $("nfInterests").value, platform: "youtube_shorts", target_channels: Number($("agChannels")?.value || 5) }),
+      });
+      $("agentToolOut").textContent = JSON.stringify(r.result, null, 2);
+      showToast(`Niche Finder finished (${r.engine})`);
+    } catch (err) {
+      $("agentToolOut").textContent = err.message;
+    }
+  });
+
+  $("titleMakerForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("agentToolOut").textContent = "Generating high-CTR titles & A/B pair...";
+    try {
+      const r = await api("/api/agents/title-maker", {
+        method: "POST",
+        body: JSON.stringify({ channel_slug: $("impChannel")?.value || "", topic: $("tmTopic").value, count: 6 }),
+      });
+      $("agentToolOut").textContent = JSON.stringify(r.result, null, 2);
+      showToast(`Title Maker finished (${r.engine})`);
+    } catch (err) {
+      $("agentToolOut").textContent = err.message;
+    }
+  });
+
+  $("descMakerForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("agentToolOut").textContent = "Writing YT Shorts / TikTok / IG Reels descriptions...";
+    try {
+      const r = await api("/api/agents/description-maker", {
+        method: "POST",
+        body: JSON.stringify({ channel_slug: $("impChannel")?.value || "", title: $("dmTitle").value, transcript: $("dmNotes").value }),
+      });
+      $("agentToolOut").textContent = JSON.stringify(r.result, null, 2);
+      showToast(`Description Maker finished (${r.engine})`);
+    } catch (err) {
+      $("agentToolOut").textContent = err.message;
+    }
+  });
+
+  $("scriptWriterForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("agentToolOut").textContent = "Drafting hook-first Short script & beat sheet...";
+    try {
+      const r = await api("/api/agents/scriptwriter", {
+        method: "POST",
+        body: JSON.stringify({ channel_slug: $("impChannel")?.value || "", topic: $("swTopic").value, duration_sec: 45 }),
+      });
+      $("agentToolOut").textContent = JSON.stringify(r.result, null, 2);
+      showToast(`Scriptwriter finished (${r.engine})`);
+    } catch (err) {
+      $("agentToolOut").textContent = err.message;
+    }
+  });
+
+  $("addSkillForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const triggers = $("skTriggers").value.split(",").map((s) => s.trim()).filter(Boolean);
+    await api("/api/skills", {
+      method: "POST",
+      body: JSON.stringify({ slug: $("skSlug").value, name: $("skName").value, triggers, enabled: true, body: $("skBody").value }),
+    });
+    $("skSlug").value = ""; $("skName").value = ""; $("skTriggers").value = ""; $("skBody").value = "";
+    showToast("Saved Hermes SKILL.md to Taste Vault!");
+    loadAgentsTab();
+  });
+
+  $("addSchedForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await api("/api/schedules", {
+      method: "POST",
+      body: JSON.stringify({ kind: $("scKind").value, channel_slug: $("impChannel")?.value || "", interval_min: Number($("scInterval").value) || 1440, enabled: true }),
+    });
+    showToast("Added autonomous heartbeat schedule!");
+    loadAgentsTab();
+  });
+
+  // -------------------------------------------------------------------------
+  // 3. Unlimited Multi-Account Auto-Posting & Max Stat Tracking
+  // -------------------------------------------------------------------------
+  async function loadSocialTab() {
+    try {
+      const [accs, sched, stats, chs, clips] = await Promise.all([
+        api("/api/social/accounts"),
+        api("/api/publish/schedule"),
+        api("/api/stats/overview"),
+        api("/api/channels"),
+        api("/api/clips"),
+      ]);
+      const chOpts = (chs.channels || []).map((c) => `<option value="${esc(c.slug)}">${esc(c.display_name)}</option>`).join("") || `<option value="general">general</option>`;
+      if ($("saChannel")) $("saChannel").innerHTML = chOpts;
+      const clipOpts = (clips.clips || []).map((c) => `<option value="${esc(c.id)}">${esc(c.title)} (${esc(c.id)})</option>`).join("") || `<option value="">Import a clip first</option>`;
+      if ($("msClip")) $("msClip").innerHTML = clipOpts;
+      if ($("asClip")) $("asClip").innerHTML = clipOpts;
+
+      $("stViews").textContent = (stats.total_views || 0).toLocaleString();
+      $("stStayed").textContent = `${stats.avg_stayed_pct || 0}%`;
+      $("stAvd").textContent = `${stats.avg_view_sec || 0}s`;
+      $("stTracked").textContent = stats.tracked_posts || 0;
+
+      $("socialAccList").innerHTML = (accs.accounts || [])
+        .map((a) => `
+          <div class="item" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <div><strong>${esc(a.account_name)}</strong> <span class="tag tag-sky">${esc(a.platform)}</span><div class="sub mono">Channel: ${esc(a.channel_slug)} · ${a.posts_today}/${a.rate_limit_per_day} today</div></div>
+            <button class="btn btn-sm" data-del-acc="${esc(a.id)}">✕</button>
+          </div>
+        `)
+        .join("") || `<div class="sub">No social accounts connected yet. Connect unlimited YouTube Shorts, TikTok, Instagram Reels, or Webhook accounts!</div>`;
+
+      $("socialAccList").querySelectorAll("[data-del-acc]").forEach((b) =>
+        b.addEventListener("click", async () => {
+          await api(`/api/social/accounts/${encodeURIComponent(b.dataset.delAcc)}`, { method: "DELETE" });
+          loadSocialTab();
+        })
+      );
+
+      $("pubSchedList").innerHTML = (sched.items || [])
+        .map((it) => `
+          <div class="item" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <div><strong>${esc(it.clip_id)}</strong> → <span class="tag">${esc(it.platform)}</span> <span class="tag ${it.status === "posted" ? "tag-green" : it.status === "failed" ? "tag-red" : "tag-sky"}">${esc(it.status)}</span>
+            <div class="sub mono">${new Date((it.scheduled_for || 0) * 1000).toLocaleString()} ${it.last_error ? `· ${esc(it.last_error)}` : ""}</div></div>
+            <button class="btn btn-sm" data-del-ps="${esc(it.id)}">✕</button>
+          </div>
+        `)
+        .join("") || `<div class="sub">Publishing calendar is empty — click Auto-Schedule on any approved clip!</div>`;
+
+      $("pubSchedList").querySelectorAll("[data-del-ps]").forEach((b) =>
+        b.addEventListener("click", async () => {
+          await api(`/api/publish/schedule/${encodeURIComponent(b.dataset.delPs)}`, { method: "DELETE" });
+          loadSocialTab();
+        })
+      );
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  $("addSocialAccForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const creds = {};
+    if ($("saAccess").value.trim()) creds.access_token = $("saAccess").value.trim();
+    if ($("saExtId").value.trim()) creds.ig_user_id = $("saExtId").value.trim();
+    if ($("saWebhook").value.trim()) creds.webhook_url = $("saWebhook").value.trim();
+    try {
+      await api("/api/social/accounts", {
+        method: "POST",
+        body: JSON.stringify({
+          channel_slug: $("saChannel").value,
+          platform: $("saPlatform").value,
+          account_name: $("saName").value,
+          external_id: $("saExtId").value,
+          credentials: creds,
+          refresh_token: $("saRefresh").value.trim(),
+          rate_limit_per_day: Number($("saLimit").value) || 6,
+          enabled: true,
+        }),
+      });
+      $("saName").value = ""; $("saAccess").value = ""; $("saRefresh").value = ""; $("saWebhook").value = "";
+      showToast("Connected social account (credentials encrypted at rest in SQLite)!");
+      loadSocialTab();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("autoSchedForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const cid = $("asClip").value;
+    if (!cid) return showToast("Select a clip first");
+    const r = await api(`/api/publish/auto-schedule/${encodeURIComponent(cid)}`, {
+      method: "POST",
+      body: JSON.stringify({ posts_per_day: Number($("asPerDay").value) || 2, jitter_min: 20 }),
+    });
+    showToast(`Auto-scheduled across ${(r.scheduled || []).length} connected account(s)!`);
+    loadSocialTab();
+  });
+
+  $("recordStatForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const cid = $("msClip").value;
+    if (!cid) return showToast("Select a clip first");
+    const r = await api(`/api/clips/${encodeURIComponent(cid)}/metrics`, {
+      method: "POST",
+      body: JSON.stringify({
+        platform: $("msPlatform").value,
+        views: Number($("msViews").value) || 0,
+        stayed_pct: Number($("msStayed").value) || 0,
+        avg_view_sec: Number($("msAvd").value) || 0,
+        likes: Number($("msLikes").value) || 0,
+        shares: Number($("msShares").value) || 0,
+      }),
+    });
+    showToast(`Stats logged (${r.tier} · Score ${r.retention_score}/100) — AI Critic calibrated!`);
+    loadSocialTab();
+  });
+
+  // -------------------------------------------------------------------------
+  // 4. Clip Review 6-Dimension AI Rater + Pre-Flight + Motion Reframe
+  // -------------------------------------------------------------------------
+  function activeClipId() {
+    const sel = document.querySelector("#clipsList .selected[data-cid], #clipsList .active[data-cid]");
+    if (sel) return sel.dataset.cid;
+    const first = document.querySelector("#clipsList [data-cid]");
+    return first ? first.dataset.cid : null;
+  }
+
+  $("btnRate6D")?.addEventListener("click", async () => {
+    const cid = activeClipId();
+    if (!cid) return showToast("Select a clip in the queue first");
+    $("rating6DBox").innerHTML = `<div class="sub">Running 6-Dimension AI Video & Packaging Rating (3 Hooks, Thumbnail, Title, Description, Video, Playlist Fit)...</div>`;
+    try {
+      const r = await api(`/api/clips/${encodeURIComponent(cid)}/rate`, { method: "POST" });
+      const d = r.dimensions || {};
+      $("rating6DBox").innerHTML = `
+        <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px;">
+          <div class="grade-badge">${esc(r.grade)}</div>
+          <div>
+            <strong>Viral Readiness: ${esc(r.overall_score)}/100</strong>
+            <div class="sub">${esc(r.ai_coach_note || "")}</div>
+          </div>
+        </div>
+        <div class="rating-grid">
+          <div class="rating-pill"><div class="sub">3 Hooks (0-3s)</div><strong>${esc(d.hooks_3s?.score)}/100</strong><div class="sub mono">V:${d.hooks_3s?.visual_hook} A:${d.hooks_3s?.audio_hook} S:${d.hooks_3s?.spoken_hook}</div></div>
+          <div class="rating-pill"><div class="sub">Thumbnail</div><strong>${esc(d.thumbnail?.score)}/100</strong></div>
+          <div class="rating-pill"><div class="sub">Title CTR</div><strong>${esc(d.title?.score)}/100</strong></div>
+          <div class="rating-pill"><div class="sub">Description</div><strong>${esc(d.description?.score)}/100</strong></div>
+          <div class="rating-pill"><div class="sub">Video Exec</div><strong>${esc(d.video?.score)}/100</strong></div>
+          <div class="rating-pill"><div class="sub">Playlist Fit</div><strong>${esc(d.playlist_fit?.score)}/100</strong></div>
+        </div>
+      `;
+    } catch (e) {
+      $("rating6DBox").innerHTML = `<div class="sub">${esc(e.message)}</div>`;
+    }
+  });
+
+  $("btnPreflight")?.addEventListener("click", async () => {
+    const cid = activeClipId();
+    if (!cid) return showToast("Select a clip first");
+    const r = await api(`/api/clips/${encodeURIComponent(cid)}/preflight?platform=youtube_shorts`);
+    showToast(r.ok ? `Pre-flight PASSED (${r.issues.length} notice(s))` : `Pre-flight flagged ${(r.issues || []).length} issue(s)`);
+    $("rating6DBox").innerHTML = `<pre class="prebox mono">${esc(JSON.stringify(r, null, 2))}</pre>`;
+  });
+
+  $("btnMotionReframe")?.addEventListener("click", async () => {
+    const cid = activeClipId();
+    if (!cid) return showToast("Select a clip first");
+    const r = await api(`/api/clips/${encodeURIComponent(cid)}/reframe`, { method: "POST" });
+    showToast(`Smart Motion Reframe center_x=${r.center_x} (${r.samples} frames analyzed)`);
+    $("rating6DBox").innerHTML = `<div class="item mono">Smart 9:16 Crop: <code>${esc(r.crop_expr)}</code></div>`;
+  });
+
+  // -------------------------------------------------------------------------
+  // 5. Remote Phone Access Outside Wi-Fi, Cloud Storage Sync & Niche Packs
+  // -------------------------------------------------------------------------
+  async function loadRemoteTab() {
+    try {
+      const [rem, packs, workers, prov] = await Promise.all([
+        api("/api/remote/status"),
+        api("/api/packs"),
+        api("/api/workers"),
+        api("/api/providers"),
+      ]);
+      renderRemoteStatus(rem);
+      $("csProv").value = prov.cloud_storage_provider || "none";
+      $("csRemote").value = prov.cloud_storage_remote || "";
+
+      $("packsGrid").innerHTML = (packs.packs || [])
+        .map((p) => `
+          <div class="item">
+            <strong>${esc(p.name)}</strong>
+            <div class="sub" style="margin:4px 0 8px;">${esc(p.description)}</div>
+            <button class="btn btn-sm btn-primary" data-install-pack="${esc(p.id)}">Install Brain Pack</button>
+          </div>
+        `)
+        .join("");
+      $("packsGrid").querySelectorAll("[data-install-pack]").forEach((b) =>
+        b.addEventListener("click", async () => {
+          const id = b.dataset.installPack;
+          await api("/api/packs/install", { method: "POST", body: JSON.stringify({ pack_id: id, channel_slug: id.replace("-pack", "") }) });
+          showToast(`Installed ${id}!`);
+          $("refreshBtn")?.click();
+        })
+      );
+
+      $("workersListBox").innerHTML = (workers.workers || [])
+        .map((w) => `<div class="item"><strong>${esc(w.name)}</strong> <span class="tag ${w.status === "online" ? "tag-green" : ""}">${esc(w.status)}</span><div class="sub mono">${esc(JSON.stringify(w.capabilities || {}))}</div></div>`)
+        .join("") || `<div class="sub">Single-node mode. Connect extra PCs/servers with <code>cutloop worker --hub http://HQ_IP:8420 --token YOUR_TOKEN</code></div>`;
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  function renderRemoteStatus(r) {
+    $("remStatusText").innerHTML = `
+      <div><strong>Tunnel Mode:</strong> <code>${esc(r.mode)}</code> · <strong>Status:</strong> ${r.running ? `<span class="tag tag-green">LIVE</span>` : `<span class="tag">Off</span>`}</div>
+      <div class="sub mono" style="margin-top:4px;">Public / Phone URL: ${r.public_url ? `<a href="${esc(r.public_url)}" target="_blank" rel="noopener">${esc(r.public_url)}</a>` : "Not active yet"}</div>
+      <div class="sub" style="margin-top:4px;">Password Lock: ${r.password_enabled ? "✓ Enabled (Required for public tunnel)" : "⚠ Set a Studio password first!"} · cloudflared: ${r.cloudflared_installed ? "✓" : "not found"} · tailscale: ${r.tailscale_installed ? "✓" : "not found"}</div>
+    `;
+    $("remQrBox").innerHTML = r.qr_svg ? `<div class="qr-box">${r.qr_svg}</div><div class="sub" style="margin-top:6px;">Scan on iPhone / Android outside Wi-Fi → tap Add to Home Screen!</div>` : `<div class="sub">Start Cloudflare Quick Tunnel or Tailscale to generate your scannable phone QR code.</div>`;
+  }
+
+  $("btnStartQuickTunnel")?.addEventListener("click", async () => {
+    try {
+      const r = await api("/api/remote/start", { method: "POST", body: JSON.stringify({ mode: "cloudflare_quick" }) });
+      renderRemoteStatus(r.remote);
+      showToast("Starting Cloudflare Quick Tunnel (HTTPS URL appears in ~3s)...");
+      setTimeout(async () => renderRemoteStatus(await api("/api/remote/status")), 3500);
+    } catch (e) {
+      showToast(e.message);
+    }
+  });
+  $("btnStartTailscale")?.addEventListener("click", async () => {
+    try {
+      const r = await api("/api/remote/start", { method: "POST", body: JSON.stringify({ mode: "tailscale" }) });
+      renderRemoteStatus(r.remote);
+      showToast("Tailscale phone QR ready!");
+    } catch (e) {
+      showToast(e.message);
+    }
+  });
+  $("btnStopTunnel")?.addEventListener("click", async () => {
+    const r = await api("/api/remote/stop", { method: "POST" });
+    renderRemoteStatus(r.remote);
+    showToast("Remote tunnel stopped.");
+  });
+  $("btnRevokeSessions")?.addEventListener("click", async () => {
+    await api("/api/auth/revoke-sessions", { method: "POST" });
+    showToast("All remote sessions revoked!");
+  });
+
+  $("cloudSyncForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await api("/api/providers", {
+      method: "POST",
+      body: JSON.stringify({ updates: { CLOUD_STORAGE_PROVIDER: $("csProv").value, CLOUD_STORAGE_REMOTE: $("csRemote").value.trim() } }),
+    });
+    showToast("Saved Cloud Storage link (Google Drive / OneDrive / Dropbox / S3)!");
+  });
+
+  document.querySelectorAll("[data-sync-scope]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      try {
+        const r = await api("/api/cloud/sync", { method: "POST", body: JSON.stringify({ scope: btn.dataset.syncScope }) });
+        showToast(`Synced ${r.scope} via ${r.provider}!`);
+      } catch (e) {
+        showToast(e.message);
+      }
+    })
+  );
+
+  $("btnExportDiag")?.addEventListener("click", async () => {
+    const d = await api("/api/system/diagnostics");
+    const blob = new Blob([JSON.stringify(d, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "cutloop-diagnostics.json";
+    a.click();
+    showToast("Exported sanitized diagnostics (zero secrets/PII)");
+  });
+
+  $("btnDesktopShutdown")?.addEventListener("click", async () => {
+    if (!confirm("Stop the CutLoop background server cleanly?")) return;
+    await api("/api/system/shutdown", { method: "POST" });
+    showToast("CutLoop stopped cleanly.");
+  });
+
+  // Extra quick presets for Tesla P40 (llama.cpp) and OpenRouter (No GPU)
+  const V1_PRESETS = {
+    llamacpp_p40: { prov: "llamacpp", url: "http://127.0.0.1:8081/v1", model: "qwen3-30b-a3b-q4_k_m.gguf", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen2.5vl:7b" },
+    openrouter: { prov: "openrouter", url: "https://openrouter.ai/api/v1", model: "qwen/qwen3-30b-a3b:free", vurl: "https://openrouter.ai/api/v1", vmodel: "qwen/qwen2.5-vl-72b-instruct:free" },
+  };
+  document.querySelectorAll("[data-v1-preset]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const pr = V1_PRESETS[btn.dataset.v1Preset];
+      if (!pr) return;
+      if ($("pEdProv")) $("pEdProv").value = pr.prov;
+      if ($("pEdUrl")) $("pEdUrl").value = pr.url;
+      if ($("pEdModel")) $("pEdModel").value = pr.model;
+      if ($("pVisUrl")) $("pVisUrl").value = pr.vurl;
+      if ($("pVisModel")) $("pVisModel").value = pr.vmodel;
+      showToast(`Loaded ${btn.dataset.v1Preset} preset — click Save Providers`);
+    })
+  );
+})();
