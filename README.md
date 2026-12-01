@@ -17,7 +17,8 @@ Built in **Rust** (`opt-level = 3`, fat LTO, `mimalloc`, `tokio` + `axum`, bundl
   - `faceless_explainer` plugin: beat-sheet vertical explainers (engineering, documentaries, how-things-work).
   - Deterministic FFmpeg + pure-Rust Laplacian sharpness probes give small 7B–30B models ground-truth LUFS, peak dB, dead-air, cut-rate, and blur metrics.
 - **Closed-Loop Self-Learning & DPO/LoRA Export:** Local Student edits → 0-VRAM Probes + Local VL Eyes auto-retry up to 2× locally → Human reviews in Studio → On reject, applies fix (with optional Frontier Teacher distillation on 2nd reject) and logs TRL/Unsloth **`editor_dpo.jsonl`**, **`critic_sft.jsonl`**, and **`openpipe_sft.jsonl`**.
-- **Server-Ready & Password-Protected:** PBKDF2-SHA256 salted password lock, `HttpOnly` HMAC cookies, 5-attempt IP lockout, HTTP `206` Range video streaming, `Dockerfile` + `docker-compose.yml`, and Cloudflare Tunnel / Nginx `X-Forwarded-Proto` support.
+- **Built-In Auto-Updater (GitHub Releases + SHA-256 Verification):** Checks GitHub Releases automatically, verifies `SHA256SUMS.txt` + executable headers, swaps the binary atomically with rollback protection, and restarts cleanly when idle (1-click in the Web Studio, `cutloop update` via CLI, or 100% unattended via `AUTO_UPDATE=true` on servers!).
+- **Server-Ready & Password-Protected:** PBKDF2-SHA256 salted password lock, `HttpOnly` HMAC cookies, 5-attempt IP lockout, HTTP `206` Range video streaming, 1-command Linux `systemd` server installer, `Dockerfile` + `docker-compose.yml`, and Cloudflare Tunnel / Nginx `X-Forwarded-Proto` support.
 
 ---
 
@@ -31,6 +32,16 @@ Yes — you can run CutLoop and local models **100% on CPU + RAM** with zero GPU
 - **Suggested CPU+RAM Models:** `qwen3:4b` or `qwen3:8b` (16 GB RAM), or `qwen3:30b-a3b` MoE (~3B active params — fast even on CPU with 32–64 GB RAM!) + `qwen2.5vl:3b` / `qwen2.5vl:7b`
 - **Storage:** 20 GB free SSD space
 - **OS:** Windows 10/11, Linux (Ubuntu 22.04+/Debian), or macOS (Apple Silicon / Intel)
+
+### High-RAM CPU-Only Server (64–128 GB RAM — Zero GPU Needed!)
+If you have a **128 GB RAM server** without a GPU, CutLoop + Ollama runs surprisingly strong models directly in system RAM with zero swapping:
+- **RAM:** 64–128 GB DDR4/DDR5
+- **CPU:** 8–32+ cores (Xeon / EPYC / Ryzen / Core i7/i9)
+- **Suggested Models (kept loaded simultaneously in 128 GB RAM!):**
+  - **Editor Brain:** `qwen3:30b-a3b` (~19 GB RAM — Mixture-of-Experts with only 3B active parameters, very fast on CPU!), `qwen3:32b` (~20 GB RAM), or `llama3.3:70b` (~43 GB RAM)
+  - **VL Eyes:** `qwen2.5vl:7b` (~6 GB RAM) or `qwen2.5vl:32b` (~21 GB RAM)
+- **Encoding:** Automatic multi-threaded CPU `libx264`
+- **Auto-Updates:** Enable `AUTO_UPDATE=true` + `systemd` (`scripts/install-server-linux.sh`) so your server checks GitHub Releases automatically, waits until `0` renders are active, verifies SHA-256, swaps the binary, and restarts itself unattended!
 
 ### Recommended Specs (Fast Single-Machine Studio)
 - **CPU:** 8–16+ cores (Intel i7 / AMD Ryzen 7 / Apple M-Series Pro/Max)
@@ -74,7 +85,12 @@ chmod +x scripts/install.sh
 ./scripts/install.sh
 ```
 
-### Option C: Server / Docker Deployment
+### Option C: 1-Command Linux Server Setup (128 GB RAM / Headless Server + Auto-Update)
+Installs the prebuilt native Linux binary to `/opt/cutloop`, registers a `systemd` service (`Restart=always`), and turns on **unattended auto-updates**:
+```bash
+curl -fsSL https://raw.githubusercontent.com/solarr-hub/cutloop/main/scripts/install-server-linux.sh | bash
+```
+Or run manually / with Docker:
 ```bash
 cp .env.example .env
 # Lock the Studio with a password before exposing publicly:
@@ -84,6 +100,19 @@ cutloop --host 0.0.0.0 --port 8420
 # Or via Docker:
 docker compose up -d --build
 ```
+
+---
+
+## Built-In Auto-Updater (Zero-Hassle Server & Desktop Updates)
+CutLoop checks GitHub Releases automatically and updates itself safely in-place:
+- **In the Web Studio:** A **`⬆ Update vX.Y.Z`** badge appears in the top bar whenever a new release ships. Go to **Providers → Auto-Updater** to click **Update & Restart** or toggle **Unattended Auto-Update** (`AUTO_UPDATE=true`, ideal for headless servers — waits until `0` active renders are running before swapping and restarting!).
+- **From the CLI (Windows / Linux / macOS):**
+  ```bash
+  cutloop check-update   # Check GitHub Releases
+  cutloop update         # Download, verify SHA-256 + binary magic, swap atomically
+  cutloop version        # Print current version & hardware encoder
+  ```
+- **Safety Guarantees:** Every update verifies the binary format (`MZ` / `ELF` / `Mach-O`) and `SHA256SUMS.txt` checksum, keeps a `.old` backup with automatic rollback on error, and never interrupts an active render job.
 
 ---
 

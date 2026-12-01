@@ -2,6 +2,22 @@
 
 All notable changes to **CutLoop** are documented in this file.
 
+## [0.2.0] - 2026-12-01
+
+### Added
+- **Built-In Native Rust Auto-Updater (`src/updater.rs`):**
+  - Automatic background GitHub Releases checker (`UPDATE_CHECK_ENABLED`, configurable `UPDATE_CHECK_INTERVAL_MIN`, configurable `UPDATE_REPO`).
+  - Unattended Server Auto-Update mode (`AUTO_UPDATE=true`) that waits until `0` active render jobs are running, downloads the matching platform binary (`cutloop-windows-x86_64.exe`, `cutloop-linux-x86_64`, `cutloop-macos-arm64`), verifies binary magic headers + `SHA256SUMS.txt` checksum, atomically swaps the executable with rollback safety, and performs a graceful shutdown + restart (`CUTLOOP_SUPERVISED=1` for `systemd`/Docker, or direct self-respawn standalone).
+  - CLI subcommands: `cutloop version`, `cutloop check-update`, `cutloop update [--force]`.
+  - API routes: `GET /api/update/status`, `POST /api/update/check`, `POST /api/update/apply`.
+- **Web Studio Auto-Updater UI & 128 GB RAM CPU Preset (`assets/web/index.html`, `assets/web/app.js`):**
+  - Live `⬆ Update Available` topbar badge, version tag, dedicated **Auto-Updater** control card with **Check Now**, **Update & Restart** (with automatic reconnect/reload), and **Unattended Auto-Update** toggle.
+  - Added **128GB RAM CPU** quick preset (`qwen3:30b-a3b` MoE + `qwen2.5vl:7b` on Ollama).
+- **1-Command Linux Server Installer (`scripts/install-server-linux.sh`):**
+  - Downloads prebuilt `cutloop-linux-x86_64`, writes server `.env` with `AUTO_UPDATE=true`, and installs a `cutloop.service` `systemd` unit with `Restart=always` and `CUTLOOP_SUPERVISED=1`.
+- **CI Release Checksums (`.github/workflows/release.yml`):**
+  - Automatically generates and publishes `SHA256SUMS.txt` alongside all Windows, Linux, and macOS release binaries.
+
 ## [0.1.0] - 2026-12-01
 
 ### Added

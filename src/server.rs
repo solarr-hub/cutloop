@@ -9,6 +9,7 @@ use crate::learning::{dataset_summary, handle_critique, learn_from_reference_sho
 use crate::probes::run_signal_probes;
 use crate::renderer::{default_plan, encoder_name, list_plugins, render_plan};
 use crate::router::probe_endpoint;
+use crate::updater;
 use crate::vault::{
     build_graph, consolidate_channel_rules, ensure_channel_vault, list_channels, list_notes,
     load_channel_profile, read_note_rel, save_channel_profile, save_note_rel, search_notes,
@@ -151,10 +152,12 @@ async fn api_system(headers: HeaderMap) -> Response {
 
     Json(json!({
         "platform": std::env::consts::OS,
+        "version": updater::CURRENT_VERSION,
         "runtime": "Rust (native)",
         "encoder": encoder_name(),
         "gpu": gpu_snapshot(),
         "queue_backend": s.queue_backend,
+        "update": updater::get_status(),
         "plugins": list_plugins(),
         "models": {
             "editor": format!("{} · {}", s.editor_provider, s.editor_model),
@@ -546,7 +549,11 @@ async fn api_get_providers(headers: HeaderMap) -> Response {
         "elevenlabs_has_key": !s.elevenlabs_api_key.is_empty(),
         "queue_backend": s.queue_backend,
         "max_concurrent_workers": s.max_concurrent_workers,
-        "video_encoder": s.video_encoder
+        "video_encoder": s.video_encoder,
+        "update_check_enabled": s.update_check_enabled,
+        "auto_update": s.auto_update,
+        "update_check_interval_min": s.update_check_interval_min,
+        "update_repo": s.update_repo
     })).into_response()
 }
 
@@ -564,6 +571,7 @@ async fn api_save_providers(headers: HeaderMap, Json(body): Json<UpdateProviders
         "OPENPIPE_ENABLED", "OPENPIPE_BASE_URL", "OPENPIPE_API_KEY",
         "TTS_PROVIDER", "ELEVENLABS_API_KEY", "ELEVENLABS_VOICE_ID",
         "QUEUE_BACKEND", "MAX_CONCURRENT_WORKERS", "VIDEO_ENCODER",
+        "UPDATE_CHECK_ENABLED", "AUTO_UPDATE", "UPDATE_CHECK_INTERVAL_MIN", "UPDATE_REPO",
     ]
     .into_iter()
     .collect();
@@ -590,6 +598,41 @@ async fn api_test_provider(headers: HeaderMap, Json(body): Json<TestProvReq>) ->
     Json(probe_endpoint(&body.base_url, &body.api_key).await).into_response()
 }
 
+// --- Auto-Updater Routes ---
+async fn api_update_status(headers: HeaderMap) -> Response {
+    if !verify_headers_session(&headers) { return unauth(); }
+    Json(updater::get_status()).into_response()
+}
+
+async fn api_update_check(headers: HeaderMap) -> Response {
+    if !verify_headers_session(&headers) { return unauth(); }
+    Json(updater::check_for_updates().await).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct ApplyUpdateReq {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn api_update_apply(headers: HeaderMap, body: Option<Json<ApplyUpdateReq>>) -> Response {
+    if !verify_headers_session(&headers) { return unauth(); }
+    let force = body.map(|b| b.0.force).unwrap_or(false);
+    match updater::apply_update(force).await {
+        Ok(st) => {
+            let restarting = st.status == "updated_pending_restart";
+            if restarting {
+                tokio::spawn(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                    updater::trigger_restart();
+                });
+            }
+            Json(json!({"ok": true, "restarting": restarting, "update": st})).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
 pub fn build_router() -> Router {
     Router::new()
         .route("/", get(index_html))
@@ -600,6 +643,9 @@ pub fn build_router() -> Router {
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/set-password", post(auth_set_password))
         .route("/api/system", get(api_system))
+        .route("/api/update/status", get(api_update_status))
+        .route("/api/update/check", post(api_update_check))
+        .route("/api/update/apply", post(api_update_apply))
         .route("/api/channels", get(api_list_channels).post(api_create_channel))
         .route("/api/channels/{slug}/profile", put(api_update_profile))
         .route("/api/references/url", post(api_ref_url))

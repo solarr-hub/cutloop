@@ -32,6 +32,10 @@ pub struct Settings {
     pub redis_url: String,
     pub max_concurrent_workers: usize,
     pub video_encoder: String,
+    pub update_check_enabled: bool,
+    pub auto_update: bool,
+    pub update_check_interval_min: u64,
+    pub update_repo: String,
 }
 
 pub fn root_dir() -> PathBuf {
@@ -163,5 +167,9 @@ pub fn load_settings() -> Settings {
         redis_url: get("REDIS_URL", "redis://127.0.0.1:6379/0"),
         max_concurrent_workers: get("MAX_CONCURRENT_WORKERS", "1").parse().unwrap_or(1),
         video_encoder: get("VIDEO_ENCODER", "auto"),
+        update_check_enabled: get_bool("UPDATE_CHECK_ENABLED", true),
+        auto_update: get_bool("AUTO_UPDATE", false),
+        update_check_interval_min: get("UPDATE_CHECK_INTERVAL_MIN", "360").parse().unwrap_or(360),
+        update_repo: get("UPDATE_REPO", "solarr-hub/cutloop"),
     }
 }

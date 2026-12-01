@@ -51,6 +51,8 @@
       <header class="topbar">
         <h2 id="pageTitle">Studio Overview</h2>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button id="topUpdateBadge" class="btn btn-sm btn-purple hidden" title="New CutLoop release available!">⬆ Update Available</button>
+          <span id="topVerTag" class="tag">v--</span>
           <span id="topModelTag" class="tag tag-sky">Editor: --</span>
           <span id="topEncTag" class="tag tag-green">Encoder: --</span>
           <button id="refreshBtn" class="btn btn-sm">↻ Refresh</button>
@@ -262,7 +264,8 @@
               <div class="card-head">
                 <h3 class="card-title">🔌 Universal Model Router (Free Local → Top-Tier Clusters)</h3>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button class="btn btn-sm" data-preset="ollama">Ollama</button>
+                  <button class="btn btn-sm" data-preset="ollama">Ollama (GPU)</button>
+                  <button class="btn btn-sm" data-preset="cpu128">128GB RAM CPU</button>
                   <button class="btn btn-sm" data-preset="lmstudio">LM Studio</button>
                   <button class="btn btn-sm" data-preset="vllm_glm">vLLM (GLM-5.2/5.3)</button>
                   <button class="btn btn-sm" data-preset="openpipe">OpenPipe</button>
@@ -314,16 +317,50 @@
               </form>
             </div>
 
-            <div class="card">
-              <div class="card-head"><h3 class="card-title">🔒 Studio Password &amp; Scaling</h3></div>
-              <p class="sub">Set a password before exposing CutLoop over a tunnel or LAN. Password is salted with PBKDF2-SHA256 in your local <code>.env</code> (never committed to Git).</p>
-              <form id="setPassForm" style="display:flex;gap:8px;margin-bottom:16px;">
-                <input id="newStudioPass" class="input" type="password" placeholder="New password (min 8 chars)" minlength="8" required />
-                <button class="btn btn-primary" type="submit">Set Password</button>
-              </form>
-              <div class="item">
-                <strong>Scaling from 1 GPU → 100s of Agents:</strong>
-                <p class="sub" style="margin:6px 0 0;">On a single RTX 4070, keep <code>QUEUE_BACKEND=sqlite</code> with Ollama/LM Studio. When scaling to 500 GB VRAM / multi-GPU clusters running GLM-5.2/5.3 or vLLM Multi-LoRA across 30+ channels, flip <code>QUEUE_BACKEND=redis</code> in <code>.env</code> and point Editor/Vision URLs to your vLLM router.</p>
+            <div style="display:flex;flex-direction:column;gap:16px;">
+              <div class="card">
+                <div class="card-head">
+                  <h3 class="card-title">🚀 Auto-Updater (GitHub Releases)</h3>
+                  <span id="updVersionTag" class="tag tag-sky">v--</span>
+                </div>
+                <div id="updStatusBox" class="item" style="margin-bottom:12px;">
+                  <div><strong>Status:</strong> <span id="updMsg">Checking...</span></div>
+                  <div id="updMeta" class="sub mono" style="margin-top:4px;"></div>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
+                  <button id="btnCheckUpdate" class="btn btn-sm" type="button">🔍 Check Now</button>
+                  <button id="btnApplyUpdate" class="btn btn-sm btn-purple" type="button">⬆ Update &amp; Restart</button>
+                </div>
+                <form id="updaterSettingsForm">
+                  <div class="form-row">
+                    <div>
+                      <label class="fl">Background Update Check</label>
+                      <select id="uCheckEn"><option value="true">Enabled</option><option value="false">Disabled</option></select>
+                    </div>
+                    <div>
+                      <label class="fl">Unattended Auto-Update (Server Mode)</label>
+                      <select id="uAutoUpd"><option value="false">Notify Only (Manual Click)</option><option value="true">Auto-Download &amp; Restart When Idle</option></select>
+                    </div>
+                  </div>
+                  <div class="form-row">
+                    <div><label class="fl">Check Every (Minutes)</label><input id="uInterval" class="input" type="number" min="15" value="360" /></div>
+                    <div><label class="fl">GitHub Releases Repo</label><input id="uRepo" class="input" placeholder="solarr-hub/cutloop" /></div>
+                  </div>
+                  <button class="btn btn-primary btn-sm" type="submit">💾 Save Update Settings</button>
+                </form>
+              </div>
+
+              <div class="card">
+                <div class="card-head"><h3 class="card-title">🔒 Studio Password &amp; Scaling</h3></div>
+                <p class="sub">Set a password before exposing CutLoop over a tunnel or LAN. Password is salted with PBKDF2-SHA256 in your local <code>.env</code> (never committed to Git).</p>
+                <form id="setPassForm" style="display:flex;gap:8px;margin-bottom:16px;">
+                  <input id="newStudioPass" class="input" type="password" placeholder="New password (min 8 chars)" minlength="8" required />
+                  <button class="btn btn-primary" type="submit">Set Password</button>
+                </form>
+                <div class="item">
+                  <strong>Scaling from CPU Server → 500 GB VRAM Cluster:</strong>
+                  <p class="sub" style="margin:6px 0 0;">On a <strong>128 GB RAM CPU server</strong>, run Ollama with <code>qwen3:30b-a3b</code> (MoE) + <code>qwen2.5vl:7b</code> in RAM simultaneously and turn on <strong>Unattended Auto-Update</strong> above. When scaling to 500 GB VRAM clusters running GLM-5.2/5.3 or vLLM Multi-LoRA across 30+ channels, flip <code>QUEUE_BACKEND=redis</code> in <code>.env</code>.</p>
+                </div>
               </div>
             </div>
           </div>

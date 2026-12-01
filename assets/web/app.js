@@ -68,8 +68,10 @@
     $("bChannels").textContent = s.counts.channels;
     $("bClips").textContent = s.counts.clips;
     $("bDpo").textContent = s.counts.dpo_pairs;
+    $("topVerTag").textContent = `v${s.version || "0.2.0"}`;
     $("topModelTag").textContent = `Editor: ${s.models.editor}`;
     $("topEncTag").textContent = `Encoder: ${s.encoder}`;
+    if (s.update) renderUpdateStatus(s.update);
     $("gpuPill").textContent = s.gpu ? `${s.gpu.name} · ${s.gpu.util_pct}% · ${s.gpu.temp_c}°C` : `${s.platform} · ${s.encoder}`;
     $("stackSummary").innerHTML = `
       <div><strong>Editor:</strong> ${esc(s.models.editor)}</div>
@@ -362,16 +364,90 @@
   }
   $("dsChannel").addEventListener("change", loadDatasets);
 
-  // --- Providers & Security ---
+  // --- Providers, Auto-Updater & Security ---
+  function renderUpdateStatus(u) {
+    if (!u) return;
+    $("updVersionTag").textContent = u.latest_version && u.update_available
+      ? `v${u.current_version} → v${u.latest_version}`
+      : `v${u.current_version}`;
+    $("updMsg").textContent = u.message || u.status;
+    $("updMeta").textContent = `Repo: ${u.repo} · Target: ${u.asset_name || "source build"}${u.last_checked_at ? ` · Checked: ${u.last_checked_at.slice(0, 19).replace("T", " ")} UTC` : ""}`;
+    const badge = $("topUpdateBadge");
+    if (u.update_available && u.latest_version) {
+      badge.textContent = `⬆ Update v${u.latest_version}`;
+      badge.classList.remove("hidden");
+    } else {
+      badge.classList.add("hidden");
+    }
+  }
+  $("topUpdateBadge").addEventListener("click", () => switchTab("providers"));
+
   async function loadProviders() {
-    const p = await api("/api/providers");
+    const [p, u] = await Promise.all([api("/api/providers"), api("/api/update/status")]);
     $("pEdProv").value = p.editor_provider; $("pEdModel").value = p.editor_model; $("pEdUrl").value = p.editor_base_url;
     $("pVisUrl").value = p.vision_base_url; $("pVisModel").value = p.vision_model;
     $("pTeachEn").value = String(p.teacher_enabled); $("pTeachModel").value = p.teacher_model; $("pTeachUrl").value = p.teacher_base_url;
     $("pTts").value = p.tts_provider; $("pElVoice").value = p.elevenlabs_voice_id; $("pOpEn").value = String(p.openpipe_enabled);
+    $("uCheckEn").value = String(p.update_check_enabled);
+    $("uAutoUpd").value = String(p.auto_update);
+    $("uInterval").value = p.update_check_interval_min || 360;
+    $("uRepo").value = p.update_repo || "solarr-hub/cutloop";
+    renderUpdateStatus(u);
   }
+  $("btnCheckUpdate").addEventListener("click", async () => {
+    $("updMsg").textContent = "Checking GitHub Releases...";
+    try {
+      const u = await api("/api/update/check", { method: "POST" });
+      renderUpdateStatus(u);
+      toast(u.update_available ? `CutLoop v${u.latest_version} is available!` : "CutLoop is up to date!");
+    } catch (err) { toast(err.message); }
+  });
+  $("btnApplyUpdate").addEventListener("click", async () => {
+    $("btnApplyUpdate").disabled = true;
+    $("updMsg").textContent = "Downloading & SHA-256 verifying latest release...";
+    try {
+      const r = await api("/api/update/apply", { method: "POST", body: JSON.stringify({ force: false }) });
+      renderUpdateStatus(r.update);
+      if (r.restarting) {
+        toast("Update installed! Restarting CutLoop Studio...");
+        const waitBoot = setInterval(async () => {
+          try {
+            const h = await fetch("/health").then((res) => res.json());
+            if (h && h.ok) {
+              clearInterval(waitBoot);
+              window.location.reload();
+            }
+          } catch {}
+        }, 1500);
+      } else {
+        toast(r.update.message || "Already up to date!");
+        $("btnApplyUpdate").disabled = false;
+      }
+    } catch (err) {
+      $("updMsg").textContent = err.message;
+      toast(err.message);
+      $("btnApplyUpdate").disabled = false;
+    }
+  });
+  $("updaterSettingsForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await api("/api/providers", {
+      method: "POST",
+      body: JSON.stringify({
+        updates: {
+          UPDATE_CHECK_ENABLED: $("uCheckEn").value,
+          AUTO_UPDATE: $("uAutoUpd").value,
+          UPDATE_CHECK_INTERVAL_MIN: String(Math.max(15, Number($("uInterval").value) || 360)),
+          UPDATE_REPO: $("uRepo").value.trim() || "solarr-hub/cutloop",
+        },
+      }),
+    });
+    toast("Saved Auto-Updater settings to .env");
+    loadProviders();
+  });
   const PRESETS = {
     ollama: { prov: "ollama", url: "http://127.0.0.1:11434/v1", model: "qwen3:14b", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen2.5vl:7b" },
+    cpu128: { prov: "ollama", url: "http://127.0.0.1:11434/v1", model: "qwen3:30b-a3b", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen2.5vl:7b" },
     lmstudio: { prov: "lmstudio", url: "http://127.0.0.1:1234/v1", model: "qwen3-coder-30b-a3b", vurl: "http://127.0.0.1:1234/v1", vmodel: "qwen2.5-vl-7b" },
     vllm_glm: { prov: "vllm", url: "http://127.0.0.1:8000/v1", model: "glm-5.2", vurl: "http://127.0.0.1:8001/v1", vmodel: "Qwen/Qwen2.5-Omni-7B" },
     openpipe: { prov: "openpipe", url: "https://app.openpipe.ai/api/v1", model: "openpipe:your-model", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen2.5vl:7b" },
