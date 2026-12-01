@@ -2,6 +2,22 @@
 
 All notable changes to **CutLoop** are documented in this file.
 
+## [1.4.1] - 2026-12-01
+
+### Security
+- **Fixed `yt-dlp` option injection (remote code execution):** Reference Short and VOD Harvester URLs are now validated (`http(s)://` with a real host, no whitespace / control characters) and passed after a `--` end-of-options separator, so a "URL" like `--exec=...` can never run commands. Validation also runs inside the jobs, covering agent-proposed URLs.
+- **DNS-rebinding & CSRF protection in passwordless mode:** requests whose `Host` is not `localhost`, an IP literal, `PUBLIC_BASE_URL`, the active tunnel or `CUTLOOP_ALLOWED_HOSTS` get `403`, and state-changing requests with a foreign or `null` `Origin` are refused (blocks hidden cross-site form uploads).
+- **Request body limits:** JSON routes are capped at 2 MB (`413 Payload Too Large`); only the six multipart upload routes keep the large `MAX_UPLOAD_MB` limit, so oversized JSON can no longer be buffered into RAM.
+- **One-time media links are really single-use:** `/public/once/{token}` is claimed atomically on first fetch, tolerates platform fetcher retries for 120 s, then dies; revoked or expired links never pass.
+- **Tunnel-aware login lockout:** behind the built-in Cloudflare tunnel, lockouts use Cloudflare's client IP, so one internet attacker can no longer lock the owner out.
+
+### Fixed
+- **Mobile navigation:** phones hid 7 of 13 Studio sections (Swarm & Agents, Red-Pin Board, AI Gen, Workflows, Auto-Post, DPO, Phone Remote). A new **☰ More** sheet in the bottom bar makes every section reachable.
+- Setup Wizard no longer shows a stale "rendering…" message after the demo finishes.
+
+### Added
+- `CUTLOOP_ALLOWED_HOSTS` setting and a **Security Model** section in the README; regression tests for every fix (URL validation, host / origin guard, body limits, single-use tokens).
+
 ## [1.4.0] - 2026-12-01
 
 ### Added
