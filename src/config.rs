@@ -86,6 +86,13 @@ pub struct Settings {
     pub cloudflare_tunnel_token: String,
     pub auto_post_approved: bool,
     pub posts_per_day_default: u32,
+    // Cloud storage linking (Google Drive / OneDrive / Dropbox / S3 / R2 / Local Sync Folder)
+    pub cloud_storage_provider: String,
+    pub cloud_storage_remote: String,
+    // Advanced llama.cpp / GGUF tuning (ideal for Tesla P40 24GB, lower-end GPUs, and CPU+RAM)
+    pub llamacpp_ctx_size: u32,
+    pub llamacpp_max_tokens: u32,
+    pub llamacpp_gpu_layers: i32,
 }
 
 static ROOT_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
@@ -355,6 +362,11 @@ pub fn settings_from_map(env_map: &HashMap<String, String>) -> Settings {
         cloudflare_tunnel_token: get("CLOUDFLARE_TUNNEL_TOKEN", ""),
         auto_post_approved: get_bool("AUTO_POST_APPROVED", false),
         posts_per_day_default: get("POSTS_PER_DAY_DEFAULT", "2").parse::<u32>().unwrap_or(2).clamp(1, 24),
+        cloud_storage_provider: get("CLOUD_STORAGE_PROVIDER", "none").to_lowercase(),
+        cloud_storage_remote: get("CLOUD_STORAGE_REMOTE", ""),
+        llamacpp_ctx_size: get("LLAMACPP_CTX_SIZE", "16384").parse::<u32>().unwrap_or(16384).clamp(2048, 262144),
+        llamacpp_max_tokens: get("LLAMACPP_MAX_TOKENS", "4096").parse::<u32>().unwrap_or(4096).clamp(256, 65536),
+        llamacpp_gpu_layers: get("LLAMACPP_GPU_LAYERS", "99").parse::<i32>().unwrap_or(99).clamp(-1, 999),
     }
 }
 

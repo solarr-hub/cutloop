@@ -62,8 +62,11 @@ tempfile = "3"
 # Live CPU / RAM / disk telemetry
 sysinfo = { version = "0.33", default-features = false, features = ["system", "disk"] }
 
-# Ready-to-post publishing bundles
+# Ready-to-post publishing bundles & Channel Brain packs
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# Pure-Rust standards-compliant SVG QR code generator for instant mobile phone pairing
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,227 @@
+//! Native Desktop App Launcher + 1-Click Remote Phone Access Outside Wi-Fi.
+//!
+//! * Desktop App Mode (`--desktop`): opens CutLoop in a clean chromeless Edge/Chrome `--app=` window
+//! * Remote Access (`cloudflared` Quick Tunnel / Named Tunnel + `tailscale` auto-detection)
+//! * Mandatory PBKDF2 Password Gate before exposing a public HTTPS tunnel
+//! * Pure-Rust SVG QR Code Generator (zero external CDN) for instant iPhone/Android pairing!
+
+use crate::auth::is_password_enabled;
+use crate::config::load_settings;
+use qrcode::QrCode;
+use qrcode::render::svg;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::{LazyLock, Mutex};
+
+struct TunnelState {
+    mode: String,
+    public_url: Option<String>,
+    running: bool,
+    last_error: Option<String>,
+    child: Option<Child>,
+}
+
+static TUNNEL: LazyLock<Mutex<TunnelState>> = LazyLock::new(|| {
+    Mutex::new(TunnelState {
+        mode: "off".into(),
+        public_url: None,
+        running: false,
+        last_error: None,
+        child: None,
+    })
+});
+
+/// Generate a crisp, scannable pure-SVG QR code for any URL (zero external dependencies/CDNs).
+pub fn generate_qr_svg(url: &str) -> Result<String, String> {
+    let code = QrCode::new(url.as_bytes()).map_err(|e| format!("QR encode error: {e}"))?;
+    let image = code
+        .render::<svg::Color>()
+        .min_dimensions(220, 220)
+        .dark_color(svg::Color("#0b1020"))
+        .light_color(svg::Color("#ffffff"))
+        .quiet_zone(true)
+        .build();
+    Ok(image)
+}
+
+/// Detect Tailscale IPv4 or MagicDNS URL if `tailscale` is installed & logged in.
+pub fn detect_tailscale_url(port: u16) -> Option<String> {
+    let out = Command::new("tailscale").args(["ip", "-4"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let ip = String::from_utf8_lossy(&out.stdout).lines().next()?.trim().to_string();
+    if ip.is_empty() {
+        return None;
+    }
+    Some(format!("http://{ip}:{port}"))
+}
+
+pub fn remote_status() -> Value {
+    let s = load_settings();
+    let tailscale_url = detect_tailscale_url(s.port);
+    let mut g = TUNNEL.lock().unwrap_or_else(|p| p.into_inner());
+    // Reap exited child if it terminated
+    if let Some(ref mut child) = g.child
+        && let Ok(Some(_)) = child.try_wait()
+    {
+        g.running = false;
+        g.child = None;
+    }
+    let active_url = g
+        .public_url
+        .clone()
+        .or_else(|| if !s.public_base_url.is_empty() { Some(s.public_base_url.clone()) } else { None })
+        .or_else(|| tailscale_url.clone());
+    let qr_svg = active_url.as_deref().and_then(|u| generate_qr_svg(u).ok());
+    json!({
+        "mode": g.mode,
+        "running": g.running,
+        "public_url": active_url,
+        "tailscale_url": tailscale_url,
+        "password_enabled": is_password_enabled(),
+        "cloudflared_installed": cmd_exists("cloudflared"),
+        "tailscale_installed": cmd_exists("tailscale"),
+        "last_error": g.last_error,
+        "qr_svg": qr_svg
+    })
+}
+
+fn cmd_exists(bin: &str) -> bool {
+    let checker = if cfg!(windows) { "where" } else { "which" };
+    Command::new(checker).arg(bin).output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// Start Cloudflare Quick Tunnel (`trycloudflare.com` — free, zero account), Named Tunnel (with token),
+/// or Tailscale mode. Refuses public Cloudflare tunnels unless PBKDF2 password lock is enabled!
+pub fn start_tunnel(mode: &str, token_override: Option<&str>) -> Result<Value, String> {
+    let s = load_settings();
+    stop_tunnel();
+
+    match mode {
+        "tailscale" => {
+            let url = detect_tailscale_url(s.port)
+                .ok_or("Tailscale not detected or not logged in. Install Tailscale on this machine + your phone.")?;
+            let mut g = TUNNEL.lock().unwrap_or_else(|p| p.into_inner());
+            g.mode = "tailscale".into();
+            g.public_url = Some(url);
+            g.running = true;
+            g.last_error = None;
+            drop(g);
+            Ok(remote_status())
+        }
+        "cloudflare_quick" | "cloudflare_named" => {
+            if !is_password_enabled() {
+                return Err("Security Gate: Set a Studio Password BEFORE starting a public Cloudflare Tunnel!".into());
+            }
+            if !cmd_exists("cloudflared") {
+                return Err("cloudflared is not installed. Install it from https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/".into());
+            }
+            let local_url = format!("http://127.0.0.1:{}", s.port);
+            let mut cmd = Command::new("cloudflared");
+            if mode == "cloudflare_named" {
+                let tok = token_override
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or(&s.cloudflare_tunnel_token)
+                    .trim();
+                if tok.is_empty() {
+                    return Err("Paste your Cloudflare Tunnel Token (or set CLOUDFLARE_TUNNEL_TOKEN in .env)".into());
+                }
+                cmd.args(["tunnel", "--no-autoupdate", "--protocol", "http2", "run", "--token", tok]);
+            } else {
+                cmd.args(["tunnel", "--no-autoupdate", "--protocol", "http2", "--url", &local_url]);
+            }
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = cmd.spawn().map_err(|e| format!("Failed starting cloudflared: {e}"))?;
+
+            // Spawn background reader to capture the generated `https://*.trycloudflare.com` URL
+            if let Some(stderr) = child.stderr.take() {
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(stderr);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if let Some(idx) = line.find("https://") {
+                            let rest = &line[idx..];
+                            let url = rest.split_whitespace().next().unwrap_or("").trim_end_matches(['|', ',', ')']).to_string();
+                            if url.contains("trycloudflare.com") {
+                                if let Ok(mut g) = TUNNEL.lock() {
+                                    g.public_url = Some(url.clone());
+                                }
+                                crate::events::publish("remote", json!({"running": true, "public_url": url}));
+                            }
+                        }
+                    }
+                });
+            }
+
+            {
+                let mut g = TUNNEL.lock().unwrap_or_else(|p| p.into_inner());
+                g.mode = mode.into();
+                g.running = true;
+                g.last_error = None;
+                if mode == "cloudflare_named" && !s.public_base_url.is_empty() {
+                    g.public_url = Some(s.public_base_url.clone());
+                } else {
+                    g.public_url = None;
+                }
+                g.child = Some(child);
+            }
+            Ok(remote_status())
+        }
+        "off" => Ok(remote_status()),
+        other => Err(format!("Unknown remote tunnel mode '{other}'")),
+    }
+}
+
+pub fn stop_tunnel() {
+    let mut g = TUNNEL.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(mut c) = g.child.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    g.mode = "off".into();
+    g.running = false;
+    g.public_url = None;
+}
+
+/// Launch CutLoop in a clean chromeless Desktop App window (Edge/Chrome `--app=URL`, or default browser).
+pub fn launch_desktop_window(url: &str) {
+    #[cfg(windows)]
+    {
+        let app_arg = format!("--app={url}");
+        let candidates = [
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        ];
+        for exe in candidates {
+            if std::path::Path::new(exe).is_file()
+                && Command::new(exe).args([app_arg.as_str(), "--window-size=1440,920"]).spawn().is_ok()
+            {
+                return;
+            }
+        }
+        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_valid_svg_qr_code() {
+        let svg = generate_qr_svg("https://demo.trycloudflare.com").unwrap();
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains("</svg>"));
+    }
+}

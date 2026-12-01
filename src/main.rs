@@ -11,8 +11,8 @@ const HELP: &str = "\
 CutLoop — native Rust AI Video Studio
 
 USAGE:
-  cutloop [--host <ip>] [--port <n>]   Start the Web Studio (default 127.0.0.1:8420)
-  cutloop worker                       Headless worker node (QUEUE_BACKEND=redis)
+  cutloop [--host <ip>] [--port <n>] [--desktop]   Start Web Studio (--desktop opens native app window)
+  cutloop worker [--hub <url>] [--token <key>]     Headless worker node (Redis queue + optional HTTP hub heartbeat)
   cutloop version                      Print version + hardware encoder
   cutloop check-update                 Check GitHub Releases
   cutloop update [--force]             Download, SHA-256 verify and install the latest release
@@ -126,12 +126,39 @@ async fn main() {
         }
         Some("worker") => {
             let s = load_settings();
-            if s.queue_backend != "redis" {
-                eprintln!("[ERROR] `cutloop worker` needs QUEUE_BACKEND=redis (and REDIS_URL) so it can pull jobs from the shared HQ queue.");
+            let hub = args.windows(2).find(|w| w[0] == "--hub").map(|w| w[1].clone());
+            let tok = args.windows(2).find(|w| w[0] == "--token").map(|w| w[1].clone()).unwrap_or_else(|| s.worker_hub_token.clone());
+            if s.queue_backend != "redis" && hub.is_none() {
+                eprintln!("[ERROR] `cutloop worker` needs QUEUE_BACKEND=redis (and REDIS_URL) or `--hub <url>` to connect to CutLoop HQ.");
                 std::process::exit(1);
             }
+            if let Some(hub_url) = hub {
+                let node = cutloop::config::node_id();
+                let enc = renderer::encoder_name().to_string();
+                tokio::spawn(async move {
+                    let client = reqwest::Client::new();
+                    let url = format!("{}/api/worker/heartbeat", hub_url.trim_end_matches('/'));
+                    loop {
+                        let snap = tokio::task::spawn_blocking(cutloop::telemetry::snapshot).await.unwrap_or_default();
+                        let body = serde_json::json!({
+                            "id": node,
+                            "name": node,
+                            "capabilities": {"encoder": enc, "cpu_cores": snap["cpu"]["logical_cores"], "memory_gb": snap["memory"]["total_gb"], "gpus": snap["gpus"]},
+                            "status": "online"
+                        });
+                        let mut req = client.post(&url).json(&body);
+                        if !tok.is_empty() {
+                            req = req.header("x-cutloop-worker-token", &tok);
+                        }
+                        let _ = req.send().await;
+                        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    }
+                });
+            }
             tracing::info!(node = %cutloop::config::node_id(), workers = s.max_concurrent_workers, "CutLoop headless worker node starting");
-            jobs::start_workers();
+            if s.queue_backend == "redis" {
+                jobs::start_workers();
+            }
             shutdown_signal().await;
             tracing::info!("worker shutting down");
             jobs::request_shutdown();
@@ -144,6 +171,7 @@ async fn main() {
     let settings = load_settings();
     let mut host = settings.host.clone();
     let mut port = settings.port;
+    let mut desktop_mode = false;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--host" && i + 1 < args.len() {
@@ -154,6 +182,9 @@ async fn main() {
                 port = p;
             }
             i += 2;
+        } else if args[i] == "--desktop" {
+            desktop_mode = true;
+            i += 1;
         } else {
             i += 1;
         }
@@ -197,6 +228,14 @@ async fn main() {
             std::process::exit(1);
         }
     };
+
+    if desktop_mode {
+        let launch_url = format!("http://127.0.0.1:{}", addr.port());
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            cutloop::remote::launch_desktop_window(&launch_url);
+        });
+    }
 
     // Ctrl+C / SIGTERM → graceful shutdown (in-flight HTTP finishes, workers stop pulling).
     tokio::spawn(async {

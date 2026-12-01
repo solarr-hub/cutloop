@@ -129,11 +129,20 @@ async fn log_openpipe(messages: &Value, completion: &str, tags: Value) {
 pub async fn chat_completion(messages: Value, ep: &Endpoint, temperature: f32, json_mode: bool, openpipe_tags: Option<Value>) -> Result<String, String> {
     let url = format!("{}/chat/completions", ep.base_url.trim_end_matches('/'));
     let c = client(300)?;
-    let mut body = json!({"model": ep.model, "messages": messages, "temperature": temperature, "max_tokens": 2048});
+    let max_toks = load_settings().llamacpp_max_tokens.clamp(256, 65536);
+    let mut body = json!({"model": ep.model, "messages": messages, "temperature": temperature, "max_tokens": max_toks});
     if json_mode {
         body["response_format"] = json!({"type": "json_object"});
     }
-    let mut resp = c.post(&url).bearer_auth(&ep.api_key).json(&body).send().await.map_err(|e| e.to_string())?;
+    let mut resp = c
+        .post(&url)
+        .bearer_auth(&ep.api_key)
+        .header("HTTP-Referer", "https://github.com/solarr-hub/cutloop")
+        .header("X-Title", "CutLoop AI Video Studio")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
     if resp.status().as_u16() == 400 && json_mode {
         if let Some(obj) = body.as_object_mut() {
             obj.remove("response_format");

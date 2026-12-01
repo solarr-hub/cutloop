@@ -90,10 +90,12 @@ fn accepted(v: Value) -> ApiResult {
 /// Routes reachable without a session.
 pub fn is_public_path(path: &str) -> bool {
     path == "/"
+        || path == "/sw.js"
         || path == "/health"
         || path == "/api/auth/status"
         || path == "/api/auth/login"
         || path == "/api/auth/logout"
+        || path == "/api/worker/heartbeat"
         || path.starts_with("/static/")
         || path.starts_with("/public/")
 }
@@ -907,6 +909,13 @@ pub const PROVIDER_KEYS: &[&str] = &[
     "CUTLOOP_TRUST_PROXY", "DB_BACKUP_KEEP", "TELEMETRY_INTERVAL_SEC",
     "PUBLIC_BASE_URL", "PUBLISH_WEBHOOK_URL", "PUBLISH_WEBHOOK_SECRET", "BUFFER_ACCESS_TOKEN",
     "YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN", "YOUTUBE_PRIVACY",
+    "ONBOARDING_COMPLETED", "AGENT_TEAM_PRESET", "AGENT_COUNT", "TARGET_CHANNELS", "AGENT_ROLE_MODELS_JSON",
+    "DISCORD_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+    "TTS_BASE_URL", "TTS_API_KEY", "TTS_VOICE", "PEXELS_API_KEY", "PIXABAY_API_KEY",
+    "WORKER_HUB_TOKEN", "AUTO_LORA_ENABLED", "AUTO_LORA_MIN_PAIRS", "BACKUP_SYNC_DIR",
+    "REMOTE_TUNNEL_MODE", "CLOUDFLARE_TUNNEL_TOKEN", "AUTO_POST_APPROVED", "POSTS_PER_DAY_DEFAULT",
+    "CLOUD_STORAGE_PROVIDER", "CLOUD_STORAGE_REMOTE",
+    "LLAMACPP_CTX_SIZE", "LLAMACPP_MAX_TOKENS", "LLAMACPP_GPU_LAYERS",
 ];
 
 async fn api_get_providers() -> ApiResult {
@@ -927,7 +936,17 @@ async fn api_get_providers() -> ApiResult {
         "public_base_url": s.public_base_url, "publish_webhook_url": s.publish_webhook_url, "webhook_has_secret": !s.publish_webhook_secret.is_empty(),
         "buffer_has_token": !s.buffer_access_token.is_empty(),
         "youtube_configured": !s.youtube_client_id.is_empty() && !s.youtube_client_secret.is_empty() && !s.youtube_refresh_token.is_empty(),
-        "youtube_privacy": s.youtube_privacy
+        "youtube_privacy": s.youtube_privacy,
+        "onboarding_completed": s.onboarding_completed,
+        "agent_team_preset": s.agent_team_preset, "agent_count": s.agent_count, "target_channels": s.target_channels,
+        "discord_configured": !s.discord_webhook_url.is_empty(), "telegram_configured": !s.telegram_bot_token.is_empty() && !s.telegram_chat_id.is_empty(),
+        "tts_base_url": s.tts_base_url, "tts_voice": s.tts_voice,
+        "pexels_configured": !s.pexels_api_key.is_empty(), "pixabay_configured": !s.pixabay_api_key.is_empty(),
+        "auto_lora_enabled": s.auto_lora_enabled, "auto_lora_min_pairs": s.auto_lora_min_pairs,
+        "cloud_storage_provider": s.cloud_storage_provider, "cloud_storage_remote": s.cloud_storage_remote,
+        "remote_tunnel_mode": s.remote_tunnel_mode, "cloudflare_has_token": !s.cloudflare_tunnel_token.is_empty(),
+        "auto_post_approved": s.auto_post_approved, "posts_per_day_default": s.posts_per_day_default,
+        "llamacpp_ctx_size": s.llamacpp_ctx_size, "llamacpp_max_tokens": s.llamacpp_max_tokens, "llamacpp_gpu_layers": s.llamacpp_gpu_layers
     }))
 }
 
@@ -1320,6 +1339,7 @@ pub fn build_router() -> Router {
         .route("/api/publish/{id}/bundle", post(api_publish_bundle))
         .route("/api/publish/{id}/bundle.zip", get(api_publish_bundle_zip))
         .route("/api/publish/{id}/push", post(api_publish_push))
+        .merge(crate::server_v1::v1_routes())
         .layer(middleware::from_fn(guard))
         .layer(DefaultBodyLimit::max(max_upload))
 }
