@@ -6,7 +6,7 @@
 //! * Distributed Worker Hub, Auto-LoRA Eval Gate, Cloud Sync (GDrive/OneDrive/Dropbox), Brain Packs
 //! * Remote Phone Access Outside Wi-Fi (Cloudflare Tunnel + Tailscale + SVG QR Code) & Desktop Controls
 
-use crate::{agents, auth, cluster, config, db, onboarding, production, publisher, remote, updater};
+use crate::{agents, auth, browser_publisher, cluster, config, db, nextgen, onboarding, production, publisher, remote, updater, workflows};
 use axum::extract::{Multipart, Path as AxPath, Query};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -720,9 +720,334 @@ async fn service_worker_js() -> Response {
         .into_response()
 }
 
+// ---------------------------------------------------------------------------
+// Phase 8: Durable Workflows, Chrome CDP Auto-Scheduler, Zernio & Single-Use IG Media Token
+// ---------------------------------------------------------------------------
+
+async fn public_once_media(AxPath(token): AxPath<String>) -> Response {
+    let Some(path) = db::consume_one_time_token(&token) else {
+        return (StatusCode::NOT_FOUND, "Expired or revoked media token").into_response();
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "video/mp4"), (header::CACHE_CONTROL, "no-store")], bytes).into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "Media file missing").into_response(),
+    }
+}
+
+async fn api_workflows_list() -> Response {
+    workflows::ensure_default_workflow();
+    ok(json!({
+        "definitions": db::list_workflow_defs(),
+        "runs": db::list_workflow_runs(30),
+        "chrome_available": browser_publisher::find_chrome_binary().is_some(),
+        "chrome_profile_dir": browser_publisher::chrome_profile_dir().to_string_lossy()
+    }))
+}
+
+#[derive(Deserialize)]
+struct SaveWorkflowReq {
+    #[serde(default)]
+    id: String,
+    name: String,
+    #[serde(default)]
+    channel_slug: String,
+    #[serde(default = "default_trig")]
+    trigger_kind: String,
+    #[serde(default)]
+    cron_expr: String,
+    #[serde(default)]
+    steps: Value,
+    #[serde(default)]
+    driver_chain: Value,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+fn default_trig() -> String {
+    "ClipApproved".into()
+}
+
+async fn api_workflow_save(Json(b): Json<SaveWorkflowReq>) -> Response {
+    let steps = if b.steps.is_array() { b.steps } else { json!(workflows::DEFAULT_STEPS) };
+    let drivers = if b.driver_chain.is_array() { b.driver_chain } else { json!(["chrome_cdp", "zernio", "official_api", "mobile_pack"]) };
+    match db::save_workflow_def(&b.id, &b.name, &b.channel_slug, &b.trigger_kind, &b.cron_expr, &steps, &drivers, b.enabled) {
+        Ok(v) => ok(json!({"ok": true, "workflow": v})),
+        Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct RunWorkflowReq {
+    #[serde(default = "default_wf_id")]
+    workflow_id: String,
+    clip_id: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+fn default_wf_id() -> String {
+    "default-shorts-pipeline".into()
+}
+
+async fn api_workflow_run(Json(b): Json<RunWorkflowReq>) -> Response {
+    match workflows::run_workflow_for_clip(&b.workflow_id, &b.clip_id, b.dry_run).await {
+        Ok(v) => ok(v),
+        Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct BrowserLoginReq {
+    #[serde(default)]
+    platform: Option<String>,
+}
+
+async fn api_browser_login(body: Option<Json<BrowserLoginReq>>) -> Response {
+    let plat = body.and_then(|b| b.0.platform);
+    match browser_publisher::open_login_browser(plat.as_deref()) {
+        Ok(v) => ok(v),
+        Err(e) => bad(e),
+    }
+}
+
+async fn api_browser_unpause(AxPath(account_id): AxPath<String>) -> Response {
+    db::unpause_account_cdp(&account_id);
+    ok(json!({"ok": true, "account_id": account_id}))
+}
+
+async fn api_mobile_ready_pack(AxPath(clip_id): AxPath<String>, Query(q): Query<PlatformQ>) -> Response {
+    let Some(clip) = db::get_clip(&clip_id) else {
+        return not_found("Clip not found");
+    };
+    let pkg = db::get_package(&clip.id).unwrap_or_else(|| {
+        let prof = crate::vault::load_channel_profile(&clip.channel_slug);
+        publisher::fallback_package(&clip, "", &prof)
+    });
+    ok(browser_publisher::build_mobile_ready_pack(&clip, &pkg, &q.platform))
+}
+
+async fn api_debug_screenshot(AxPath(name): AxPath<String>) -> Response {
+    let safe = crate::util::sanitize_filename(&name);
+    let path = browser_publisher::debug_screenshots_dir().join(safe);
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "image/png")], bytes).into_response(),
+        Err(_) => not_found("Screenshot not found"),
+    }
+}
+
+async fn api_clip_ratings_history(AxPath(clip_id): AxPath<String>) -> Response {
+    ok(json!({"ratings": db::list_clip_ratings(&clip_id)}))
+}
+
+// ---------------------------------------------------------------------------
+// Next-10 Power Features Routes
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct DubReq {
+    lang: String,
+    #[serde(default)]
+    voice: Option<String>,
+}
+
+async fn api_clip_dub(AxPath(clip_id): AxPath<String>, Json(b): Json<DubReq>) -> Response {
+    let Some(clip) = db::get_clip(&clip_id) else {
+        return not_found("Clip not found");
+    };
+    match nextgen::dub_clip_to_language(&clip, &b.lang, b.voice.as_deref()).await {
+        Ok(v) => ok(v),
+        Err(e) => bad(e),
+    }
+}
+
+async fn api_clip_beats(AxPath(clip_id): AxPath<String>) -> Response {
+    let Some(clip) = db::get_clip(&clip_id) else {
+        return not_found("Clip not found");
+    };
+    let p = if Path::new(&clip.export_path).is_file() { clip.export_path.clone() } else { clip.source_path.clone() };
+    let res = tokio::task::spawn_blocking(move || nextgen::detect_audio_beats(Path::new(&p))).await.unwrap_or_default();
+    ok(res)
+}
+
+async fn api_clip_dedupe(AxPath(clip_id): AxPath<String>) -> Response {
+    let Some(clip) = db::get_clip(&clip_id) else {
+        return not_found("Clip not found");
+    };
+    let res = tokio::task::spawn_blocking(move || nextgen::check_cross_channel_duplicate(&clip)).await.unwrap_or_default();
+    ok(res)
+}
+
+async fn api_clip_voice_critique(AxPath(clip_id): AxPath<String>, mut mp: Multipart) -> Response {
+    while let Ok(Some(field)) = mp.next_field().await {
+        if let Ok(bytes) = field.bytes().await
+            && !bytes.is_empty()
+        {
+            let tmp = config::uploads_dir().join(format!("vc_{}.webm", uuid::Uuid::new_v4().simple()));
+            if tokio::fs::write(&tmp, &bytes).await.is_ok() {
+                let res = nextgen::process_voice_critique(&clip_id, &tmp).await;
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return match res {
+                    Ok(v) => ok(v),
+                    Err(e) => bad(e),
+                };
+            }
+        }
+    }
+    bad("Upload a voice critique audio clip")
+}
+
+async fn api_list_competitors(Query(q): Query<ChannelFilter>) -> Response {
+    let ch = if q.channel.is_empty() { None } else { Some(q.channel.as_str()) };
+    ok(json!({"competitors": db::list_competitors(ch)}))
+}
+
+#[derive(Deserialize)]
+struct CompetitorScanReq {
+    channel_slug: String,
+    handle: String,
+    #[serde(default = "default_yt")]
+    platform: String,
+    #[serde(default)]
+    avg_views: i64,
+    #[serde(default)]
+    sample_videos: Vec<Value>,
+}
+
+async fn api_scan_competitor(Json(b): Json<CompetitorScanReq>) -> Response {
+    ok(nextgen::analyze_competitor_outliers(&b.channel_slug, &b.handle, &b.platform, b.avg_views, &b.sample_videos).await)
+}
+
+async fn api_list_ctas(Query(q): Query<ChannelFilter>) -> Response {
+    let ch = if q.channel.is_empty() { None } else { Some(q.channel.as_str()) };
+    ok(json!({"ctas": db::list_ctas(ch)}))
+}
+
+#[derive(Deserialize)]
+struct SaveCtaReq {
+    #[serde(default)]
+    id: String,
+    channel_slug: String,
+    #[serde(default = "default_cta_kind")]
+    kind: String,
+    text: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    affiliate_code: String,
+    #[serde(default)]
+    revenue_est: f64,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+fn default_cta_kind() -> String {
+    "cta".into()
+}
+
+async fn api_save_cta(Json(b): Json<SaveCtaReq>) -> Response {
+    match db::upsert_cta(&b.id, &b.channel_slug, &b.kind, &b.text, &b.url, &b.affiliate_code, b.revenue_est, b.enabled) {
+        Ok(v) => ok(json!({"ok": true, "cta": v})),
+        Err(e) => bad(e),
+    }
+}
+
+async fn api_next_cta(AxPath(slug): AxPath<String>) -> Response {
+    ok(nextgen::pick_next_cta(&slug))
+}
+
+#[derive(Deserialize)]
+struct CommentDraftReq {
+    #[serde(default)]
+    channel_slug: String,
+    comments: Vec<String>,
+}
+
+async fn api_draft_comments(Json(b): Json<CommentDraftReq>) -> Response {
+    ok(nextgen::draft_comment_replies(&b.channel_slug, &b.comments).await)
+}
+
+async fn api_list_voices(Query(q): Query<ChannelFilter>) -> Response {
+    let ch = if q.channel.is_empty() { None } else { Some(q.channel.as_str()) };
+    ok(json!({"voices": db::list_voice_avatars(ch)}))
+}
+
+#[derive(Deserialize)]
+struct SaveVoiceReq {
+    channel_slug: String,
+    name: String,
+    #[serde(default = "default_voice_id")]
+    voice_id: String,
+    #[serde(default = "default_kokoro")]
+    tts_provider: String,
+    #[serde(default)]
+    avatar_path: String,
+    #[serde(default)]
+    style_prompt: String,
+}
+fn default_voice_id() -> String {
+    "af_heart".into()
+}
+fn default_kokoro() -> String {
+    "kokoro".into()
+}
+
+async fn api_save_voice(Json(b): Json<SaveVoiceReq>) -> Response {
+    match db::upsert_voice_avatar(&b.channel_slug, &b.name, &b.voice_id, &b.tts_provider, &b.avatar_path, &b.style_prompt) {
+        Ok(v) => ok(json!({"ok": true, "voice": v})),
+        Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct BenchModelItem {
+    model: String,
+    base_url: String,
+    #[serde(default)]
+    api_key: String,
+}
+
+#[derive(Deserialize)]
+struct BenchReq {
+    models: Vec<BenchModelItem>,
+}
+
+async fn api_run_benchmark(Json(b): Json<BenchReq>) -> Response {
+    let list: Vec<(String, String, String)> = b.models.into_iter().map(|m| (m.model, m.base_url, m.api_key)).collect();
+    ok(nextgen::run_model_benchmark(&list).await)
+}
+
+async fn api_list_benchmarks() -> Response {
+    ok(json!({"benchmarks": db::list_model_benchmarks()}))
+}
+
+async fn api_list_streams() -> Response {
+    ok(json!({"streams": db::list_stream_monitors()}))
+}
+
+#[derive(Deserialize)]
+struct SaveStreamReq {
+    channel_slug: String,
+    #[serde(default = "default_twitch")]
+    platform: String,
+    stream_url: String,
+    #[serde(default = "default_chat_th")]
+    chat_threshold: i64,
+}
+fn default_twitch() -> String {
+    "twitch".into()
+}
+fn default_chat_th() -> i64 {
+    15
+}
+
+async fn api_save_stream(Json(b): Json<SaveStreamReq>) -> Response {
+    match db::upsert_stream_monitor(&b.channel_slug, &b.platform, &b.stream_url, b.chat_threshold, "monitoring") {
+        Ok(v) => ok(json!({"ok": true, "stream": v})),
+        Err(e) => bad(e),
+    }
+}
+
 pub fn v1_routes() -> Router {
     Router::new()
         .route("/sw.js", get(service_worker_js))
+        .route("/public/once/{token}", get(public_once_media))
         // Phase 2: Agents, Skills, Personas, Recall, Schedules
         .route("/api/agents/team", get(api_agents_team_get).post(api_agents_team_save))
         .route("/api/agents/persona/{role}", put(api_save_persona))
@@ -746,6 +1071,7 @@ pub fn v1_routes() -> Router {
         .route("/api/stats/overview", get(api_stats_overview))
         // Phase 4: 6D AI Rater, Reframe, Pre-Flight, B-Roll, TTS
         .route("/api/clips/{id}/rate", post(api_rate_clip))
+        .route("/api/clips/{id}/ratings", get(api_clip_ratings_history))
         .route("/api/clips/{id}/calibrate", post(api_calibrate_clip))
         .route("/api/clips/{id}/reframe", post(api_reframe_clip))
         .route("/api/clips/{id}/preflight", get(api_preflight))
@@ -772,4 +1098,23 @@ pub fn v1_routes() -> Router {
         .route("/api/remote/stop", post(api_remote_stop))
         .route("/api/auth/revoke-sessions", post(api_revoke_sessions))
         .route("/api/system/shutdown", post(api_shutdown_studio))
+        // Phase 8: Durable Workflows, Chrome CDP Auto-Scheduler, Zernio & Mobile Export Pack
+        .route("/api/workflows", get(api_workflows_list).post(api_workflow_save))
+        .route("/api/workflows/run", post(api_workflow_run))
+        .route("/api/browser/login", post(api_browser_login))
+        .route("/api/browser/unpause/{id}", post(api_browser_unpause))
+        .route("/api/publish/{id}/mobile-pack", get(api_mobile_ready_pack))
+        .route("/api/debug/screenshot/{name}", get(api_debug_screenshot))
+        // Next-10 Power Features
+        .route("/api/clips/{id}/dub", post(api_clip_dub))
+        .route("/api/clips/{id}/beats", get(api_clip_beats))
+        .route("/api/clips/{id}/dedupe", get(api_clip_dedupe))
+        .route("/api/clips/{id}/voice-critique", post(api_clip_voice_critique))
+        .route("/api/competitors", get(api_list_competitors).post(api_scan_competitor))
+        .route("/api/ctas", get(api_list_ctas).post(api_save_cta))
+        .route("/api/ctas/next/{slug}", post(api_next_cta))
+        .route("/api/comments/draft", post(api_draft_comments))
+        .route("/api/voices", get(api_list_voices).post(api_save_voice))
+        .route("/api/benchmark/run", get(api_list_benchmarks).post(api_run_benchmark))
+        .route("/api/streams", get(api_list_streams).post(api_save_stream))
 }

@@ -628,7 +628,17 @@ async fn render_vod_clip(plan: &Value, out_mp4: &Path, ctx: &JobCtx) -> Result<R
     let args = build_vod_args(plan, &src.to_string_lossy(), has_audio, &cuts, &post, &OutputSpec { ass_file: ass_name.as_deref(), encoder: &BEST_ENCODER, out: &out_mp4.to_string_lossy() });
     let cwd = ass.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
     ctx.step(&format!("Rendering {:.1}s vertical clip with {} ...", total, encoder_name()));
-    run_ffmpeg(&args, cwd.as_deref(), total, ctx, 15.0, 85.0, "Rendering").await?;
+    if let Err(first_err) = run_ffmpeg(&args, cwd.as_deref(), total, ctx, 15.0, 85.0, "Rendering").await {
+        if encoder_name() != "libx264" {
+            tracing::warn!(encoder = %encoder_name(), error = %first_err, "hardware encoder failed (session limit or legacy GPU) — falling back cleanly to libx264");
+            ctx.step("Hardware encoder failed — falling back to CPU libx264...");
+            let x264: Vec<String> = vec!["-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), "20".into()];
+            let fb_args = build_vod_args(plan, &src.to_string_lossy(), has_audio, &cuts, &post, &OutputSpec { ass_file: ass_name.as_deref(), encoder: &x264, out: &out_mp4.to_string_lossy() });
+            run_ffmpeg(&fb_args, cwd.as_deref(), total, ctx, 15.0, 85.0, "Rendering (CPU fallback)").await?;
+        } else {
+            return Err(first_err);
+        }
+    }
 
     Ok(RenderReport { duration_sec: total, segments, words, captions: cap_info, censored })
 }

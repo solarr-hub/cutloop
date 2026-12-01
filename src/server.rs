@@ -916,6 +916,7 @@ pub const PROVIDER_KEYS: &[&str] = &[
     "REMOTE_TUNNEL_MODE", "CLOUDFLARE_TUNNEL_TOKEN", "AUTO_POST_APPROVED", "POSTS_PER_DAY_DEFAULT",
     "CLOUD_STORAGE_PROVIDER", "CLOUD_STORAGE_REMOTE",
     "LLAMACPP_CTX_SIZE", "LLAMACPP_MAX_TOKENS", "LLAMACPP_GPU_LAYERS",
+    "ZERNIO_API_KEY", "ZERNIO_BASE_URL", "PUBLISH_DRIVER_CHAIN", "CHROME_BINARY_PATH", "CHROME_DRY_RUN",
 ];
 
 async fn api_get_providers() -> ApiResult {
@@ -946,7 +947,9 @@ async fn api_get_providers() -> ApiResult {
         "cloud_storage_provider": s.cloud_storage_provider, "cloud_storage_remote": s.cloud_storage_remote,
         "remote_tunnel_mode": s.remote_tunnel_mode, "cloudflare_has_token": !s.cloudflare_tunnel_token.is_empty(),
         "auto_post_approved": s.auto_post_approved, "posts_per_day_default": s.posts_per_day_default,
-        "llamacpp_ctx_size": s.llamacpp_ctx_size, "llamacpp_max_tokens": s.llamacpp_max_tokens, "llamacpp_gpu_layers": s.llamacpp_gpu_layers
+        "llamacpp_ctx_size": s.llamacpp_ctx_size, "llamacpp_max_tokens": s.llamacpp_max_tokens, "llamacpp_gpu_layers": s.llamacpp_gpu_layers,
+        "zernio_configured": !s.zernio_api_key.is_empty(), "zernio_base_url": s.zernio_base_url,
+        "publish_driver_chain": s.publish_driver_chain, "chrome_dry_run": s.chrome_dry_run
     }))
 }
 

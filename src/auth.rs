@@ -71,6 +71,12 @@ struct SessionPayload {
     u: String,
     exp: u64,
     n: String,
+    #[serde(default = "default_epoch")]
+    epoch: u64,
+}
+
+fn default_epoch() -> u64 {
+    1
 }
 
 pub fn now_sec() -> u64 {
@@ -127,15 +133,18 @@ pub fn set_password(plain: &str) -> Result<(), String> {
     updates.insert("CUTLOOP_PASSWORD_SALT".into(), hex::encode(salt_bytes));
     updates.insert("CUTLOOP_PASSWORD_HASH".into(), hex::encode(derived));
     updates.insert("CUTLOOP_SESSION_SECRET".into(), hex::encode(sec));
+    crate::db::bump_session_epoch();
     save_env_updates(&updates)
 }
 
-/// Rotate the HMAC session secret so every active cookie is immediately invalidated.
+/// Rotate the HMAC session secret AND increment the SQLite `session_epoch` so every active
+/// desktop/phone cookie is immediately invalidated server-side.
 pub fn revoke_all_sessions() -> Result<(), String> {
     let mut sec = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut sec);
     let mut updates = HashMap::new();
     updates.insert("CUTLOOP_SESSION_SECRET".into(), hex::encode(sec));
+    crate::db::bump_session_epoch();
     save_env_updates(&updates)
 }
 
@@ -251,17 +260,21 @@ pub fn clear_failed_login(ip: &str) {
     }
 }
 
-pub fn sign_session(secret: &str, exp: u64) -> String {
+pub fn sign_session_with_epoch(secret: &str, exp: u64, epoch: u64) -> String {
     let mut nonce = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut nonce);
-    let payload = SessionPayload { u: "owner".into(), exp, n: hex::encode(nonce) };
+    let payload = SessionPayload { u: "owner".into(), exp, n: hex::encode(nonce), epoch };
     let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap_or_default());
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
     mac.update(encoded.as_bytes());
     format!("{encoded}.{}", hex::encode(mac.finalize().into_bytes()))
 }
 
-pub fn verify_session(secret: &str, token: &str, now: u64) -> bool {
+pub fn sign_session(secret: &str, exp: u64) -> String {
+    sign_session_with_epoch(secret, exp, 1)
+}
+
+pub fn verify_session_with_epoch(secret: &str, token: &str, now: u64, expected_epoch: u64) -> bool {
     let Some((encoded, sig)) = token.split_once('.') else {
         return false;
     };
@@ -276,11 +289,17 @@ pub fn verify_session(secret: &str, token: &str, now: u64) -> bool {
     let Ok(bytes) = URL_SAFE_NO_PAD.decode(encoded) else {
         return false;
     };
-    serde_json::from_slice::<SessionPayload>(&bytes).map(|p| p.exp > now).unwrap_or(false)
+    serde_json::from_slice::<SessionPayload>(&bytes)
+        .map(|p| p.exp > now && p.epoch == expected_epoch)
+        .unwrap_or(false)
+}
+
+pub fn verify_session(secret: &str, token: &str, now: u64) -> bool {
+    verify_session_with_epoch(secret, token, now, 1)
 }
 
 pub fn create_session_token() -> String {
-    sign_session(&effective_secret(), now_sec() + SESSION_TTL_SEC)
+    sign_session_with_epoch(&effective_secret(), now_sec() + SESSION_TTL_SEC, crate::db::get_session_epoch())
 }
 
 /// Resolve the client IP. Forwarded headers are only honoured when `CUTLOOP_TRUST_PROXY=true`,
@@ -325,7 +344,7 @@ pub fn verify_headers_session(headers: &HeaderMap) -> bool {
     let Some(raw_token) = session_cookie_value(headers) else {
         return false;
     };
-    verify_session(&effective_secret(), &raw_token, now_sec())
+    verify_session_with_epoch(&effective_secret(), &raw_token, now_sec(), crate::db::get_session_epoch())
 }
 
 #[cfg(test)]

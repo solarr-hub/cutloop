@@ -227,6 +227,17 @@ pub async fn scan_hardware_and_deps() -> Value {
     let total_vram_gb: f64 = gpus.iter().map(|g| g["mem_total_mb"].as_f64().unwrap_or(0.0) / 1024.0).sum();
     let gpu_names: Vec<String> = gpus.iter().filter_map(|g| g["name"].as_str().map(String::from)).collect();
     let recommended_id = recommend_tier_id(total_ram_gb, total_vram_gb, &gpu_names);
+    let legacy_pascal_gpu = gpu_names.iter().any(|g| {
+        let l = g.to_lowercase();
+        l.contains("p40") || l.contains("p100") || l.contains("m40") || l.contains("1080") || l.contains("1070") || l.contains("1060")
+    });
+    let cuda_arch_hint = if legacy_pascal_gpu {
+        "Pascal/Legacy GPU (sm_61, no FP16 Tensor Cores) — routed to llama.cpp/Ollama GGUF Q4_K_M/Q8_0; vLLM FP16 & Unsloth FP16 disabled."
+    } else if total_vram_gb >= 8.0 {
+        "Modern NVIDIA RTX / Tensor Core GPU — supports NVENC, Ollama/llama.cpp, vLLM & Unsloth LoRA."
+    } else {
+        "No discrete NVIDIA GPU — CPU+RAM GGUF + libx264 (or OpenRouter Cloud) ready."
+    };
 
     let (ollama_up, lmstudio_up, vllm_up, llamacpp_up, ollama_models) = tokio::join!(
         http_alive("http://127.0.0.1:11434/api/tags"),
@@ -245,6 +256,8 @@ pub async fn scan_hardware_and_deps() -> Value {
         "memory": snap["memory"],
         "gpus": gpus,
         "total_vram_gb": (total_vram_gb * 10.0).round() / 10.0,
+        "legacy_pascal_gpu": legacy_pascal_gpu,
+        "cuda_arch_hint": cuda_arch_hint,
         "recommended_tier": recommended_id,
         "tiers": model_tiers(),
         "dependencies": {

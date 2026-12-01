@@ -74,6 +74,26 @@ pub fn calibrate_from_outcome(channel_slug: &str, predicted_score: f64, actual_q
         let _ = fs::create_dir_all(p);
     }
     let _ = fs::write(&path, serde_json::to_string_pretty(&cal).unwrap_or_default());
+
+    // Persist real Critic SFT row + distill learned calibration into agent MEMORY.md
+    let ds_dir = vault_dir().join("channels").join(slugify(channel_slug)).join("datasets");
+    let _ = fs::create_dir_all(&ds_dir);
+    let sft_row = json!({
+        "channel": channel_slug,
+        "predicted_score": predicted_score,
+        "actual_quality": actual_quality_0_100,
+        "bias_adjust": cal.bias_adjust,
+        "samples": cal.samples,
+        "timestamp": chrono::Utc::now().to_rfc3339()
+    });
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(ds_dir.join("critic_sft.jsonl")) {
+        use std::io::Write;
+        let _ = writeln!(f, "{sft_row}");
+    }
+    crate::agents::append_role_memory(
+        "vl_critic",
+        &format!("Channel {channel_slug}: predicted {predicted_score:.0} vs actual {actual_quality_0_100:.0} (bias {:.1}, n={})", cal.bias_adjust, cal.samples),
+    );
     cal
 }
 
@@ -238,6 +258,7 @@ pub async fn rate_full_clip(clip: &ClipRecord, pkg: Option<&Value>) -> Value {
         "ai_coach_note": llm_notes
     });
 
+    db::save_clip_rating(&clip.id, &clip.channel_slug, clip.version, (overall * 10.0).round() / 10.0, grade, &result["dimensions"]);
     db::log_agent_run("vl_critic", &clip.channel_slug, &clip.id, &format!("6D Rating: {grade} ({overall:.0}/100)"), &result, &ep.model, "done");
     result
 }
@@ -307,45 +328,83 @@ pub fn score_description(desc: &str) -> f64 {
 // 2. Smart Motion-Tracked 9:16 Auto-Reframe
 // ---------------------------------------------------------------------------
 
-/// Sample keyframes and compute pure-Rust motion centroid X (`0.0..=1.0`) for smooth 9:16 crop.
+/// Sample keyframes at 0.5 fps and compute a smoothed piecewise-linear time-varying 9:16 crop trajectory.
 pub fn analyze_motion_reframe(video_path: &Path) -> Value {
     let Ok(tmp) = tempfile::tempdir() else {
-        return json!({"center_x": 0.5, "crop_expr": "crop=ih*9/16:ih:(iw-ih*9/16)/2:0", "samples": 0});
+        return json!({"center_x": 0.5, "trajectory": [], "crop_expr": "crop=ih*9/16:ih:(iw-ih*9/16)/2:0", "samples": 0});
     };
     let pattern = tmp.path().join("f_%02d.jpg");
     let _ = Command::new("ffmpeg")
-        .args(["-y", "-i", &video_path.to_string_lossy(), "-vf", "fps=0.5,scale=160:-1", "-frames:v", "8", "-q:v", "6", &pattern.to_string_lossy()])
+        .args(["-y", "-i", &video_path.to_string_lossy(), "-vf", "fps=0.5,scale=160:-1", "-frames:v", "12", "-q:v", "6", &pattern.to_string_lossy()])
         .output();
 
     let mut imgs = Vec::new();
-    for i in 1..=8 {
+    for i in 1..=12 {
         let p = tmp.path().join(format!("f_{i:02}.jpg"));
         if let Ok(im) = image::open(&p) {
             imgs.push(im.to_luma8());
         }
     }
     if imgs.len() < 2 {
-        return json!({"center_x": 0.5, "crop_expr": "crop=ih*9/16:ih:(iw-ih*9/16)/2:0", "samples": imgs.len()});
+        return json!({"center_x": 0.5, "trajectory": [], "crop_expr": "crop=ih*9/16:ih:(iw-ih*9/16)/2:0", "samples": imgs.len()});
     }
-    let mut weighted_x = 0.0_f64;
-    let mut weight_total = 0.0_f64;
-    for pair in imgs.windows(2) {
+    let mut raw_points: Vec<(f64, f64)> = Vec::new();
+    let mut global_wx = 0.0_f64;
+    let mut global_w = 0.0_f64;
+    for (idx, pair) in imgs.windows(2).enumerate() {
         let (a, b) = (&pair[0], &pair[1]);
         let (w, h) = (a.width().min(b.width()), a.height().min(b.height()));
+        let mut wx = 0.0_f64;
+        let mut wt = 0.0_f64;
         for y in 0..h {
             for x in 0..w {
                 let d = (a.get_pixel(x, y)[0] as i32 - b.get_pixel(x, y)[0] as i32).unsigned_abs() as f64;
                 if d > 18.0 {
-                    weighted_x += (x as f64 / w.max(1) as f64) * d;
-                    weight_total += d;
+                    let nx = x as f64 / w.max(1) as f64;
+                    wx += nx * d;
+                    wt += d;
                 }
             }
         }
+        let cx = if wt > 0.0 { (wx / wt).clamp(0.18, 0.82) } else { 0.5 };
+        raw_points.push(((idx as f64) * 2.0, cx));
+        global_wx += wx;
+        global_w += wt;
     }
-    let cx = if weight_total > 0.0 { (weighted_x / weight_total).clamp(0.18, 0.82) } else { 0.5 };
-    let cx_round = (cx * 1000.0).round() / 1000.0;
-    let crop_expr = format!("crop=ih*9/16:ih:clamp(iw*{cx_round}-ih*9/32\\,0\\,iw-ih*9/16):0");
-    json!({"center_x": cx_round, "crop_expr": crop_expr, "samples": imgs.len()})
+
+    // Exponential moving-average smoothing to avoid jarring camera jitter
+    let mut smoothed: Vec<(f64, f64)> = Vec::with_capacity(raw_points.len());
+    let mut prev = raw_points[0].1;
+    for (t, cx) in raw_points {
+        let s = (prev * 0.65 + cx * 0.35).clamp(0.18, 0.82);
+        prev = s;
+        smoothed.push((t, (s * 1000.0).round() / 1000.0));
+    }
+    let mean_cx = if global_w > 0.0 { ((global_wx / global_w).clamp(0.18, 0.82) * 1000.0).round() / 1000.0 } else { 0.5 };
+    let x_expr = build_piecewise_crop_x(&smoothed);
+    let crop_expr = format!("crop=ih*9/16:ih:'clamp({x_expr},0,iw-ih*9/16)':0");
+    let traj: Vec<Value> = smoothed.iter().map(|(t, cx)| json!({"t": t, "center_x": cx})).collect();
+    json!({"center_x": mean_cx, "trajectory": traj, "crop_expr": crop_expr, "samples": imgs.len()})
+}
+
+/// Build a smooth piecewise-linear FFmpeg `x(t)` expression from smoothed `(time_sec, center_x)` keyframes.
+pub fn build_piecewise_crop_x(points: &[(f64, f64)]) -> String {
+    if points.is_empty() {
+        return "(iw-ih*9/16)/2".into();
+    }
+    if points.len() == 1 {
+        return format!("iw*{:.3}-ih*9/32", points[0].1);
+    }
+    let mut expr = format!("iw*{:.3}-ih*9/32", points.last().unwrap().1);
+    for seg in points.windows(2).rev() {
+        let (t0, x0) = seg[0];
+        let (t1, x1) = seg[1];
+        let dt = (t1 - t0).max(0.1);
+        let dx = x1 - x0;
+        let interp = format!("iw*({x0:.3}+({dx:.4})*(t-{t0:.2})/{dt:.2})-ih*9/32");
+        expr = format!("if(lt(t,{t1:.2}),{interp},{expr})");
+    }
+    expr
 }
 
 // ---------------------------------------------------------------------------

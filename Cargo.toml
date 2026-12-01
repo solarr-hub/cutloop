@@ -1,6 +1,6 @@
 [package]
 name = "cutloop"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 license = "MIT"
 description = "Blazing-fast, 100% Rust, local-first multi-channel AI Video Studio with Obsidian-compatible Taste Vault, Reference Short Cloning, and DPO/LoRA self-learning."
@@ -67,6 +67,10 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # Pure-Rust standards-compliant SVG QR code generator for instant mobile phone pairing
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+
+# Pure-Rust native WebSocket client for dedicated-profile Chrome CDP auto-scheduling
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
+futures-util = "0.3"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

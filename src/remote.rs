@@ -136,6 +136,7 @@ pub fn start_tunnel(mode: &str, token_override: Option<&str>) -> Result<Value, S
             let mut child = cmd.spawn().map_err(|e| format!("Failed starting cloudflared: {e}"))?;
 
             // Spawn background reader to capture the generated `https://*.trycloudflare.com` URL
+            // without ever writing the secret quick-tunnel URL to world-readable logs.
             if let Some(stderr) = child.stderr.take() {
                 std::thread::spawn(move || {
                     let reader = BufReader::new(stderr);
@@ -145,9 +146,10 @@ pub fn start_tunnel(mode: &str, token_override: Option<&str>) -> Result<Value, S
                             let url = rest.split_whitespace().next().unwrap_or("").trim_end_matches(['|', ',', ')']).to_string();
                             if url.contains("trycloudflare.com") {
                                 if let Ok(mut g) = TUNNEL.lock() {
-                                    g.public_url = Some(url.clone());
+                                    g.public_url = Some(url);
                                 }
-                                crate::events::publish("remote", json!({"running": true, "public_url": url}));
+                                tracing::info!("Cloudflare quick tunnel is online (URL available in authenticated Studio UI)");
+                                crate::events::publish("remote", json!({"running": true, "ready": true}));
                             }
                         }
                     }

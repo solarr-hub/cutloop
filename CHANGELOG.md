@@ -2,6 +2,20 @@
 
 All notable changes to **CutLoop** are documented in this file.
 
+## [1.1.0] - 2026-12-01
+
+### Added
+- **Pure-Rust Durable Workflow Engine (`src/workflows.rs`, schema `v5`):**
+  - SQLite-checkpointed pipeline (`HookGate → TitleTagAgent → SafeZoneCheck → DedupeCheck → SchedulePost → MetricsSync24h`) that resumes cleanly after crashes, reboots, or auto-updates without double-posting.
+  - Per-account sliding-window rate limiter (20 min min spacing + ±7 min jitter + daily cap) and SHA-256 `published_hashes` deduplication guard.
+- **Multi-Driver Auto-Scheduler (`src/browser_publisher.rs`):**
+  - **Driver 1 (Dedicated Chrome/Edge CDP):** Isolated profile (`data/chrome-profile/`), 1-click **"Open Studio Browser to Log In"** for YouTube Studio, Meta Business Suite/IG Reels, and TikTok Studio Web, headed-minimized `kill_on_drop(true)` execution, resilient ARIA/DOM selectors, diagnostic PNG screenshot on login/2FA walls, and safe `--dry-run` mode.
+  - **Driver 2 (Zernio API)**, **Driver 3 (Direct Official APIs)** (YouTube native `status.publishAt`, IG Reels single-use revocable `/public/once/{token}` URL over active tunnel, TikTok `SELF_ONLY` safe draft notice), and **Driver 4 (Mobile PWA 1-Tap Ready-to-Post Export Pack)** with automatic fallback routing.
+- **Next-10 Power Features (`src/nextgen.rs`):**
+  - Multi-Language Auto-Dubbing (Spanish, Portuguese, French, Hindi, German, Japanese), Live Stream Clipper Monitor (hype spike detection), Competitor Outlier Radar (3×–10× views multiplier), Pure-Rust Beat/BPM Onset Detector & Kinetic Motion Callouts, Per-Channel AI Voice & Avatar Studio, Automated Comment Reply Agent, Cross-Channel 64-bit Perceptual Video Fingerprint Deduplication, One-Click Model Benchmarking Arena (`tok/s` + JSON validity), Smart Sponsor/Affiliate/CTA Rotator (never repeats twice in a row), and One-Tap Mobile Voice Critique.
+- **Part A Deep Hardening:**
+  - Server-side SQLite `session_epoch` revocation (immediately invalidating all active remote/phone cookies), real piecewise-linear time-varying motion-tracked 9:16 crop trajectory, persistent `clip_ratings` + `critic_sft.jsonl`, automatic `h264_nvenc` → `libx264` fallback on NVENC session limits/legacy GPUs, Pascal `sm_61` (`Tesla P40`) routing hints, and redacted quick-tunnel logging.
+
 ## [1.0.0] - 2026-12-01
 
 ### Added

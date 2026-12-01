@@ -67,6 +67,7 @@ async fn main() {
     ensure_runtime_dirs();
     db::init();
     agents::ensure_agent_vault();
+    cutloop::workflows::ensure_default_workflow();
 
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
@@ -237,10 +238,11 @@ async fn main() {
         });
     }
 
-    // Ctrl+C / SIGTERM → graceful shutdown (in-flight HTTP finishes, workers stop pulling).
+    // Ctrl+C / SIGTERM → graceful shutdown (in-flight HTTP finishes, workers & tunnels stop cleanly).
     tokio::spawn(async {
         shutdown_signal().await;
         tracing::info!("shutdown signal received — stopping gracefully");
+        cutloop::remote::stop_tunnel();
         updater::trigger_shutdown();
     });
 

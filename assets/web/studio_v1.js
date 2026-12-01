@@ -28,6 +28,7 @@
   // Wire new v1.0 tabs cleanly alongside existing tabs
   const EXTRA_TITLES = {
     agents: "Agent Teams, Skills & Content Tools",
+    automations: "Durable Workflows, Chrome Scheduler & Power Tools",
     social: "Unlimited Auto-Post & Max Stat Tracking",
     remote: "Remote Phone Access, Cloud Sync & Packs",
   };
@@ -38,6 +39,7 @@
         const pt = $("pageTitle");
         if (pt) pt.textContent = EXTRA_TITLES[tab];
         if (tab === "agents") loadAgentsTab();
+        if (tab === "automations") loadAutomationsTab();
         if (tab === "social") loadSocialTab();
         if (tab === "remote") loadRemoteTab();
       }
@@ -644,6 +646,136 @@
     if (!confirm("Stop the CutLoop background server cleanly?")) return;
     await api("/api/system/shutdown", { method: "POST" });
     showToast("CutLoop stopped cleanly.");
+  });
+
+  // -------------------------------------------------------------------------
+  // 6. Phase 8 Durable Workflows, Chrome CDP Scheduler & Next-10 Power Tools
+  // -------------------------------------------------------------------------
+  async function loadAutomationsTab() {
+    try {
+      const [wf, clips] = await Promise.all([api("/api/workflows"), api("/api/clips")]);
+      if ($("wfChromeBadge")) {
+        $("wfChromeBadge").textContent = wf.chrome_available ? "✓ Chrome/Edge Ready" : "○ Chrome Not Found";
+        $("wfChromeBadge").className = `tag ${wf.chrome_available ? "tag-green" : ""}`;
+      }
+      if ($("wfDefSelect")) {
+        $("wfDefSelect").innerHTML = (wf.definitions || []).map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("");
+      }
+      if ($("wfClipSelect")) {
+        $("wfClipSelect").innerHTML = (clips.clips || []).map((c) => `<option value="${esc(c.id)}">${esc(c.title)} (${esc(c.id)})</option>`).join("") || `<option value="">Import or run Demo clip first</option>`;
+      }
+      $("wfRunsList").innerHTML = (wf.runs || [])
+        .map((r) => `
+          <div class="item">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <strong>${esc(r.clip_id)} · ${esc(r.workflow_id)}</strong>
+              <span class="tag ${r.status === "done" ? "tag-green" : r.status === "failed" ? "tag-red" : "tag-sky"}">${esc(r.status)}</span>
+            </div>
+            <div class="sub mono" style="margin-top:4px;">${(r.steps || []).map((s) => `${s.status === "done" ? "✓" : "✕"} ${s.step_kind}`).join(" → ")}</div>
+            ${r.last_error ? `<div class="sub" style="color:#fca5a5;">${esc(r.last_error)}</div>` : ""}
+          </div>
+        `)
+        .join("") || `<div class="sub">No workflow runs yet — select a clip and click Dry-Run or Run Live Pipeline!</div>`;
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  $("btnOpenLoginBrowser")?.addEventListener("click", async () => {
+    try {
+      const r = await api("/api/browser/login", { method: "POST", body: JSON.stringify({ platform: "all" }) });
+      showToast("Opened dedicated Studio Browser — log into YT/IG/TikTok once, then close it!");
+      $("powerToolOut").textContent = JSON.stringify(r, null, 2);
+    } catch (e) { showToast(e.message); }
+  });
+
+  async function runSelectedWorkflow(dryRun) {
+    const cid = $("wfClipSelect")?.value;
+    const wfid = $("wfDefSelect")?.value || "default-shorts-pipeline";
+    if (!cid) return showToast("Select a clip first");
+    $("powerToolOut").textContent = dryRun ? "Running safe workflow dry-run..." : "Running durable checkpointed workflow...";
+    try {
+      const r = await api("/api/workflows/run", { method: "POST", body: JSON.stringify({ workflow_id: wfid, clip_id: cid, dry_run: dryRun }) });
+      $("powerToolOut").textContent = JSON.stringify(r, null, 2);
+      showToast(dryRun ? "Workflow dry-run complete!" : "Workflow completed cleanly!");
+      loadAutomationsTab();
+    } catch (e) {
+      $("powerToolOut").textContent = e.message;
+      showToast(e.message);
+    }
+  }
+  $("btnRunWfDry")?.addEventListener("click", () => runSelectedWorkflow(true));
+  $("btnRunWfLive")?.addEventListener("click", () => runSelectedWorkflow(false));
+
+  $("btnMobilePack")?.addEventListener("click", async () => {
+    const cid = $("wfClipSelect")?.value;
+    if (!cid) return showToast("Select a clip first");
+    const r = await api(`/api/publish/${encodeURIComponent(cid)}/mobile-pack?platform=youtube_shorts`);
+    if (navigator.clipboard && r.copy_text) {
+      navigator.clipboard.writeText(r.copy_text).catch(() => {});
+    }
+    $("powerToolOut").textContent = JSON.stringify(r, null, 2);
+    showToast("Mobile Ready-to-Post Pack generated & caption copied!");
+  });
+
+  $("btnDubClip")?.addEventListener("click", async () => {
+    const cid = $("wfClipSelect")?.value;
+    if (!cid) return showToast("Select a clip first");
+    $("powerToolOut").textContent = "Translating & auto-dubbing Short...";
+    const r = await api(`/api/clips/${encodeURIComponent(cid)}/dub`, { method: "POST", body: JSON.stringify({ lang: $("dubLang").value }) });
+    $("powerToolOut").textContent = JSON.stringify(r, null, 2);
+    showToast(`Auto-dubbed into ${r.language}!`);
+  });
+
+  $("btnBeatDetect")?.addEventListener("click", async () => {
+    const cid = $("wfClipSelect")?.value;
+    if (!cid) return showToast("Select a clip first");
+    const r = await api(`/api/clips/${encodeURIComponent(cid)}/beats`);
+    $("powerToolOut").textContent = JSON.stringify(r, null, 2);
+    showToast(`Detected ${r.bpm} BPM (${r.beat_count || 0} beat onsets)`);
+  });
+
+  $("btnDedupeClip")?.addEventListener("click", async () => {
+    const cid = $("wfClipSelect")?.value;
+    if (!cid) return showToast("Select a clip first");
+    const r = await api(`/api/clips/${encodeURIComponent(cid)}/dedupe`);
+    $("powerToolOut").textContent = JSON.stringify(r, null, 2);
+    showToast(r.duplicate ? "Near-duplicate found across channels!" : "Unique visual fingerprint — safe to post!");
+  });
+
+  $("btnRunArena")?.addEventListener("click", async () => {
+    $("powerToolOut").textContent = "Benchmarking active local/cloud model (tok/s + JSON validity + CTR score)...";
+    const prov = await api("/api/providers");
+    const r = await api("/api/benchmark/run", {
+      method: "POST",
+      body: JSON.stringify({ models: [{ model: prov.editor_model, base_url: prov.editor_base_url, api_key: "" }] }),
+    });
+    $("powerToolOut").textContent = JSON.stringify(r, null, 2);
+    showToast("Model Arena benchmark complete!");
+  });
+
+  $("addCtaForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const ch = $("impChannel")?.value || "general";
+    const r = await api("/api/ctas", { method: "POST", body: JSON.stringify({ channel_slug: ch, kind: "cta", text: $("ctaText").value }) });
+    $("ctaText").value = "";
+    $("powerToolOut").textContent = JSON.stringify(r, null, 2);
+    showToast("Added CTA to smart rotator!");
+  });
+
+  $("btnPickCta")?.addEventListener("click", async () => {
+    const ch = $("impChannel")?.value || "general";
+    const r = await api(`/api/ctas/next/${encodeURIComponent(ch)}`, { method: "POST" });
+    $("powerToolOut").textContent = JSON.stringify(r, null, 2);
+    showToast(r.ok ? "Rotated least-recently-used CTA!" : r.message);
+  });
+
+  $("commentAgentForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const ch = $("impChannel")?.value || "general";
+    const r = await api("/api/comments/draft", { method: "POST", body: JSON.stringify({ channel_slug: ch, comments: [$("commSample").value] }) });
+    $("powerToolOut").textContent = JSON.stringify(r, null, 2);
+    showToast("Drafted witty reply + next Short ideas!");
   });
 
   // Extra quick presets for Tesla P40 (llama.cpp) and OpenRouter (No GPU)

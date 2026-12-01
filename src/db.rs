@@ -53,7 +53,7 @@ fn short_id() -> String {
 type Migration = fn(&Connection) -> rusqlite::Result<()>;
 
 /// Ordered schema migrations. Index + 1 == schema version. Never edit a shipped migration.
-const MIGRATIONS: &[Migration] = &[m1_base_schema, m2_jobs_versions_indexes, m3_vods_publishing, m4_v1_agents_social_studio];
+const MIGRATIONS: &[Migration] = &[m1_base_schema, m2_jobs_versions_indexes, m3_vods_publishing, m4_v1_agents_social_studio, m5_workflows_browser_v11];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -272,6 +272,162 @@ fn m4_v1_agents_social_studio(c: &Connection) -> rusqlite::Result<()> {
              ref_id,
              title,
              body
+         );",
+    )
+}
+
+fn m5_workflows_browser_v11(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS studio_meta (
+             key TEXT PRIMARY KEY,
+             value TEXT NOT NULL
+         );
+         INSERT OR IGNORE INTO studio_meta (key, value) VALUES ('session_epoch', '1');
+
+         CREATE TABLE IF NOT EXISTS one_time_tokens (
+             token TEXT PRIMARY KEY,
+             file_path TEXT NOT NULL,
+             expires_at REAL NOT NULL,
+             used INTEGER NOT NULL DEFAULT 0
+         );
+
+         CREATE TABLE IF NOT EXISTS clip_ratings (
+             id TEXT PRIMARY KEY,
+             clip_id TEXT NOT NULL,
+             channel_slug TEXT NOT NULL,
+             version INTEGER NOT NULL DEFAULT 1,
+             overall_score REAL NOT NULL,
+             grade TEXT NOT NULL,
+             dimensions_json TEXT NOT NULL DEFAULT '{}',
+             created_at REAL NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_ratings_clip ON clip_ratings(clip_id, created_at);
+
+         CREATE TABLE IF NOT EXISTS workflow_definitions (
+             id TEXT PRIMARY KEY,
+             name TEXT NOT NULL,
+             channel_slug TEXT NOT NULL DEFAULT '',
+             trigger_kind TEXT NOT NULL DEFAULT 'ClipApproved',
+             cron_expr TEXT NOT NULL DEFAULT '',
+             steps_json TEXT NOT NULL DEFAULT '[]',
+             driver_chain_json TEXT NOT NULL DEFAULT '[\"chrome_cdp\",\"zernio\",\"official_api\",\"mobile_pack\"]',
+             enabled INTEGER NOT NULL DEFAULT 1,
+             created_at REAL NOT NULL,
+             updated_at REAL NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS workflow_runs (
+             id TEXT PRIMARY KEY,
+             workflow_id TEXT NOT NULL,
+             clip_id TEXT NOT NULL DEFAULT '',
+             channel_slug TEXT NOT NULL DEFAULT '',
+             status TEXT NOT NULL DEFAULT 'running',
+             current_step_idx INTEGER NOT NULL DEFAULT 0,
+             context_json TEXT NOT NULL DEFAULT '{}',
+             last_error TEXT NOT NULL DEFAULT '',
+             created_at REAL NOT NULL,
+             updated_at REAL NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_wfrun_status ON workflow_runs(status, updated_at);
+
+         CREATE TABLE IF NOT EXISTS workflow_steps (
+             id TEXT PRIMARY KEY,
+             run_id TEXT NOT NULL,
+             step_idx INTEGER NOT NULL,
+             step_kind TEXT NOT NULL,
+             status TEXT NOT NULL DEFAULT 'pending',
+             input_json TEXT NOT NULL DEFAULT '{}',
+             output_json TEXT NOT NULL DEFAULT '{}',
+             error TEXT NOT NULL DEFAULT '',
+             started_at REAL NOT NULL DEFAULT 0,
+             finished_at REAL NOT NULL DEFAULT 0
+         );
+         CREATE INDEX IF NOT EXISTS idx_wfsteps_run ON workflow_steps(run_id, step_idx);
+
+         CREATE TABLE IF NOT EXISTS account_rate_limits (
+             account_id TEXT PRIMARY KEY,
+             min_spacing_sec INTEGER NOT NULL DEFAULT 1200,
+             jitter_sec INTEGER NOT NULL DEFAULT 420,
+             daily_cap INTEGER NOT NULL DEFAULT 6,
+             posts_today INTEGER NOT NULL DEFAULT 0,
+             day_key TEXT NOT NULL DEFAULT '',
+             next_allowed_at REAL NOT NULL DEFAULT 0,
+             consecutive_cdp_failures INTEGER NOT NULL DEFAULT 0,
+             paused_reason TEXT NOT NULL DEFAULT ''
+         );
+
+         CREATE TABLE IF NOT EXISTS published_hashes (
+             content_hash TEXT NOT NULL,
+             account_id TEXT NOT NULL,
+             clip_id TEXT NOT NULL,
+             platform TEXT NOT NULL,
+             published_at REAL NOT NULL,
+             PRIMARY KEY (content_hash, account_id)
+         );
+
+         CREATE TABLE IF NOT EXISTS clip_fingerprints (
+             clip_id TEXT PRIMARY KEY,
+             channel_slug TEXT NOT NULL,
+             phash_hex TEXT NOT NULL,
+             audio_hash TEXT NOT NULL DEFAULT '',
+             created_at REAL NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS cta_library (
+             id TEXT PRIMARY KEY,
+             channel_slug TEXT NOT NULL,
+             kind TEXT NOT NULL DEFAULT 'cta',
+             text TEXT NOT NULL,
+             url TEXT NOT NULL DEFAULT '',
+             affiliate_code TEXT NOT NULL DEFAULT '',
+             last_used_at REAL NOT NULL DEFAULT 0,
+             uses INTEGER NOT NULL DEFAULT 0,
+             revenue_est REAL NOT NULL DEFAULT 0,
+             enabled INTEGER NOT NULL DEFAULT 1
+         );
+
+         CREATE TABLE IF NOT EXISTS competitors (
+             id TEXT PRIMARY KEY,
+             channel_slug TEXT NOT NULL,
+             handle TEXT NOT NULL,
+             platform TEXT NOT NULL DEFAULT 'youtube_shorts',
+             avg_views INTEGER NOT NULL DEFAULT 0,
+             outlier_threshold REAL NOT NULL DEFAULT 3.0,
+             last_scanned_at REAL NOT NULL DEFAULT 0,
+             notes_json TEXT NOT NULL DEFAULT '{}'
+         );
+
+         CREATE TABLE IF NOT EXISTS voice_avatars (
+             id TEXT PRIMARY KEY,
+             channel_slug TEXT NOT NULL,
+             name TEXT NOT NULL,
+             voice_id TEXT NOT NULL DEFAULT 'af_heart',
+             tts_provider TEXT NOT NULL DEFAULT 'kokoro',
+             avatar_path TEXT NOT NULL DEFAULT '',
+             style_prompt TEXT NOT NULL DEFAULT '',
+             created_at REAL NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS model_benchmarks (
+             id TEXT PRIMARY KEY,
+             model TEXT NOT NULL,
+             base_url TEXT NOT NULL,
+             tok_per_sec REAL NOT NULL DEFAULT 0,
+             json_valid_pct REAL NOT NULL DEFAULT 0,
+             avg_6d_score REAL NOT NULL DEFAULT 0,
+             latency_ms REAL NOT NULL DEFAULT 0,
+             created_at REAL NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS stream_monitors (
+             id TEXT PRIMARY KEY,
+             channel_slug TEXT NOT NULL,
+             platform TEXT NOT NULL DEFAULT 'twitch',
+             stream_url TEXT NOT NULL,
+             chat_threshold INTEGER NOT NULL DEFAULT 15,
+             status TEXT NOT NULL DEFAULT 'idle',
+             last_clip_at REAL NOT NULL DEFAULT 0,
+             created_at REAL NOT NULL
          );",
     )
 }
@@ -1393,6 +1549,479 @@ pub fn list_remote_workers() -> Vec<Value> {
                     "capabilities": pj(&r.get::<_, String>(2)?),
                     "last_seen_at": last,
                     "status": live
+                }))
+            })
+            .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Phase 8 & v1.1 Helpers: Session Epoch, One-Time Tokens, Ratings, Workflows, Rate Limits, Next-10
+// ---------------------------------------------------------------------------
+
+pub fn get_session_epoch() -> u64 {
+    conn()
+        .query_row("SELECT value FROM studio_meta WHERE key='session_epoch'", [], |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(1)
+}
+
+pub fn bump_session_epoch() -> u64 {
+    let next = get_session_epoch().saturating_add(1);
+    let _ = conn().execute(
+        "INSERT INTO studio_meta (key,value) VALUES ('session_epoch', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![next.to_string()],
+    );
+    next
+}
+
+pub fn mint_one_time_token(file_path: &str, ttl_sec: f64) -> String {
+    let tok = format!("{}{}", short_id(), short_id());
+    let exp = now_f64() + ttl_sec.max(60.0);
+    let _ = conn().execute(
+        "INSERT INTO one_time_tokens (token,file_path,expires_at,used) VALUES (?1,?2,?3,0)",
+        params![tok, file_path, exp],
+    );
+    tok
+}
+
+pub fn consume_one_time_token(token: &str) -> Option<String> {
+    let c = conn();
+    let now = now_f64();
+    let row: Option<(String, f64, i64)> = c
+        .query_row("SELECT file_path,expires_at,used FROM one_time_tokens WHERE token=?1", params![token], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()
+        .ok()
+        .flatten();
+    match row {
+        Some((path, exp, used)) if used == 0 && exp > now => Some(path),
+        _ => None,
+    }
+}
+
+pub fn revoke_one_time_token(token: &str) {
+    let _ = conn().execute("UPDATE one_time_tokens SET used=1 WHERE token=?1", params![token]);
+}
+
+pub fn save_clip_rating(clip_id: &str, channel_slug: &str, version: i64, overall_score: f64, grade: &str, dims: &Value) {
+    let id = short_id();
+    let now = now_f64();
+    let _ = conn().execute(
+        "INSERT INTO clip_ratings (id,clip_id,channel_slug,version,overall_score,grade,dimensions_json,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![id, clip_id, channel_slug, version, overall_score, grade, dims.to_string(), now],
+    );
+}
+
+pub fn list_clip_ratings(clip_id: &str) -> Vec<Value> {
+    let c = conn();
+    c.prepare("SELECT id,version,overall_score,grade,dimensions_json,created_at FROM clip_ratings WHERE clip_id=?1 ORDER BY created_at DESC LIMIT 20")
+        .and_then(|mut s| {
+            s.query_map(params![clip_id], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "version": r.get::<_, i64>(1)?,
+                    "overall_score": r.get::<_, f64>(2)?,
+                    "grade": r.get::<_, String>(3)?,
+                    "dimensions": pj(&r.get::<_, String>(4)?),
+                    "created_at": r.get::<_, f64>(5)?
+                }))
+            })
+            .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default()
+}
+
+pub fn check_and_record_published_hash(content_hash: &str, account_id: &str, clip_id: &str, platform: &str, record: bool) -> bool {
+    let c = conn();
+    let exists: bool = c
+        .query_row(
+            "SELECT 1 FROM published_hashes WHERE content_hash=?1 AND account_id=?2",
+            params![content_hash, account_id],
+            |_| Ok(true),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    if exists {
+        return true;
+    }
+    if record {
+        let _ = c.execute(
+            "INSERT OR IGNORE INTO published_hashes (content_hash,account_id,clip_id,platform,published_at) VALUES (?1,?2,?3,?4,?5)",
+            params![content_hash, account_id, clip_id, platform, now_f64()],
+        );
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn save_workflow_def(id: &str, name: &str, channel_slug: &str, trigger_kind: &str, cron_expr: &str, steps: &Value, drivers: &Value, enabled: bool) -> Result<Value, String> {
+    let c = conn();
+    let now = now_f64();
+    let id = if id.is_empty() { short_id() } else { id.to_string() };
+    c.execute(
+        "INSERT INTO workflow_definitions (id,name,channel_slug,trigger_kind,cron_expr,steps_json,driver_chain_json,enabled,created_at,updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)
+         ON CONFLICT(id) DO UPDATE SET name=excluded.name, channel_slug=excluded.channel_slug, trigger_kind=excluded.trigger_kind,
+           cron_expr=excluded.cron_expr, steps_json=excluded.steps_json, driver_chain_json=excluded.driver_chain_json, enabled=excluded.enabled, updated_at=excluded.updated_at",
+        params![id, name, channel_slug, trigger_kind, cron_expr, steps.to_string(), drivers.to_string(), i64::from(enabled), now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(json!({"id": id, "name": name, "channel_slug": channel_slug, "trigger_kind": trigger_kind, "cron_expr": cron_expr, "steps": steps, "driver_chain": drivers, "enabled": enabled}))
+}
+
+pub fn list_workflow_defs() -> Vec<Value> {
+    let c = conn();
+    c.prepare("SELECT id,name,channel_slug,trigger_kind,cron_expr,steps_json,driver_chain_json,enabled,created_at,updated_at FROM workflow_definitions ORDER BY created_at DESC")
+        .and_then(|mut s| {
+            s.query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "channel_slug": r.get::<_, String>(2)?,
+                    "trigger_kind": r.get::<_, String>(3)?,
+                    "cron_expr": r.get::<_, String>(4)?,
+                    "steps": pj(&r.get::<_, String>(5)?),
+                    "driver_chain": pj(&r.get::<_, String>(6)?),
+                    "enabled": r.get::<_, i64>(7)? != 0,
+                    "created_at": r.get::<_, f64>(8)?,
+                    "updated_at": r.get::<_, f64>(9)?
+                }))
+            })
+            .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default()
+}
+
+pub fn create_workflow_run(workflow_id: &str, clip_id: &str, channel_slug: &str, context: &Value) -> Result<String, String> {
+    let id = short_id();
+    let now = now_f64();
+    conn()
+        .execute(
+            "INSERT INTO workflow_runs (id,workflow_id,clip_id,channel_slug,status,current_step_idx,context_json,last_error,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,'running',0,?5,'',?6,?6)",
+            params![id, workflow_id, clip_id, channel_slug, context.to_string(), now],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+pub fn update_workflow_run(run_id: &str, status: &str, step_idx: i64, context: &Value, last_error: &str) {
+    let _ = conn().execute(
+        "UPDATE workflow_runs SET status=?2, current_step_idx=?3, context_json=?4, last_error=?5, updated_at=?6 WHERE id=?1",
+        params![run_id, status, step_idx, context.to_string(), last_error, now_f64()],
+    );
+}
+
+pub fn log_workflow_step(run_id: &str, step_idx: i64, step_kind: &str, status: &str, input: &Value, output: &Value, error: &str) {
+    let now = now_f64();
+    let id = format!("{run_id}_{step_idx}");
+    let _ = conn().execute(
+        "INSERT INTO workflow_steps (id,run_id,step_idx,step_kind,status,input_json,output_json,error,started_at,finished_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)
+         ON CONFLICT(id) DO UPDATE SET status=excluded.status, output_json=excluded.output_json, error=excluded.error, finished_at=excluded.finished_at",
+        params![id, run_id, step_idx, step_kind, status, input.to_string(), output.to_string(), error, now],
+    );
+}
+
+pub fn list_workflow_runs(limit: usize) -> Vec<Value> {
+    let c = conn();
+    let runs: Vec<Value> = c
+        .prepare("SELECT id,workflow_id,clip_id,channel_slug,status,current_step_idx,context_json,last_error,created_at,updated_at FROM workflow_runs ORDER BY updated_at DESC LIMIT ?1")
+        .and_then(|mut s| {
+            s.query_map(params![limit as i64], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "workflow_id": r.get::<_, String>(1)?,
+                    "clip_id": r.get::<_, String>(2)?,
+                    "channel_slug": r.get::<_, String>(3)?,
+                    "status": r.get::<_, String>(4)?,
+                    "current_step_idx": r.get::<_, i64>(5)?,
+                    "context": pj(&r.get::<_, String>(6)?),
+                    "last_error": r.get::<_, String>(7)?,
+                    "created_at": r.get::<_, f64>(8)?,
+                    "updated_at": r.get::<_, f64>(9)?
+                }))
+            })
+            .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(runs.len());
+    for mut run in runs {
+        let rid = run["id"].as_str().unwrap_or("").to_string();
+        let steps: Vec<Value> = c
+            .prepare("SELECT step_idx,step_kind,status,output_json,error,finished_at FROM workflow_steps WHERE run_id=?1 ORDER BY step_idx ASC")
+            .and_then(|mut s| {
+                s.query_map(params![rid], |r| {
+                    Ok(json!({
+                        "step_idx": r.get::<_, i64>(0)?,
+                        "step_kind": r.get::<_, String>(1)?,
+                        "status": r.get::<_, String>(2)?,
+                        "output": pj(&r.get::<_, String>(3)?),
+                        "error": r.get::<_, String>(4)?,
+                        "finished_at": r.get::<_, f64>(5)?
+                    }))
+                })
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        run["steps"] = json!(steps);
+        out.push(run);
+    }
+    out
+}
+
+pub fn get_or_init_rate_limit(account_id: &str) -> Value {
+    let c = conn();
+    let _ = c.execute("INSERT OR IGNORE INTO account_rate_limits (account_id) VALUES (?1)", params![account_id]);
+    c.query_row(
+        "SELECT account_id,min_spacing_sec,jitter_sec,daily_cap,posts_today,day_key,next_allowed_at,consecutive_cdp_failures,paused_reason FROM account_rate_limits WHERE account_id=?1",
+        params![account_id],
+        |r| {
+            Ok(json!({
+                "account_id": r.get::<_, String>(0)?,
+                "min_spacing_sec": r.get::<_, i64>(1)?,
+                "jitter_sec": r.get::<_, i64>(2)?,
+                "daily_cap": r.get::<_, i64>(3)?,
+                "posts_today": r.get::<_, i64>(4)?,
+                "day_key": r.get::<_, String>(5)?,
+                "next_allowed_at": r.get::<_, f64>(6)?,
+                "consecutive_cdp_failures": r.get::<_, i64>(7)?,
+                "paused_reason": r.get::<_, String>(8)?
+            }))
+        },
+    )
+    .unwrap_or_else(|_| json!({"account_id": account_id, "min_spacing_sec": 1200, "jitter_sec": 420, "daily_cap": 6}))
+}
+
+pub fn update_rate_limit_after_post(account_id: &str, day_key: &str, next_allowed_at: f64) {
+    let c = conn();
+    let _ = c.execute("INSERT OR IGNORE INTO account_rate_limits (account_id) VALUES (?1)", params![account_id]);
+    let _ = c.execute(
+        "UPDATE account_rate_limits SET posts_today = CASE WHEN day_key=?2 THEN posts_today + 1 ELSE 1 END, day_key=?2, next_allowed_at=?3, consecutive_cdp_failures=0, paused_reason='' WHERE account_id=?1",
+        params![account_id, day_key, next_allowed_at],
+    );
+}
+
+pub fn record_cdp_failure(account_id: &str, reason: &str, pause: bool) -> i64 {
+    let c = conn();
+    let _ = c.execute("INSERT OR IGNORE INTO account_rate_limits (account_id) VALUES (?1)", params![account_id]);
+    let pause_msg = if pause { reason } else { "" };
+    let _ = c.execute(
+        "UPDATE account_rate_limits SET consecutive_cdp_failures = consecutive_cdp_failures + 1, paused_reason = CASE WHEN ?2 != '' THEN ?2 ELSE paused_reason END WHERE account_id=?1",
+        params![account_id, pause_msg],
+    );
+    c.query_row("SELECT consecutive_cdp_failures FROM account_rate_limits WHERE account_id=?1", params![account_id], |r| r.get(0))
+        .unwrap_or(1)
+}
+
+pub fn unpause_account_cdp(account_id: &str) {
+    let _ = conn().execute(
+        "UPDATE account_rate_limits SET consecutive_cdp_failures=0, paused_reason='' WHERE account_id=?1",
+        params![account_id],
+    );
+}
+
+pub fn save_clip_fingerprint(clip_id: &str, channel_slug: &str, phash_hex: &str, audio_hash: &str) {
+    let _ = conn().execute(
+        "INSERT OR REPLACE INTO clip_fingerprints (clip_id,channel_slug,phash_hex,audio_hash,created_at) VALUES (?1,?2,?3,?4,?5)",
+        params![clip_id, channel_slug, phash_hex, audio_hash, now_f64()],
+    );
+}
+
+pub fn list_clip_fingerprints() -> Vec<(String, String, String, String)> {
+    conn()
+        .prepare("SELECT clip_id,channel_slug,phash_hex,audio_hash FROM clip_fingerprints")
+        .and_then(|mut s| {
+            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_cta(id: &str, channel_slug: &str, kind: &str, text: &str, url: &str, affiliate_code: &str, revenue_est: f64, enabled: bool) -> Result<Value, String> {
+    let id = if id.is_empty() { short_id() } else { id.to_string() };
+    conn()
+        .execute(
+            "INSERT INTO cta_library (id,channel_slug,kind,text,url,affiliate_code,revenue_est,enabled) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, text=excluded.text, url=excluded.url, affiliate_code=excluded.affiliate_code, revenue_est=excluded.revenue_est, enabled=excluded.enabled",
+            params![id, channel_slug, kind, text, url, affiliate_code, revenue_est, i64::from(enabled)],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(json!({"id": id, "channel_slug": channel_slug, "kind": kind, "text": text, "url": url, "affiliate_code": affiliate_code, "revenue_est": revenue_est, "enabled": enabled}))
+}
+
+pub fn list_ctas(channel_slug: Option<&str>) -> Vec<Value> {
+    let c = conn();
+    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "channel_slug": r.get::<_, String>(1)?,
+            "kind": r.get::<_, String>(2)?,
+            "text": r.get::<_, String>(3)?,
+            "url": r.get::<_, String>(4)?,
+            "affiliate_code": r.get::<_, String>(5)?,
+            "last_used_at": r.get::<_, f64>(6)?,
+            "uses": r.get::<_, i64>(7)?,
+            "revenue_est": r.get::<_, f64>(8)?,
+            "enabled": r.get::<_, i64>(9)? != 0
+        }))
+    };
+    match channel_slug {
+        Some(ch) if !ch.is_empty() => c
+            .prepare("SELECT id,channel_slug,kind,text,url,affiliate_code,last_used_at,uses,revenue_est,enabled FROM cta_library WHERE channel_slug=?1 ORDER BY last_used_at ASC")
+            .and_then(|mut s| s.query_map(params![ch], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+        _ => c
+            .prepare("SELECT id,channel_slug,kind,text,url,affiliate_code,last_used_at,uses,revenue_est,enabled FROM cta_library ORDER BY last_used_at ASC")
+            .and_then(|mut s| s.query_map([], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+    }
+}
+
+pub fn mark_cta_used(id: &str) {
+    let _ = conn().execute("UPDATE cta_library SET uses = uses + 1, last_used_at = ?2 WHERE id=?1", params![id, now_f64()]);
+}
+
+pub fn upsert_competitor(channel_slug: &str, handle: &str, platform: &str, avg_views: i64, threshold: f64, notes: &Value) -> Result<Value, String> {
+    let id = short_id();
+    let now = now_f64();
+    conn()
+        .execute(
+            "INSERT INTO competitors (id,channel_slug,handle,platform,avg_views,outlier_threshold,last_scanned_at,notes_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![id, channel_slug, handle, platform, avg_views, threshold, now, notes.to_string()],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(json!({"id": id, "channel_slug": channel_slug, "handle": handle, "platform": platform, "avg_views": avg_views, "outlier_threshold": threshold, "notes": notes}))
+}
+
+pub fn list_competitors(channel_slug: Option<&str>) -> Vec<Value> {
+    let c = conn();
+    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "channel_slug": r.get::<_, String>(1)?,
+            "handle": r.get::<_, String>(2)?,
+            "platform": r.get::<_, String>(3)?,
+            "avg_views": r.get::<_, i64>(4)?,
+            "outlier_threshold": r.get::<_, f64>(5)?,
+            "last_scanned_at": r.get::<_, f64>(6)?,
+            "notes": pj(&r.get::<_, String>(7)?)
+        }))
+    };
+    match channel_slug {
+        Some(ch) if !ch.is_empty() => c
+            .prepare("SELECT id,channel_slug,handle,platform,avg_views,outlier_threshold,last_scanned_at,notes_json FROM competitors WHERE channel_slug=?1 ORDER BY last_scanned_at DESC")
+            .and_then(|mut s| s.query_map(params![ch], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+        _ => c
+            .prepare("SELECT id,channel_slug,handle,platform,avg_views,outlier_threshold,last_scanned_at,notes_json FROM competitors ORDER BY last_scanned_at DESC")
+            .and_then(|mut s| s.query_map([], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+    }
+}
+
+pub fn upsert_voice_avatar(channel_slug: &str, name: &str, voice_id: &str, tts_provider: &str, avatar_path: &str, style_prompt: &str) -> Result<Value, String> {
+    let id = short_id();
+    let now = now_f64();
+    conn()
+        .execute(
+            "INSERT INTO voice_avatars (id,channel_slug,name,voice_id,tts_provider,avatar_path,style_prompt,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![id, channel_slug, name, voice_id, tts_provider, avatar_path, style_prompt, now],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(json!({"id": id, "channel_slug": channel_slug, "name": name, "voice_id": voice_id, "tts_provider": tts_provider, "avatar_path": avatar_path, "style_prompt": style_prompt}))
+}
+
+pub fn list_voice_avatars(channel_slug: Option<&str>) -> Vec<Value> {
+    let c = conn();
+    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "channel_slug": r.get::<_, String>(1)?,
+            "name": r.get::<_, String>(2)?,
+            "voice_id": r.get::<_, String>(3)?,
+            "tts_provider": r.get::<_, String>(4)?,
+            "avatar_path": r.get::<_, String>(5)?,
+            "style_prompt": r.get::<_, String>(6)?,
+            "created_at": r.get::<_, f64>(7)?
+        }))
+    };
+    match channel_slug {
+        Some(ch) if !ch.is_empty() => c
+            .prepare("SELECT id,channel_slug,name,voice_id,tts_provider,avatar_path,style_prompt,created_at FROM voice_avatars WHERE channel_slug=?1 ORDER BY created_at DESC")
+            .and_then(|mut s| s.query_map(params![ch], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+        _ => c
+            .prepare("SELECT id,channel_slug,name,voice_id,tts_provider,avatar_path,style_prompt,created_at FROM voice_avatars ORDER BY created_at DESC")
+            .and_then(|mut s| s.query_map([], map).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default(),
+    }
+}
+
+pub fn save_model_benchmark(model: &str, base_url: &str, tok_per_sec: f64, json_valid_pct: f64, avg_6d_score: f64, latency_ms: f64) -> Value {
+    let id = short_id();
+    let now = now_f64();
+    let _ = conn().execute(
+        "INSERT INTO model_benchmarks (id,model,base_url,tok_per_sec,json_valid_pct,avg_6d_score,latency_ms,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![id, model, base_url, tok_per_sec, json_valid_pct, avg_6d_score, latency_ms, now],
+    );
+    json!({"id": id, "model": model, "base_url": base_url, "tok_per_sec": tok_per_sec, "json_valid_pct": json_valid_pct, "avg_6d_score": avg_6d_score, "latency_ms": latency_ms, "created_at": now})
+}
+
+pub fn list_model_benchmarks() -> Vec<Value> {
+    conn()
+        .prepare("SELECT id,model,base_url,tok_per_sec,json_valid_pct,avg_6d_score,latency_ms,created_at FROM model_benchmarks ORDER BY created_at DESC LIMIT 30")
+        .and_then(|mut s| {
+            s.query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "model": r.get::<_, String>(1)?,
+                    "base_url": r.get::<_, String>(2)?,
+                    "tok_per_sec": r.get::<_, f64>(3)?,
+                    "json_valid_pct": r.get::<_, f64>(4)?,
+                    "avg_6d_score": r.get::<_, f64>(5)?,
+                    "latency_ms": r.get::<_, f64>(6)?,
+                    "created_at": r.get::<_, f64>(7)?
+                }))
+            })
+            .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default()
+}
+
+pub fn upsert_stream_monitor(channel_slug: &str, platform: &str, stream_url: &str, chat_threshold: i64, status: &str) -> Result<Value, String> {
+    let id = short_id();
+    let now = now_f64();
+    conn()
+        .execute(
+            "INSERT INTO stream_monitors (id,channel_slug,platform,stream_url,chat_threshold,status,last_clip_at,created_at) VALUES (?1,?2,?3,?4,?5,?6,0,?7)",
+            params![id, channel_slug, platform, stream_url, chat_threshold.max(3), status, now],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(json!({"id": id, "channel_slug": channel_slug, "platform": platform, "stream_url": stream_url, "chat_threshold": chat_threshold, "status": status}))
+}
+
+pub fn list_stream_monitors() -> Vec<Value> {
+    conn()
+        .prepare("SELECT id,channel_slug,platform,stream_url,chat_threshold,status,last_clip_at,created_at FROM stream_monitors ORDER BY created_at DESC")
+        .and_then(|mut s| {
+            s.query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "channel_slug": r.get::<_, String>(1)?,
+                    "platform": r.get::<_, String>(2)?,
+                    "stream_url": r.get::<_, String>(3)?,
+                    "chat_threshold": r.get::<_, i64>(4)?,
+                    "status": r.get::<_, String>(5)?,
+                    "last_clip_at": r.get::<_, f64>(6)?,
+                    "created_at": r.get::<_, f64>(7)?
                 }))
             })
             .map(|rows| rows.flatten().collect())

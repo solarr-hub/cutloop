@@ -42,6 +42,7 @@
         <button class="nav-btn" data-tab="review">👁️ Clip Review <span id="bClips" class="badge">0</span></button>
         <button class="nav-btn" data-tab="vault">🧠 Taste Vault</button>
         <button class="nav-btn" data-tab="agents">🤖 Agent Teams</button>
+        <button class="nav-btn" data-tab="automations">⚡ Workflows &amp; Power</button>
         <button class="nav-btn" data-tab="social">📅 Auto-Post &amp; Stats</button>
         <button class="nav-btn" data-tab="training">🧬 DPO &amp; LoRA <span id="bDpo" class="badge">0</span></button>
         <button class="nav-btn" data-tab="remote">📱 Remote &amp; Cloud</button>
@@ -565,6 +566,60 @@
                 <input id="scInterval" class="input" type="number" min="15" value="1440" style="width:110px;" />
                 <button class="btn btn-primary btn-sm" type="submit">＋ Add Schedule</button>
               </form>
+            </div>
+          </div>
+        </section>
+
+        <!-- PHASE 8 AUTOMATIONS, CHROME CDP SCHEDULER & NEXT-10 POWER TOOLS -->
+        <section id="tab-automations" class="view hidden">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h3 class="card-title">⚡ Durable Workflow Engine &amp; Chrome Auto-Scheduler</h3>
+                <span id="wfChromeBadge" class="tag">Chrome --</span>
+              </div>
+              <p class="sub">SQLite-checkpointed pipeline (<code>HookGate → TitleTagAgent → SafeZone → Dedupe → SchedulePost → MetricsSync24h</code>) with automatic fallback: <strong>Chrome CDP → Zernio → Official API → Mobile Export Pack</strong>.</p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+                <button id="btnOpenLoginBrowser" class="btn btn-primary btn-sm" type="button">🌐 Open Studio Browser to Log In (YT / IG / TikTok)</button>
+                <button id="btnRunWfDry" class="btn btn-sm" type="button">🧪 Dry-Run Selected Clip</button>
+                <button id="btnRunWfLive" class="btn btn-purple btn-sm" type="button">🚀 Run Live Pipeline</button>
+                <button id="btnMobilePack" class="btn btn-sm" type="button">📱 1-Tap Mobile Export Pack</button>
+              </div>
+              <div class="form-row" style="margin-bottom:10px;">
+                <div><label class="fl">Target Clip</label><select id="wfClipSelect"></select></div>
+                <div><label class="fl">Workflow</label><select id="wfDefSelect"></select></div>
+              </div>
+              <div id="wfRunsList" class="list" style="max-height:240px;"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h3 class="card-title">🔥 Next-10 Power Tools (Dubbing · Beats · Arena · Voice Critique)</h3></div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+                <select id="dubLang" style="width:auto;">
+                  <option value="es">🇪🇸 Spanish</option>
+                  <option value="pt">🇧🇷 Portuguese</option>
+                  <option value="fr">🇫🇷 French</option>
+                  <option value="hi">🇮🇳 Hindi</option>
+                  <option value="de">🇩🇪 German</option>
+                  <option value="ja">🇯🇵 Japanese</option>
+                </select>
+                <button id="btnDubClip" class="btn btn-primary btn-sm" type="button">🌍 Auto-Dub Clip</button>
+                <button id="btnBeatDetect" class="btn btn-sm" type="button">🥁 Detect BPM / Beats</button>
+                <button id="btnDedupeClip" class="btn btn-sm" type="button">🧬 Cross-Channel pHash Check</button>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+                <button id="btnRunArena" class="btn btn-purple btn-sm" type="button">🏆 Benchmark Active Model (tok/s + JSON)</button>
+                <button id="btnPickCta" class="btn btn-sm" type="button">💰 Rotate Next Sponsor/CTA</button>
+              </div>
+              <form id="addCtaForm" style="display:flex;gap:8px;margin-bottom:10px;">
+                <input id="ctaText" class="input" placeholder="Add CTA / Sponsor line (never repeats twice in a row)" required />
+                <button class="btn btn-sm" type="submit">＋ Add CTA</button>
+              </form>
+              <form id="commentAgentForm" style="display:flex;gap:8px;margin-bottom:10px;">
+                <input id="commSample" class="input" placeholder="Paste viewer comment to draft witty reply + next Short idea" required />
+                <button class="btn btn-sm" type="submit">💬 Draft Reply</button>
+              </form>
+              <pre id="powerToolOut" class="prebox mono" style="max-height:220px;">Run any automation or Next-10 tool above to inspect results, Mobile Ready-to-Post copy, BPM beats, pHash dedupe, or Model Arena scores.</pre>
             </div>
           </div>
         </section>

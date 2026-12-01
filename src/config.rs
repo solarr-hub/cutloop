@@ -93,6 +93,12 @@ pub struct Settings {
     pub llamacpp_ctx_size: u32,
     pub llamacpp_max_tokens: u32,
     pub llamacpp_gpu_layers: i32,
+    // Phase 8: Durable Workflows, Chrome CDP Browser Auto-Scheduler & Zernio Fallback
+    pub zernio_api_key: String,
+    pub zernio_base_url: String,
+    pub publish_driver_chain: String,
+    pub chrome_binary_path: String,
+    pub chrome_dry_run: bool,
 }
 
 static ROOT_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
@@ -367,6 +373,11 @@ pub fn settings_from_map(env_map: &HashMap<String, String>) -> Settings {
         llamacpp_ctx_size: get("LLAMACPP_CTX_SIZE", "16384").parse::<u32>().unwrap_or(16384).clamp(2048, 262144),
         llamacpp_max_tokens: get("LLAMACPP_MAX_TOKENS", "4096").parse::<u32>().unwrap_or(4096).clamp(256, 65536),
         llamacpp_gpu_layers: get("LLAMACPP_GPU_LAYERS", "99").parse::<i32>().unwrap_or(99).clamp(-1, 999),
+        zernio_api_key: get("ZERNIO_API_KEY", ""),
+        zernio_base_url: get("ZERNIO_BASE_URL", "https://api.zernio.com/v1"),
+        publish_driver_chain: get("PUBLISH_DRIVER_CHAIN", "chrome_cdp,zernio,official_api,mobile_pack"),
+        chrome_binary_path: get("CHROME_BINARY_PATH", ""),
+        chrome_dry_run: get_bool("CHROME_DRY_RUN", false),
     }
 }
 

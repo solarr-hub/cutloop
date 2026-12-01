@@ -574,9 +574,15 @@ async fn push_youtube_account(clip: &ClipRecord, pkg: &Value, creds: &Value, ref
     let title = yt["title"].as_str().filter(|x| !x.is_empty()).unwrap_or(&clip.title);
     let desc = yt["caption"].as_str().unwrap_or("");
     let tags: Vec<String> = yt["hashtags"].as_array().map(|a| a.iter().filter_map(|t| t.as_str()).map(|t| t.trim_start_matches('#').to_string()).collect()).unwrap_or_default();
+    let mut status_obj = json!({"privacyStatus": privacy, "selfDeclaredMadeForKids": false});
+    if let Some(pub_at) = creds["publish_at"].as_str().filter(|v| !v.is_empty()) {
+        // YouTube requires privacyStatus="private" when scheduling native publishAt
+        status_obj["privacyStatus"] = json!("private");
+        status_obj["publishAt"] = json!(pub_at);
+    }
     let meta = json!({
         "snippet": {"title": title, "description": desc, "tags": tags, "categoryId": "24"},
-        "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": false}
+        "status": status_obj
     });
     let init = c
         .post("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status")
@@ -658,21 +664,41 @@ async fn push_tiktok_account(clip: &ClipRecord, pkg: &Value, creds: &Value) -> R
     if !put.status().is_success() {
         return Err(format!("TikTok chunk upload HTTP {}", put.status()));
     }
-    Ok(json!({"publish_id": publish_id, "mode": mode, "platform": "tiktok"}))
+    Ok(json!({
+        "publish_id": publish_id,
+        "mode": mode,
+        "privacy": privacy,
+        "mode_notice": if mode == "inbox" { "Uploaded to TikTok Inbox Drafts (SELF_ONLY) — safe for unaudited developer apps" } else { "Direct Post submitted" },
+        "platform": "tiktok"
+    }))
 }
 
 /// Official Meta Instagram Graph API Reels container creation -> poll -> publish.
+/// Automatically mints a single-use revocable media URL over CutLoop's active Cloudflare tunnel (or PUBLIC_BASE_URL)
+/// and revokes it immediately once Meta finishes ingesting the video!
 async fn push_instagram_account(clip: &ClipRecord, pkg: &Value, creds: &Value) -> Result<Value, String> {
     let access = creds["access_token"].as_str().unwrap_or("").trim();
     let ig_user_id = creds["ig_user_id"].as_str().unwrap_or("").trim();
     if access.is_empty() || ig_user_id.is_empty() {
         return Err("Instagram Reels requires access_token and ig_user_id".into());
     }
-    let video_url = signed_media_url(clip, "video", 7200).ok_or("Instagram Graph API requires PUBLIC_BASE_URL (or Remote Tunnel) so Meta can fetch the video")?;
+    let base = {
+        let s = load_settings();
+        if !s.public_base_url.is_empty() {
+            Some(s.public_base_url)
+        } else {
+            crate::remote::remote_status()["public_url"].as_str().map(String::from)
+        }
+    };
+    let Some(base_url) = base.filter(|u| u.starts_with("https://")) else {
+        return Err("Instagram Graph API requires an HTTPS PUBLIC_BASE_URL or active Cloudflare Tunnel so Meta can fetch the video".into());
+    };
+    let one_time_tok = db::mint_one_time_token(&clip.export_path, 900.0);
+    let video_url = format!("{}/public/once/{}", base_url.trim_end_matches('/'), one_time_tok);
     let caption = pkg["platforms"]["instagram_reels"]["caption"].as_str().filter(|v| !v.is_empty()).unwrap_or(&clip.title);
     let c = http(120)?;
 
-    let create: Value = c
+    let create_res = c
         .post(format!("https://graph.facebook.com/v21.0/{ig_user_id}/media"))
         .form(&[
             ("media_type", "REELS"),
@@ -682,14 +708,20 @@ async fn push_instagram_account(clip: &ClipRecord, pkg: &Value, creds: &Value) -
             ("access_token", access),
         ])
         .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
-    let container_id = create["id"].as_str().ok_or_else(|| format!("IG container create failed: {create}"))?;
+        .await;
+    let create: Value = match create_res {
+        Ok(r) => r.json().await.unwrap_or(json!({})),
+        Err(e) => {
+            db::revoke_one_time_token(&one_time_tok);
+            return Err(e.to_string());
+        }
+    };
+    let Some(container_id) = create["id"].as_str() else {
+        db::revoke_one_time_token(&one_time_tok);
+        return Err(format!("IG container create failed: {create}"));
+    };
 
-    // Poll up to ~40 seconds for Meta transcoding to report FINISHED
+    // Poll up to ~40 seconds for Meta transcoding to report FINISHED, then revoke one-time token!
     for _ in 0..8 {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let st: Value = c
@@ -703,10 +735,14 @@ async fn push_instagram_account(clip: &ClipRecord, pkg: &Value, creds: &Value) -
             .unwrap_or(json!({}));
         match st["status_code"].as_str().unwrap_or("") {
             "FINISHED" => break,
-            "ERROR" => return Err(format!("IG media processing error: {st}")),
+            "ERROR" => {
+                db::revoke_one_time_token(&one_time_tok);
+                return Err(format!("IG media processing error: {st}"));
+            }
             _ => {}
         }
     }
+    db::revoke_one_time_token(&one_time_tok);
 
     let pub_resp: Value = c
         .post(format!("https://graph.facebook.com/v21.0/{ig_user_id}/media_publish"))
@@ -718,7 +754,7 @@ async fn push_instagram_account(clip: &ClipRecord, pkg: &Value, creds: &Value) -
         .await
         .map_err(|e| e.to_string())?;
     let media_id = pub_resp["id"].as_str().ok_or_else(|| format!("IG publish failed: {pub_resp}"))?;
-    Ok(json!({"id": media_id, "container_id": container_id, "platform": "instagram_reels"}))
+    Ok(json!({"id": media_id, "container_id": container_id, "platform": "instagram_reels", "token_revoked": true}))
 }
 
 /// Schedule a clip across every enabled social account for its channel with natural spacing + jitter.
