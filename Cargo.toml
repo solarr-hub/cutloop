@@ -1,0 +1,58 @@
+[package]
+name = "cutloop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Blazing-fast, 100% Rust, local-first multi-channel AI Video Studio with Obsidian-compatible Taste Vault, Reference Short Cloning, and DPO/LoRA self-learning."
+readme = "README.md"
+
+[[bin]]
+name = "cutloop"
+path = "src/main.rs"
+
+[dependencies]
+# Ultra-fast global allocator
+mimalloc = { version = "0.1", default-features = false }
+
+# Async multi-agent web & streaming runtime
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["multipart"] }
+
+# Embed the entire Desktop + Mobile PWA Studio UI inside a single native binary
+rust-embed = "8"
+mime_guess = "2"
+
+# Universal OpenAI-compatible HTTP client (pure rustls — zero OpenSSL DLLs!)
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+# Bundled SQLite WAL state store (zero external DB required)
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Serialization, YAML frontmatter, Vault regex & hashing
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+regex = "1"
+walkdir = "2"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+
+# Hardened PBKDF2-SHA256 + HMAC-SHA256 session authentication
+pbkdf2 = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+hex = "0.4"
+base64 = "0.22"
+
+# Pure-Rust fast Laplacian sharpness image analyzer (zero Python/OpenCV needed)
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+tempfile = "3"
+
+# Maximum bare-metal speed release profile
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

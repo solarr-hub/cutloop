@@ -1,0 +1,42 @@
+# Environment & Secrets
+.env
+.env.local
+*.key
+*.pem
+
+# Rust Build Artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Runtime Data & User Media (never commit user clips, DBs, or personal vaults)
+data/
+exports/
+projects/
+uploads/
+tmp/
+*.db
+*.db-wal
+*.db-shm
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.mp3
+*.wav
+*.jsonl
+
+# Keep starter vault template, ignore user-created channel vaults
+vault/channels/*
+!vault/channels/_template/
+!vault/channels/_template/**
+
+# Python (optional training helper)
+__pycache__/
+.venv/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

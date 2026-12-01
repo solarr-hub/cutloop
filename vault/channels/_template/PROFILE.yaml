@@ -1,0 +1,34 @@
+channel_id: template-channel
+display_name: Starter Channel
+niche: General Shorts
+pipeline: vod_clip # vod_clip | faceless_explainer
+platforms:
+  - youtube_shorts
+  - tiktok
+  - instagram_reels
+layout:
+  default_mode: split_facecam # split_facecam | full_facecam | full_action
+  split_ratio_top: 0.44
+audio:
+  target_lufs: -14.0
+  bgm_volume: 0.30
+  opening_sfx_gain_db: 4.0
+  cta_volume: 0.60
+  tts_provider: kokoro # kokoro | elevenlabs
+pacing:
+  target_runtime_sec: [35, 55]
+  min_silence_sec: 0.40
+  target_cuts_per_min: 18
+captions:
+  font_size: 128
+  color: "#FFFFFF"
+  one_word_bounce: true
+  safe_y_px: 1320
+models:
+  editor_model: "" # Blank inherits global EDITOR_MODEL
+  editor_lora: ""  # Optional per-channel vLLM Multi-LoRA adapter name
+  vision_model: "" # Blank inherits global VISION_MODEL
+learning:
+  auto_retry_limit: 2
+  escalate_to_teacher_on_reject: true
+  autopilot_threshold: 85

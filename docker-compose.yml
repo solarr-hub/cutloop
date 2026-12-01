@@ -1,0 +1,14 @@
+services:
+  cutloop:
+    build: .
+    container_name: cutloop
+    restart: unless-stopped
+    ports:
+      - "8420:8420"
+    env_file:
+      - .env
+    volumes:
+      - ./vault:/app/vault
+      - ./data:/app/data
+      - ./exports:/app/exports
+      - ./uploads:/app/uploads
