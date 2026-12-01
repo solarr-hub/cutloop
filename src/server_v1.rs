@@ -529,6 +529,39 @@ async fn api_onboarding_hardware() -> Response {
     ok(onboarding::scan_hardware_and_deps().await)
 }
 
+async fn api_setup_components() -> Response {
+    ok(crate::installer::component_report().await)
+}
+
+#[derive(Deserialize, Default)]
+struct SetupInstallReq {
+    #[serde(default)]
+    components: Vec<String>,
+    #[serde(default)]
+    editor_model: String,
+    #[serde(default)]
+    vision_model: String,
+}
+
+/// Queue the one-click dependency installer (one install job at a time).
+async fn api_setup_install(body: Option<Json<SetupInstallReq>>) -> Response {
+    let b = body.map(|j| j.0).unwrap_or_default();
+    if let Some(unknown) = b.components.iter().find(|c| !crate::installer::COMPONENTS.contains(&c.as_str())) {
+        return bad(format!("Unknown component: {unknown}"));
+    }
+    let model_ok = |m: &str| m.len() <= 120 && m.chars().all(|c| c.is_ascii_alphanumeric() || "._:-/".contains(c));
+    if !model_ok(&b.editor_model) || !model_ok(&b.vision_model) {
+        return bad("Invalid model name");
+    }
+    if let Some(running) = db::list_jobs(50).into_iter().find(|j| j.kind == "install_deps" && matches!(j.status.as_str(), "queued" | "running")) {
+        return ok(json!({"ok": true, "already_running": true, "job": running}));
+    }
+    match crate::jobs::enqueue("install_deps", "", "", json!({"components": b.components, "editor_model": b.editor_model, "vision_model": b.vision_model})).await {
+        Ok(job) => (StatusCode::ACCEPTED, Json(json!({"ok": true, "job": job}))).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
 #[derive(Deserialize)]
 struct PullModelReq {
     model: String,
@@ -1426,6 +1459,8 @@ pub fn v1_routes() -> Router {
         .route("/api/tts/synthesize", post(api_tts_synth))
         // Phase 5: Guided Onboarding & 30s Demo
         .route("/api/onboarding/hardware", get(api_onboarding_hardware))
+        .route("/api/setup/components", get(api_setup_components))
+        .route("/api/setup/install", post(api_setup_install))
         .route("/api/onboarding/pull-model", post(api_onboarding_pull_model))
         .route("/api/onboarding/complete", post(api_onboarding_complete))
         .route("/api/onboarding/demo", post(api_onboarding_demo))

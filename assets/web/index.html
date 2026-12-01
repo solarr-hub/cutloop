@@ -1147,6 +1147,19 @@
         <!-- STEP 1: HARDWARE & QUICK MODE -->
         <div id="wizPane1" class="wiz-pane">
           <div id="wizHwBox" style="margin-bottom:14px;"></div>
+          <div id="wizInstallBox" class="item install-box" style="margin-bottom:14px;">
+            <div class="meter-head"><strong>⚡ Everything CutLoop needs</strong><span id="wizInstallTag" class="tag">checking…</span></div>
+            <div class="sub" style="margin:4px 0 8px;">Free local AI runs on this PC. Pick <strong>Free Local AI</strong> and press Next — CutLoop downloads and sets up anything missing automatically (official sources, SHA-256 verified, no admin rights).</div>
+            <div id="wizInstallList" class="install-list"></div>
+            <div id="wizInstallProgress" class="hidden" style="margin-top:10px;">
+              <div class="meter"><span id="wizInstallBar"></span></div>
+              <div id="wizInstallStatus" class="sub mono" style="margin-top:6px;"></div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+              <button id="wizInstallBtn" class="btn btn-primary btn-sm" type="button">⚡ Install everything now</button>
+              <label class="sub" style="display:flex;gap:6px;align-items:center;"><input id="wizInstallRemote" type="checkbox" /> also install Cloudflare Tunnel (phone access)</label>
+            </div>
+          </div>
           <label class="fl" style="margin-bottom:8px;">Choose How You Want to Run AI</label>
           <div class="grid-3" style="margin-bottom:12px;gap:10px;">
             <div class="mode-pick selected" data-quick-mode="local" id="wizModeLocal">

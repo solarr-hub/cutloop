@@ -98,7 +98,18 @@
   document.querySelectorAll("[data-wiz-jump]").forEach((b) =>
     b.addEventListener("click", () => setWizStep(Number(b.dataset.wizJump)))
   );
-  $("wizNext1")?.addEventListener("click", () => setWizStep(2));
+  $("wizNext1")?.addEventListener("click", () => {
+    const local = $("wizModeLocal")?.classList.contains("selected");
+    if (local && installJobId) {
+      showToast("Installing — the wizard continues automatically when it finishes (or use the step tabs to skip).");
+      return;
+    }
+    if (local && setupReport && missingRequired().length) {
+      startInstall(true);
+      return;
+    }
+    setWizStep(2);
+  });
   $("wizBack2")?.addEventListener("click", () => setWizStep(1));
   $("wizNext2")?.addEventListener("click", () => {
     const pw = ($("wizPass")?.value || "").trim();
@@ -196,6 +207,7 @@
 
   function renderWizardHardware() {
     if (!hwCache) return;
+    if (!setupReport) loadSetupComponents();
     const d = hwCache.dependencies || {};
     const gpuNames = (hwCache.gpus || []).map((g) => `${g.name} (${Math.round((g.mem_total_mb || 0) / 1024)} GB)`).join(", ") || "None (CPU + RAM mode)";
     const safeSlots = hwCache.kv_slots?.safe_parallel_slots || 4;
@@ -247,6 +259,149 @@
     if ($("wizAgentCount")) $("wizAgentCount").value = t.recommended_agents;
     if ($("wizTargetChannels")) $("wizTargetChannels").value = t.recommended_channels;
   }
+
+  // ---------------------------------------------------------------- one-click auto-installer
+  let setupReport = null;
+  let installJobId = null;
+  let installPoll = null;
+  const sizeTxt = (mb) => (mb >= 1000 ? `${(mb / 1000).toFixed(1)} GB` : `${mb} MB`);
+  const missingRequired = () => (setupReport?.components || []).filter((c) => c.supported && !c.installed && !c.optional);
+
+  function renderInstallList(statusById = {}) {
+    if (!$("wizInstallList")) return;
+    const comps = setupReport?.components || [];
+    $("wizInstallList").innerHTML = comps
+      .map((c) => {
+        const st = statusById[c.id] || (c.installed ? "ok" : !c.supported ? "na" : "miss");
+        const icon = { ok: "✓", miss: "○", na: "–", fail: "✗" }[st] || "○";
+        const note = !c.supported && c.note ? ` <span class="sub">(${esc(c.note)})</span>` : c.optional ? ' <span class="sub">(optional)</span>' : "";
+        const size = c.installed ? "installed" : c.supported ? `~${sizeTxt(c.approx_mb || 0)}` : "";
+        return `<div class="install-row"><span class="st ${st}">${icon}</span><span>${esc(c.name)}${note}</span><span class="size">${esc(size)}</span></div>`;
+      })
+      .join("");
+    const miss = missingRequired();
+    const tag = $("wizInstallTag");
+    const btn = $("wizInstallBtn");
+    if (installJobId) {
+      tag.textContent = "installing…";
+      tag.className = "tag tag-sky";
+    } else if (!miss.length) {
+      tag.textContent = "✓ all set";
+      tag.className = "tag tag-green";
+    } else {
+      tag.textContent = `${miss.length} to install · ~${setupReport.missing_download_gb} GB`;
+      tag.className = "tag tag-amber";
+    }
+    const wantRemote = $("wizInstallRemote")?.checked && !comps.find((c) => c.id === "cloudflared")?.installed;
+    btn.disabled = !!installJobId || (!miss.length && !wantRemote);
+    btn.textContent = installJobId ? "Installing…" : miss.length ? `⚡ Install everything now (~${setupReport.missing_download_gb} GB)` : wantRemote ? "⚡ Install Cloudflare Tunnel" : "✓ Everything installed";
+  }
+
+  async function loadSetupComponents() {
+    try {
+      setupReport = await api("/api/setup/components");
+    } catch {
+      if ($("wizInstallTag")) $("wizInstallTag").textContent = "unavailable";
+      return null;
+    }
+    // Re-attach to an install that is already running (wizard reopened / page reloaded).
+    if (!installJobId) {
+      try {
+        const js = await api("/api/jobs?limit=30");
+        const active = (js.jobs || []).find((j) => j.kind === "install_deps" && (j.status === "queued" || j.status === "running"));
+        if (active) {
+          installJobId = active.id;
+          $("wizInstallProgress")?.classList.remove("hidden");
+          pollInstall(false);
+        }
+      } catch {}
+    }
+    renderInstallList();
+    return setupReport;
+  }
+
+  async function syncModelInputsFromServer() {
+    try {
+      const p = await api("/api/providers");
+      if (p.editor_provider === "ollama") {
+        if ($("wizProv")) $("wizProv").value = "ollama";
+        if ($("wizBaseUrl")) $("wizBaseUrl").value = p.editor_base_url;
+        if ($("wizEdModel")) $("wizEdModel").value = p.editor_model;
+        if ($("wizVisModel")) $("wizVisModel").value = p.vision_model;
+      }
+    } catch {}
+  }
+
+  function pollInstall(advanceWhenDone) {
+    clearInterval(installPoll);
+    installPoll = setInterval(async () => {
+      let j;
+      try {
+        j = (await api(`/api/jobs/${installJobId}`)).job;
+      } catch {
+        return;
+      }
+      $("wizInstallBar").style.width = `${Math.max(2, Math.min(100, j.progress_pct || 0))}%`;
+      $("wizInstallStatus").textContent = j.progress_text || j.status;
+      if (!["done", "failed", "interrupted"].includes(j.status)) return;
+      clearInterval(installPoll);
+      installJobId = null;
+      const failed = j.result?.failed || [];
+      $("wizInstallStatus").textContent = j.status === "done" ? j.result?.summary || "Done" : `Install failed: ${j.error || j.progress_text}`;
+      await loadSetupComponents();
+      const statusById = {};
+      failed.forEach((f) => {
+        statusById[f.id] = "fail";
+      });
+      renderInstallList(statusById);
+      if (failed.length) {
+        $("wizInstallStatus").textContent += ` — ${failed.map((f) => `${f.id}: ${f.error}`).join(" · ")}`;
+      }
+      try {
+        hwCache = await api("/api/onboarding/hardware");
+        renderWizardHardware();
+      } catch {}
+      await syncModelInputsFromServer();
+      showToast(j.status === "done" && !failed.length ? "Everything is installed — local AI is ready!" : "Install finished with problems — see the Setup panel");
+      if (advanceWhenDone && j.status === "done" && !missingRequired().length) {
+        setWizStep(2);
+        $("wizTestBtn")?.click();
+      }
+    }, 1200);
+  }
+
+  async function startInstall(advanceWhenDone) {
+    if (installJobId) return;
+    if (!setupReport) await loadSetupComponents();
+    if (setupReport && setupReport.free_disk_gb < setupReport.missing_download_gb + 3) {
+      if (!window.confirm(`Only ${setupReport.free_disk_gb} GB of disk is free and ~${setupReport.missing_download_gb} GB is needed. Try anyway?`)) return;
+    }
+    const remote = $("wizInstallRemote")?.checked;
+    const components = remote ? [...missingRequired().map((c) => c.id), "cloudflared"] : [];
+    const ollamaChosen = $("wizProv")?.value === "ollama";
+    try {
+      const r = await api("/api/setup/install", {
+        method: "POST",
+        body: JSON.stringify({
+          components,
+          editor_model: ollamaChosen ? ($("wizEdModel")?.value || "").trim() : "",
+          vision_model: ollamaChosen ? ($("wizVisModel")?.value || "").trim() : "",
+        }),
+      });
+      installJobId = r.job?.id || null;
+    } catch (e) {
+      showToast(e.message);
+      return;
+    }
+    if (!installJobId) return;
+    $("wizInstallProgress").classList.remove("hidden");
+    $("wizInstallStatus").textContent = "Starting…";
+    renderInstallList();
+    pollInstall(advanceWhenDone);
+  }
+
+  $("wizInstallBtn")?.addEventListener("click", () => startInstall(false));
+  $("wizInstallRemote")?.addEventListener("change", () => renderInstallList());
 
   async function saveWizardSettings() {
     const pw = ($("wizPass")?.value || "").trim();

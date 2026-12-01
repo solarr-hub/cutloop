@@ -2,6 +2,17 @@
 
 All notable changes to **CutLoop** are documented in this file.
 
+## [1.5.0] - 2026-12-01
+
+### Added
+- **One-click auto-installer (`src/installer.rs`):** the Setup Wizard now installs everything CutLoop needs — **FFmpeg**, **yt-dlp**, **Ollama**, **Whisper** speech-to-text (whisper.cpp + `ggml-base` model) and the **hardware-matched Ollama models** (with automatic fallbacks if a model name is unavailable) — plus optional **cloudflared**. Choosing **Free Local AI** and pressing **Next** starts it automatically with live progress, then continues to the connection test.
+  - Official sources only, **SHA-256 verified** downloads (release checksum files or GitHub asset digests; unverifiable files refused), no admin rights (`CUTLOOP_HOME/tools/`), `winget` / Homebrew used for Ollama when available, zip-slip-safe extraction, disk-space check before pulling models.
+  - CutLoop starts Ollama hidden when the Studio is configured for local AI (also after a reboot) and stops the copy it started on exit.
+  - New API: `GET /api/setup/components`, `POST /api/setup/install` (one install job at a time). New CLI: `cutloop setup [--yes] [--with-remote]`.
+
+### Fixed
+- **No more flashing console windows:** every subprocess (FFmpeg, ffprobe, `nvidia-smi` telemetry, yt-dlp, Ollama…) now launches with `CREATE_NO_WINDOW`, so the double-click Windows desktop app no longer pops up black terminal windows during renders and telemetry polling.
+
 ## [1.4.1] - 2026-12-01
 
 ### Security

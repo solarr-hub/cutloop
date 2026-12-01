@@ -344,3 +344,22 @@ async fn json_routes_cap_request_bodies() {
         .unwrap();
     assert_eq!(send(&app, req).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+#[tokio::test]
+async fn setup_installer_endpoints_validate_and_dedupe() {
+    let app = init();
+    let rep = body_json(send(&app, get("/api/setup/components")).await).await;
+    let ids: Vec<&str> = rep["components"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["ffmpeg", "yt_dlp", "ollama", "whisper", "models", "cloudflared"]);
+    assert!(rep["free_disk_gb"].is_number() && rep["missing_download_gb"].is_number());
+    let r = send(&app, json_req("POST", "/api/setup/install", &json!({"components": ["rm -rf /"]}))).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST, "unknown components rejected");
+    let r = send(&app, json_req("POST", "/api/setup/install", &json!({"editor_model": "qwen3:14b; calc.exe"}))).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST, "model names are validated");
+    // Workers are not running in tests, so the job stays queued: a second request must reuse it.
+    let first = body_json(send(&app, json_req("POST", "/api/setup/install", &json!({"components": ["yt_dlp"]}))).await).await;
+    let id = first["job"]["id"].as_str().unwrap().to_string();
+    let second = body_json(send(&app, json_req("POST", "/api/setup/install", &json!({}))).await).await;
+    assert_eq!(second["already_running"], true);
+    assert_eq!(second["job"]["id"].as_str().unwrap(), id, "only one install job at a time");
+}

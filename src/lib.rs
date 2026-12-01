@@ -19,6 +19,7 @@ pub mod db;
 pub mod desktop;
 pub mod events;
 pub mod harvester;
+pub mod installer;
 pub mod jobs;
 pub mod learning;
 pub mod motion;

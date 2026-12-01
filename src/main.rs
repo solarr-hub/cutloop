@@ -36,6 +36,7 @@ USAGE:
   cutloop update [--force]             Download, SHA-256 verify and install the latest release
   cutloop set-password <password>      Lock the Studio (PBKDF2-SHA256, min 8 chars)
   cutloop backup                       Write a SQLite backup to data/backups/ now
+  cutloop setup [--yes] [--with-remote] Auto-install FFmpeg, yt-dlp, Ollama, Whisper + AI models
   cutloop help                         Show this help
 
 ENV:
@@ -80,6 +81,9 @@ async fn shutdown_signal() {
 
 fn main() {
     attach_parent_console_if_cli();
+    // Make tools installed by the Setup Wizard (CUTLOOP_HOME/tools, winget, Homebrew) visible to
+    // every subprocess — must run before any thread exists.
+    cutloop::installer::prepare_tool_path();
     init_tracing();
     updater::cleanup_old_binary();
     ensure_runtime_dirs();
@@ -140,6 +144,43 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+            return;
+        }
+        Some("setup") => {
+            let yes = args.iter().any(|a| a == "--yes" || a == "-y");
+            let mut comps: Vec<String> = Vec::new();
+            if args.iter().any(|a| a == "--with-remote") {
+                comps = cutloop::installer::COMPONENTS.iter().map(|s| s.to_string()).collect();
+            }
+            rt.block_on(async {
+                let rep = cutloop::installer::component_report().await;
+                println!("CutLoop setup — {} / {} · hardware tier: {}", rep["os"].as_str().unwrap_or("?"), rep["arch"].as_str().unwrap_or("?"), rep["tier"].as_str().unwrap_or("?"));
+                for c in rep["components"].as_array().cloned().unwrap_or_default() {
+                    let mark = if c["installed"].as_bool().unwrap_or(false) { "[ok]" } else if !c["supported"].as_bool().unwrap_or(true) { "[n/a]" } else { "[missing]" };
+                    println!("  {mark:<10} {}", c["name"].as_str().unwrap_or(""));
+                }
+                println!("  Download needed: ~{} GB · free disk: {} GB", rep["missing_download_gb"], rep["free_disk_gb"]);
+                if !yes {
+                    println!("
+Run `cutloop setup --yes` to install everything missing (add --with-remote for cloudflared).");
+                    return;
+                }
+                let ctx = cutloop::jobs::JobCtx::detached();
+                match cutloop::installer::install(&ctx, &comps, None, None).await {
+                    Ok(r) => {
+                        println!("
+[OK] {}", r["summary"].as_str().unwrap_or("done"));
+                        for f in r["failed"].as_array().cloned().unwrap_or_default() {
+                            eprintln!("  [FAILED] {}: {}", f["id"].as_str().unwrap_or(""), f["error"].as_str().unwrap_or(""));
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[ERROR] {e}");
+                        std::process::exit(1);
+                    }
+                }
+                cutloop::installer::stop_managed_ollama();
+            });
             return;
         }
         Some("backup") => {
@@ -248,6 +289,7 @@ fn main() {
     let server_handle = std::thread::spawn(move || {
         rt.block_on(async move {
             jobs::start_workers();
+            tokio::spawn(cutloop::installer::autostart_ollama_if_configured());
             updater::spawn_background_watcher();
             tasks::spawn_telemetry_broadcaster();
             tasks::spawn_backup_scheduler();
@@ -282,6 +324,9 @@ fn main() {
             if interrupted > 0 {
                 tracing::warn!(interrupted, "jobs were interrupted by shutdown — retry them from the Studio");
             }
+            // Every shutdown path (signal, API, window close, restart) ends here: never leave the
+            // `ollama serve` we started running in the background.
+            cutloop::installer::stop_managed_ollama();
             if updater::restart_requested() {
                 let supervised = std::env::var("CUTLOOP_SUPERVISED")
                     .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))

@@ -526,3 +526,14 @@ body {
   border-radius: 50%;
   display: inline-block;
 }
+
+/* Setup Wizard auto-installer checklist */
+.install-list { display: grid; gap: 6px; }
+.install-row { display: grid; grid-template-columns: 22px 1fr auto; gap: 8px; align-items: center; font-size: 12.5px; }
+.install-row .st { text-align: center; font-weight: 800; }
+.install-row .st.ok { color: #86efac; }
+.install-row .st.miss { color: #fcd34d; }
+.install-row .st.na { color: var(--dim); }
+.install-row .st.busy { color: #7dd3fc; }
+.install-row .st.fail { color: #fca5a5; }
+.install-row .size { color: var(--muted); font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11px; }

@@ -1,0 +1,1023 @@
+//! One-click dependency auto-installer used by the Setup Wizard and `cutloop setup`.
+//!
+//! Installs everything CutLoop needs to run fully local AI: FFmpeg, yt-dlp, Ollama, Whisper
+//! speech-to-text (whisper.cpp + model) and hardware-matched Ollama models — plus optional
+//! `cloudflared` for phone access.
+//!
+//! Safety rules:
+//! * Only fixed official HTTPS sources (GitHub releases of each project, Hugging Face, Ollama).
+//! * Every download is SHA-256 verified against the project's published checksum file or the
+//!   GitHub release-asset digest. Anything without a published checksum is refused.
+//! * Portable tools go into `CUTLOOP_HOME/tools/` (no admin rights, nothing system-wide).
+//!   On Windows, Ollama uses the official `winget` package when `winget` is available.
+//! * Archives are extracted with zip-slip protection.
+
+use crate::config::{load_settings, root_dir, save_env_updates};
+use crate::jobs::JobCtx;
+use reqwest::Client;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+
+pub const OLLAMA_URL: &str = "http://127.0.0.1:11434";
+const WHISPER_MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin";
+
+static MANAGED_OLLAMA: LazyLock<Mutex<Option<Child>>> = LazyLock::new(|| Mutex::new(None));
+
+// ---------------------------------------------------------------------------
+// Tool locations
+// ---------------------------------------------------------------------------
+
+pub fn tools_dir() -> PathBuf {
+    root_dir().join("tools")
+}
+
+pub fn tools_bin() -> PathBuf {
+    tools_dir().join("bin")
+}
+
+pub fn exe_name(name: &str) -> String {
+    if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }
+}
+
+/// Folders CutLoop searches for tools in addition to `PATH` (where installers put them).
+pub fn extra_tool_dirs() -> Vec<PathBuf> {
+    let t = tools_dir();
+    let mut v = vec![tools_bin(), t.join("ollama"), t.join("ollama").join("bin")];
+    if cfg!(windows) {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let local = PathBuf::from(local);
+            v.push(local.join("Microsoft").join("WinGet").join("Links"));
+            v.push(local.join("Programs").join("Ollama"));
+        }
+    } else if cfg!(target_os = "macos") {
+        v.push(PathBuf::from("/opt/homebrew/bin"));
+        v.push(PathBuf::from("/usr/local/bin"));
+    } else if let Ok(home) = std::env::var("HOME") {
+        v.push(PathBuf::from(home).join(".local").join("bin"));
+    }
+    v
+}
+
+/// Prepend the tool folders to `PATH` so tools installed later (while CutLoop runs) are found
+/// by every subprocess without a restart.
+///
+/// Must be called once from `main()` before any other thread exists.
+pub fn prepare_tool_path() {
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs = extra_tool_dirs();
+    for p in std::env::split_paths(&current) {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    if let Ok(joined) = std::env::join_paths(dirs) {
+        // SAFETY: called at the very start of `main()`, before the Tokio runtime or any other
+        // thread is created, so no concurrent environment access is possible.
+        unsafe { std::env::set_var("PATH", joined) };
+    }
+}
+
+/// Locate an executable on `PATH` or in CutLoop's tool folders.
+pub fn find_tool(name: &str) -> Option<PathBuf> {
+    let file = exe_name(name);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain(extra_tool_dirs())
+        .map(|d| d.join(&file))
+        .find(|p| p.is_file())
+}
+
+fn whisper_dir() -> PathBuf {
+    tools_dir().join("whisper")
+}
+
+fn whisper_model_path() -> PathBuf {
+    whisper_dir().join("ggml-base.bin")
+}
+
+/// Find a whisper.cpp CLI binary (new name `whisper-cli`, old name `main`) inside `dir`.
+pub fn find_whisper_cli(dir: &Path) -> Option<PathBuf> {
+    let names = [exe_name("whisper-cli"), exe_name("main")];
+    walkdir::WalkDir::new(dir)
+        .max_depth(4)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.into_path())
+        .find(|p| p.file_name().map(|n| names.iter().any(|x| x.as_str() == n.to_string_lossy())).unwrap_or(false))
+}
+
+fn whisper_ready() -> bool {
+    let s = load_settings();
+    let bin_ok = !s.whisper_cpp_bin.is_empty() && (Path::new(&s.whisper_cpp_bin).is_file() || find_tool(&s.whisper_cpp_bin).is_some());
+    let model_ok = !s.whisper_cpp_model.is_empty() && Path::new(&s.whisper_cpp_model).is_file();
+    bin_ok && model_ok
+}
+
+// ---------------------------------------------------------------------------
+// Models
+// ---------------------------------------------------------------------------
+
+/// `qwen3` → `qwen3:latest` (how Ollama lists untagged models).
+pub fn normalize_model(name: &str) -> String {
+    let n = name.trim().to_ascii_lowercase();
+    if n.contains(':') { n } else { format!("{n}:latest") }
+}
+
+/// Rough Q4 download size in GB for well-known models (for disk checks & the UI).
+pub fn approx_model_gb(name: &str) -> f64 {
+    let n = normalize_model(name);
+    let table: &[(&str, f64)] = &[
+        ("qwen3:4b", 2.6),
+        ("qwen3:8b", 5.2),
+        ("qwen3:14b", 9.3),
+        ("qwen3:30b-a3b", 19.0),
+        ("qwen3:32b", 20.0),
+        ("qwen3-coder:30b-a3b", 19.0),
+        ("qwen2.5vl:3b", 3.2),
+        ("qwen2.5vl:7b", 6.0),
+        ("qwen2.5vl:32b", 21.0),
+        ("gemma3:4b", 3.3),
+        ("gemma3:12b", 8.1),
+        ("gemma3:27b", 17.0),
+        ("llama3.3:70b", 43.0),
+        ("minicpm-v:latest", 5.5),
+    ];
+    table.iter().find(|(k, _)| *k == n).map(|(_, v)| *v).unwrap_or(8.0)
+}
+
+/// Pick the editor + vision models for this machine (Ollama names), from the hardware tier.
+pub fn recommended_models(tier_id: &str) -> (String, String) {
+    let tiers = crate::onboarding::model_tiers();
+    let tier = tiers.iter().find(|t| t["id"] == tier_id);
+    match tier {
+        Some(t) if t["provider"] == "ollama" => (
+            t["editor_model"].as_str().unwrap_or("qwen3:8b").to_string(),
+            t["vision_model"].as_str().unwrap_or("qwen2.5vl:7b").to_string(),
+        ),
+        // Non-Ollama tiers (llama.cpp / vLLM / cloud) still get a solid local Ollama fallback.
+        _ => ("qwen3:14b".into(), "qwen2.5vl:7b".into()),
+    }
+}
+
+/// Fallback chain if a model name is not in the Ollama library (e.g. renamed upstream).
+fn model_fallbacks(primary: &str, vision: bool) -> Vec<String> {
+    let mut v = vec![primary.to_string()];
+    let extra: &[&str] = if vision { &["qwen2.5vl:7b", "qwen2.5vl:3b", "gemma3:4b"] } else { &["qwen3:14b", "qwen3:8b", "qwen3:4b"] };
+    for e in extra {
+        if !v.iter().any(|x| normalize_model(x) == normalize_model(e)) {
+            v.push((*e).to_string());
+        }
+    }
+    v
+}
+
+async fn http(timeout_s: u64) -> Result<Client, String> {
+    Client::builder()
+        .timeout(Duration::from_secs(timeout_s))
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent(format!("CutLoop/{} installer", crate::updater::CURRENT_VERSION))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+pub async fn ollama_alive() -> bool {
+    match Client::builder().timeout(Duration::from_millis(1500)).build() {
+        Ok(c) => c.get(format!("{OLLAMA_URL}/api/tags")).send().await.map(|r| r.status().is_success()).unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+pub async fn ollama_models() -> Vec<String> {
+    let Ok(c) = http(5).await else { return Vec::new() };
+    let Ok(r) = c.get(format!("{OLLAMA_URL}/api/tags")).send().await else { return Vec::new() };
+    let v: Value = r.json().await.unwrap_or(json!({}));
+    v["models"].as_array().map(|a| a.iter().filter_map(|m| m["name"].as_str().map(normalize_model)).collect()).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Checksums, downloads, extraction
+// ---------------------------------------------------------------------------
+
+/// Find `file`'s SHA-256 in a checksum listing (`<hex>  <name>`, `<hex> *<name>`, `<hex>  ./<name>`).
+pub fn checksum_for(listing: &str, file: &str) -> Option<String> {
+    listing.lines().find_map(|line| {
+        let mut it = line.split_whitespace();
+        let hash = it.next()?.to_ascii_lowercase();
+        let name = it.next()?.trim_start_matches('*').trim_start_matches("./");
+        let base = name.rsplit('/').next().unwrap_or(name);
+        ((name == file || base == file) && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit())).then_some(hash)
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Asset {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+    /// `sha256:<hex>` digest published by GitHub for the asset, when available.
+    pub sha256: Option<String>,
+}
+
+pub fn parse_release_assets(release: &Value) -> Vec<Asset> {
+    release["assets"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| {
+                    Some(Asset {
+                        name: x["name"].as_str()?.to_string(),
+                        url: x["browser_download_url"].as_str()?.to_string(),
+                        size: x["size"].as_u64().unwrap_or(0),
+                        sha256: x["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(|h| h.to_ascii_lowercase()).filter(|h| h.len() == 64),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn github_release(repo: &str, tag: Option<&str>) -> Result<Vec<Asset>, String> {
+    let url = match tag {
+        Some(t) => format!("https://api.github.com/repos/{repo}/releases/tags/{t}"),
+        None => format!("https://api.github.com/repos/{repo}/releases/latest"),
+    };
+    let r = http(30).await?.get(&url).header("Accept", "application/vnd.github+json").send().await.map_err(|e| format!("GitHub unreachable: {e}"))?;
+    if !r.status().is_success() {
+        return Err(format!("GitHub API returned {} for {repo}", r.status()));
+    }
+    let v: Value = r.json().await.map_err(|e| e.to_string())?;
+    Ok(parse_release_assets(&v))
+}
+
+/// Newest release (among the last 15) that actually ships `name`. Some projects (whisper.cpp)
+/// publish binaries on separate build releases while their tagged releases carry no assets.
+async fn github_recent_asset(repo: &str, name: &str) -> Result<(Vec<Asset>, Asset), String> {
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=15");
+    let r = http(30).await?.get(&url).header("Accept", "application/vnd.github+json").send().await.map_err(|e| format!("GitHub unreachable: {e}"))?;
+    if !r.status().is_success() {
+        return Err(format!("GitHub API returned {} for {repo}", r.status()));
+    }
+    let releases: Vec<Value> = r.json().await.map_err(|e| e.to_string())?;
+    find_asset_in_releases(&releases, name).ok_or(format!("No recent {repo} release ships {name}"))
+}
+
+/// Pick the first (newest) release containing `name`.
+pub fn find_asset_in_releases(releases: &[Value], name: &str) -> Option<(Vec<Asset>, Asset)> {
+    releases.iter().find_map(|rel| {
+        let assets = parse_release_assets(rel);
+        let hit = assets.iter().find(|a| a.name == name).cloned()?;
+        Some((assets, hit))
+    })
+}
+
+/// whisper.cpp prebuilt archive for this platform, if one exists.
+pub fn whisper_asset_name() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("whisper-bin-x64.zip"),
+        ("linux", "x86_64") => Some("whisper-bin-ubuntu-x64.tar.gz"),
+        _ => None,
+    }
+}
+
+/// Expected SHA-256 for `asset`: the release's checksum file first, then GitHub's asset digest.
+async fn expected_sha(assets: &[Asset], asset: &Asset, checksum_file: Option<&str>) -> Option<String> {
+    if let Some(cf) = checksum_file.and_then(|n| assets.iter().find(|a| a.name == n))
+        && let Ok(c) = http(30).await
+            && let Ok(r) = c.get(&cf.url).send().await
+                && let Ok(txt) = r.text().await
+                    && let Some(h) = checksum_for(&txt, &asset.name) {
+                        return Some(h);
+                    }
+    asset.sha256.clone()
+}
+
+/// Stream `url` to `dest`, verifying SHA-256. Progress is mapped into `[from, to]`.
+async fn download(ctx: &JobCtx, label: &str, url: &str, dest: &Path, expected: Option<&str>, from: f64, to: f64) -> Result<(), String> {
+    let Some(expected) = expected else {
+        return Err(format!("{label}: no published SHA-256 checksum — refusing an unverifiable download"));
+    };
+    if let Some(p) = dest.parent() {
+        tokio::fs::create_dir_all(p).await.map_err(|e| e.to_string())?;
+    }
+    let part = dest.with_extension("part");
+    let mut resp = http(3600).await?.get(url).send().await.map_err(|e| format!("{label}: download failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("{label}: download returned HTTP {}", resp.status()));
+    }
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = tokio::fs::File::create(&part).await.map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut done: u64 = 0;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("{label}: download interrupted: {e}"))? {
+        hasher.update(&chunk);
+        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        done += chunk.len() as u64;
+        if total > 0 {
+            let frac = done as f64 / total as f64;
+            ctx.progress(from + (to - from) * frac, &format!("Downloading {label}: {:.0} / {:.0} MB", done as f64 / 1e6, total as f64 / 1e6));
+        }
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    drop(file);
+    let actual = hex::encode(hasher.finalize());
+    if actual != expected.to_ascii_lowercase() {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(format!("{label}: SHA-256 mismatch (expected {expected}, got {actual}) — download discarded"));
+    }
+    if dest.exists() {
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+    tokio::fs::rename(&part, dest).await.map_err(|e| e.to_string())?;
+    tracing::info!(file = %dest.display(), "verified download (sha256 {})", &actual[..12]);
+    Ok(())
+}
+
+/// Extract a `.zip` into `dest` (zip-slip safe: entries escaping `dest` are skipped).
+pub fn extract_zip(archive: &Path, dest: &Path) -> Result<usize, String> {
+    let f = std::fs::File::open(archive).map_err(|e| e.to_string())?;
+    let mut z = zip::ZipArchive::new(f).map_err(|e| format!("Bad zip: {e}"))?;
+    let mut count = 0;
+    for i in 0..z.len() {
+        let mut entry = z.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel) = entry.enclosed_name() else { continue };
+        let out = dest.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if let Some(p) = out.parent() {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        let mut w = std::fs::File::create(&out).map_err(|e| e.to_string())?;
+        std::io::copy(&mut entry, &mut w).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode));
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
+async fn extract_any(archive: &Path, dest: &Path) -> Result<(), String> {
+    tokio::fs::create_dir_all(dest).await.map_err(|e| e.to_string())?;
+    let name = archive.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if name.ends_with(".zip") {
+        let (a, d) = (archive.to_path_buf(), dest.to_path_buf());
+        tokio::task::spawn_blocking(move || extract_zip(&a, &d)).await.map_err(|e| e.to_string())??;
+        return Ok(());
+    }
+    // .tar.xz / .tgz / .tar.zst — system `tar` auto-detects compression on extract.
+    let out = crate::util::tokio_cmd("tar")
+        .arg("-xf")
+        .arg(archive)
+        .arg("-C")
+        .arg(dest)
+        .output()
+        .await
+        .map_err(|e| format!("tar not available: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("Extracting {name} failed: {}", String::from_utf8_lossy(&out.stderr).chars().take(200).collect::<String>()));
+    }
+    Ok(())
+}
+
+fn find_file(dir: &Path, file: &str) -> Option<PathBuf> {
+    walkdir::WalkDir::new(dir).into_iter().flatten().filter(|e| e.file_type().is_file()).map(|e| e.into_path()).find(|p| p.file_name().map(|n| n == file).unwrap_or(false))
+}
+
+#[cfg(unix)]
+fn make_executable(p: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755));
+}
+#[cfg(not(unix))]
+fn make_executable(_p: &Path) {}
+
+fn arch_is_arm() -> bool {
+    std::env::consts::ARCH == "aarch64"
+}
+
+// ---------------------------------------------------------------------------
+// Components
+// ---------------------------------------------------------------------------
+
+pub const COMPONENTS: &[&str] = &["ffmpeg", "yt_dlp", "ollama", "whisper", "models", "cloudflared"];
+
+fn winget_available() -> bool {
+    crate::util::cmd("winget").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+fn brew_available() -> bool {
+    find_tool("brew").is_some()
+}
+
+async fn brew_install(formula: &str) -> Result<(), String> {
+    let brew = find_tool("brew").ok_or("Homebrew not found")?;
+    let out = crate::util::tokio_cmd(brew).args(["install", formula]).output().await.map_err(|e| e.to_string())?;
+    if out.status.success() { Ok(()) } else { Err(format!("brew install {formula} failed: {}", String::from_utf8_lossy(&out.stderr).chars().take(200).collect::<String>())) }
+}
+
+/// Status of every component (fast; no network except Ollama on localhost).
+pub async fn component_report() -> Value {
+    let hw = crate::onboarding::scan_hardware_and_deps().await;
+    let tier = hw["recommended_tier"].as_str().unwrap_or("gpu_8_12gb").to_string();
+    let (editor, vision) = recommended_models(&tier);
+    let alive = ollama_alive().await;
+    let installed_models = if alive { ollama_models().await } else { Vec::new() };
+    let has = |m: &str| installed_models.contains(&normalize_model(m));
+    let ffmpeg = find_tool("ffmpeg").is_some() && find_tool("ffprobe").is_some();
+    let ollama_bin = find_tool("ollama").is_some();
+    let os = std::env::consts::OS;
+    let whisper_supported = whisper_asset_name().is_some() || (cfg!(target_os = "macos") && brew_available());
+    let models_gb = (if has(&editor) { 0.0 } else { approx_model_gb(&editor) }) + (if has(&vision) { 0.0 } else { approx_model_gb(&vision) });
+    let free_gb = free_disk_gb(&home_dir());
+    let comps = vec![
+        json!({"id": "ffmpeg", "name": "FFmpeg (video engine)", "required": true, "installed": ffmpeg, "approx_mb": 140, "supported": true}),
+        json!({"id": "yt_dlp", "name": "yt-dlp (downloads VODs & reference Shorts)", "required": true, "installed": find_tool("yt-dlp").is_some(), "approx_mb": 18, "supported": true}),
+        json!({"id": "ollama", "name": "Ollama (free local AI engine)", "required": true, "installed": ollama_bin || alive, "running": alive, "approx_mb": if cfg!(windows) { 1200 } else { 1600 }, "supported": true}),
+        json!({"id": "whisper", "name": "Whisper speech-to-text (word captions)", "required": false, "installed": whisper_ready(), "approx_mb": 160, "supported": whisper_supported,
+               "note": if whisper_supported { "" } else { "No prebuilt whisper.cpp for this OS/CPU — point STT_BASE_URL at a faster-whisper server instead." }}),
+        json!({"id": "models", "name": format!("AI models: {editor} (editor) + {vision} (VL Eyes)"), "required": true, "installed": has(&editor) && has(&vision),
+               "editor_model": editor, "vision_model": vision, "approx_mb": (models_gb * 1000.0) as u64, "supported": true}),
+        json!({"id": "cloudflared", "name": "Cloudflare Tunnel (optional — phone access outside Wi-Fi)", "required": false, "optional": true, "installed": find_tool("cloudflared").is_some(), "approx_mb": 40, "supported": true}),
+    ];
+    let missing_mb: u64 = comps
+        .iter()
+        .filter(|c| !c["installed"].as_bool().unwrap_or(false) && c["supported"].as_bool().unwrap_or(false) && !c["optional"].as_bool().unwrap_or(false))
+        .filter_map(|c| c["approx_mb"].as_u64())
+        .sum();
+    json!({
+        "os": os,
+        "arch": std::env::consts::ARCH,
+        "tier": tier,
+        "components": comps,
+        "missing_download_gb": (missing_mb as f64 / 100.0).round() / 10.0,
+        "free_disk_gb": (free_gb * 10.0).round() / 10.0,
+        "winget": cfg!(windows) && winget_available(),
+        "brew": cfg!(target_os = "macos") && brew_available(),
+        "tools_dir": tools_dir().to_string_lossy()
+    })
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(root_dir)
+}
+
+fn free_disk_gb(path: &Path) -> f64 {
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let canon = crate::util::absolute(path);
+    disks
+        .list()
+        .iter()
+        .filter(|d| canon.starts_with(d.mount_point()))
+        .max_by_key(|d| d.mount_point().as_os_str().len())
+        .map(|d| d.available_space() as f64 / 1e9)
+        .unwrap_or(f64::MAX)
+}
+
+async fn install_ffmpeg(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
+    if find_tool("ffmpeg").is_some() && find_tool("ffprobe").is_some() {
+        return Ok("already installed".into());
+    }
+    if cfg!(target_os = "macos") {
+        brew_install("ffmpeg").await.map_err(|e| format!("{e}. Install Homebrew (https://brew.sh) then retry."))?;
+        return Ok("installed with Homebrew".into());
+    }
+    let name = if cfg!(windows) {
+        "ffmpeg-master-latest-win64-gpl.zip"
+    } else if arch_is_arm() {
+        "ffmpeg-master-latest-linuxarm64-gpl.tar.xz"
+    } else {
+        "ffmpeg-master-latest-linux64-gpl.tar.xz"
+    };
+    ctx.step("FFmpeg: looking up the latest official BtbN build...");
+    let assets = github_release("BtbN/FFmpeg-Builds", Some("latest")).await?;
+    let asset = assets.iter().find(|a| a.name == name).ok_or(format!("FFmpeg build {name} not found"))?;
+    let sha = expected_sha(&assets, asset, Some("checksums.sha256")).await;
+    let dl = tools_dir().join("downloads").join(name);
+    download(ctx, "FFmpeg", &asset.url, &dl, sha.as_deref(), from, to - 3.0).await?;
+    let ex = tools_dir().join("downloads").join("ffmpeg-extract");
+    let _ = tokio::fs::remove_dir_all(&ex).await;
+    extract_any(&dl, &ex).await?;
+    tokio::fs::create_dir_all(tools_bin()).await.map_err(|e| e.to_string())?;
+    for b in ["ffmpeg", "ffprobe"] {
+        let src = find_file(&ex, &exe_name(b)).ok_or(format!("{b} missing from the FFmpeg archive"))?;
+        let dst = tools_bin().join(exe_name(b));
+        tokio::fs::copy(&src, &dst).await.map_err(|e| e.to_string())?;
+        make_executable(&dst);
+    }
+    let _ = tokio::fs::remove_dir_all(&ex).await;
+    let _ = tokio::fs::remove_file(&dl).await;
+    Ok(format!("installed to {}", tools_bin().display()))
+}
+
+async fn install_ytdlp(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
+    if find_tool("yt-dlp").is_some() {
+        return Ok("already installed".into());
+    }
+    let name = if cfg!(windows) {
+        "yt-dlp.exe"
+    } else if cfg!(target_os = "macos") {
+        "yt-dlp_macos"
+    } else if arch_is_arm() {
+        "yt-dlp_linux_aarch64"
+    } else {
+        "yt-dlp_linux"
+    };
+    ctx.step("yt-dlp: looking up the latest release...");
+    let assets = github_release("yt-dlp/yt-dlp", None).await?;
+    let asset = assets.iter().find(|a| a.name == name).ok_or(format!("yt-dlp asset {name} not found"))?;
+    let sha = expected_sha(&assets, asset, Some("SHA2-256SUMS")).await;
+    let dst = tools_bin().join(exe_name("yt-dlp"));
+    download(ctx, "yt-dlp", &asset.url, &dst, sha.as_deref(), from, to).await?;
+    make_executable(&dst);
+    Ok(format!("installed to {}", dst.display()))
+}
+
+async fn install_cloudflared(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
+    if find_tool("cloudflared").is_some() {
+        return Ok("already installed".into());
+    }
+    if cfg!(target_os = "macos") {
+        brew_install("cloudflared").await?;
+        return Ok("installed with Homebrew".into());
+    }
+    let name = if cfg!(windows) {
+        "cloudflared-windows-amd64.exe"
+    } else if arch_is_arm() {
+        "cloudflared-linux-arm64"
+    } else {
+        "cloudflared-linux-amd64"
+    };
+    let assets = github_release("cloudflare/cloudflared", None).await?;
+    let asset = assets.iter().find(|a| a.name == name).ok_or(format!("cloudflared asset {name} not found"))?;
+    let sha = expected_sha(&assets, asset, None).await;
+    let dst = tools_bin().join(exe_name("cloudflared"));
+    download(ctx, "cloudflared", &asset.url, &dst, sha.as_deref(), from, to).await?;
+    make_executable(&dst);
+    Ok(format!("installed to {}", dst.display()))
+}
+
+/// Choose the portable Ollama archive for this OS/arch from a release's assets.
+pub fn pick_ollama_asset(assets: &[Asset]) -> Option<&Asset> {
+    let prefix = if cfg!(windows) {
+        if arch_is_arm() { "ollama-windows-arm64" } else { "ollama-windows-amd64" }
+    } else if cfg!(target_os = "macos") {
+        "ollama-darwin"
+    } else if arch_is_arm() {
+        "ollama-linux-arm64"
+    } else {
+        "ollama-linux-amd64"
+    };
+    let ok_ext = |n: &str| n.ends_with(".zip") || n.ends_with(".tgz") || n.ends_with(".tar.zst") || n.ends_with(".tar.gz");
+    // Prefer the plain build (not -rocm / -jetpack variants).
+    assets
+        .iter()
+        .filter(|a| a.name.starts_with(prefix) && ok_ext(&a.name))
+        .min_by_key(|a| a.name.len())
+}
+
+async fn install_ollama(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
+    if find_tool("ollama").is_some() || ollama_alive().await {
+        return Ok("already installed".into());
+    }
+    if cfg!(windows) && winget_available() {
+        ctx.step("Ollama: installing the official package with winget (this can take a few minutes)...");
+        let mut child = crate::util::tokio_cmd("winget")
+            .args(["install", "--id", "Ollama.Ollama", "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        // winget reports no progress to us: show a live elapsed-time heartbeat with slowly creeping
+        // progress so the wizard never looks frozen during the ~2 GB download + install.
+        let started = std::time::Instant::now();
+        let status = loop {
+            tokio::select! {
+                s = child.wait() => break s.map_err(|e| e.to_string())?,
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {
+                    let secs = started.elapsed().as_secs();
+                    let creep = 1.0 - (-(secs as f64) / 240.0).exp();
+                    ctx.progress(from + (to - from) * 0.9 * creep, &format!("Ollama: downloading & installing the official package ({}:{:02} elapsed)...", secs / 60, secs % 60));
+                }
+            }
+        };
+        if find_tool("ollama").is_some() {
+            ctx.progress(to, "Ollama installed");
+            return Ok("installed with winget (official package)".into());
+        }
+        tracing::warn!(code = ?status.code(), "winget Ollama install did not produce ollama.exe — falling back to the portable build");
+    }
+    if cfg!(target_os = "macos") && brew_available() {
+        brew_install("ollama").await?;
+        return Ok("installed with Homebrew".into());
+    }
+    ctx.step("Ollama: looking up the latest official release...");
+    let assets = github_release("ollama/ollama", None).await?;
+    let asset = pick_ollama_asset(&assets).ok_or("No Ollama build published for this OS/architecture")?.clone();
+    let sha = expected_sha(&assets, &asset, Some("sha256sum.txt")).await;
+    let dl = tools_dir().join("downloads").join(&asset.name);
+    download(ctx, "Ollama", &asset.url, &dl, sha.as_deref(), from, to - 3.0).await?;
+    let dest = tools_dir().join("ollama");
+    let _ = tokio::fs::remove_dir_all(&dest).await;
+    ctx.step("Ollama: extracting...");
+    extract_any(&dl, &dest).await?;
+    let _ = tokio::fs::remove_file(&dl).await;
+    let bin = find_file(&dest, &exe_name("ollama")).ok_or("ollama binary missing from the archive")?;
+    make_executable(&bin);
+    Ok(format!("installed portable build to {}", dest.display()))
+}
+
+/// Start `ollama serve` (hidden, managed by CutLoop) if Ollama is installed but not running.
+pub async fn ensure_ollama_running() -> Result<(), String> {
+    if ollama_alive().await {
+        return Ok(());
+    }
+    let bin = find_tool("ollama").ok_or("Ollama is not installed")?;
+    {
+        let mut g = MANAGED_OLLAMA.lock().unwrap_or_else(|p| p.into_inner());
+        let running = g.as_mut().map(|c| matches!(c.try_wait(), Ok(None))).unwrap_or(false);
+        if !running {
+            let child = crate::util::cmd(&bin)
+                .arg("serve")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Could not start Ollama: {e}"))?;
+            tracing::info!(pid = child.id(), "started managed `ollama serve`");
+            *g = Some(child);
+        }
+    }
+    for _ in 0..60 {
+        if ollama_alive().await {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Err("Ollama did not come up on 127.0.0.1:11434 within 30 s".into())
+}
+
+/// Stop the `ollama serve` process CutLoop started (never touches a user-started Ollama).
+pub fn stop_managed_ollama() {
+    let mut g = MANAGED_OLLAMA.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(mut c) = g.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// On boot: if the Studio is configured for local Ollama and it is installed but not running,
+/// start it so a reboot never leaves the AI offline.
+pub async fn autostart_ollama_if_configured() {
+    let s = load_settings();
+    let local = |u: &str| u.contains("127.0.0.1:11434") || u.contains("localhost:11434");
+    if (local(&s.editor_base_url) || local(&s.vision_base_url)) && find_tool("ollama").is_some() && !ollama_alive().await {
+        match ensure_ollama_running().await {
+            Ok(()) => tracing::info!("local Ollama auto-started"),
+            Err(e) => tracing::warn!(error = %e, "could not auto-start Ollama"),
+        }
+    }
+}
+
+/// Pull one model with live progress (streams Ollama's NDJSON pull status).
+async fn pull_model(ctx: &JobCtx, model: &str, from: f64, to: f64) -> Result<(), String> {
+    let mut resp = http(7200)
+        .await?
+        .post(format!("{OLLAMA_URL}/api/pull"))
+        .json(&json!({"model": model, "stream": true}))
+        .send()
+        .await
+        .map_err(|e| format!("Ollama not reachable: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Ollama pull {model} returned HTTP {}", resp.status()));
+    }
+    let mut buf = String::new();
+    let mut last_err: Option<String> = None;
+    let mut success = false;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("pull interrupted: {e}"))? {
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(i) = buf.find('\n') {
+            let line: String = buf.drain(..=i).collect();
+            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
+            if let Some(e) = v["error"].as_str() {
+                last_err = Some(e.to_string());
+            }
+            let status = v["status"].as_str().unwrap_or("");
+            if status == "success" {
+                success = true;
+            }
+            if let (Some(t), Some(c)) = (v["total"].as_f64(), v["completed"].as_f64()) {
+                if t > 0.0 {
+                    ctx.progress(from + (to - from) * (c / t), &format!("Pulling {model}: {:.1} / {:.1} GB", c / 1e9, t / 1e9));
+                }
+            } else if !status.is_empty() {
+                ctx.progress(from, &format!("{model}: {status}"));
+            }
+        }
+    }
+    match (success, last_err) {
+        (true, _) => Ok(()),
+        (false, Some(e)) => Err(e),
+        (false, None) => Err(format!("Ollama pull of {model} ended without success")),
+    }
+}
+
+async fn install_models(ctx: &JobCtx, editor: &str, vision: &str, from: f64, to: f64) -> Result<(String, String), String> {
+    ensure_ollama_running().await?;
+    let have = ollama_models().await;
+    let need_gb: f64 = [editor, vision].iter().filter(|m| !have.contains(&normalize_model(m))).map(|m| approx_model_gb(m)).sum();
+    let free = free_disk_gb(&home_dir());
+    if need_gb > 0.0 && free < need_gb + 3.0 {
+        return Err(format!("Not enough disk space for the AI models: need ~{need_gb:.0} GB + 3 GB headroom, only {free:.0} GB free"));
+    }
+    let mid = from + (to - from) * 0.6;
+    let mut chosen = Vec::new();
+    for (role, primary, (a, b), vision_role) in [("editor", editor, (from, mid), false), ("VL Eyes", vision, (mid, to), true)] {
+        let mut ok_name = None;
+        let mut errors = Vec::new();
+        for cand in model_fallbacks(primary, vision_role) {
+            if ollama_models().await.contains(&normalize_model(&cand)) {
+                ok_name = Some(cand);
+                break;
+            }
+            ctx.step(&format!("Pulling {role} model {cand}..."));
+            match pull_model(ctx, &cand, a, b).await {
+                Ok(()) => {
+                    ok_name = Some(cand);
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(model = %cand, error = %e, "model pull failed, trying fallback");
+                    errors.push(format!("{cand}: {e}"));
+                }
+            }
+        }
+        chosen.push(ok_name.ok_or_else(|| format!("Could not pull a {role} model ({})", errors.join("; ")))?);
+    }
+    Ok((chosen[0].clone(), chosen[1].clone()))
+}
+
+async fn install_whisper(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
+    if whisper_ready() {
+        return Ok("already installed".into());
+    }
+    let dir = whisper_dir();
+    tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
+    let bin = if let Some(name) = whisper_asset_name() {
+        match find_whisper_cli(&dir) {
+            Some(b) => b,
+            None => {
+                ctx.step("Whisper: looking up the newest whisper.cpp build...");
+                let (assets, asset) = github_recent_asset("ggml-org/whisper.cpp", name).await?;
+                let sha = expected_sha(&assets, &asset, None).await;
+                let dl = tools_dir().join("downloads").join(name);
+                download(ctx, "whisper.cpp", &asset.url, &dl, sha.as_deref(), from, from + (to - from) * 0.3).await?;
+                extract_any(&dl, &dir).await?;
+                let _ = tokio::fs::remove_file(&dl).await;
+                let b = find_whisper_cli(&dir).ok_or("whisper-cli missing from the whisper.cpp archive")?;
+                make_executable(&b);
+                b
+            }
+        }
+    } else if cfg!(target_os = "macos") {
+        if find_tool("whisper-cli").is_none() {
+            brew_install("whisper-cpp").await?;
+        }
+        find_tool("whisper-cli").ok_or("whisper-cli not found after brew install")?
+    } else {
+        return Err("No prebuilt whisper.cpp for this OS/CPU — set STT_BASE_URL to a faster-whisper / whisper.cpp server for captions".into());
+    };
+    let model = whisper_model_path();
+    if !model.is_file() {
+        ctx.step("Whisper: downloading the speech model (ggml-base, ~142 MB)...");
+        let sha = huggingface_lfs_sha(WHISPER_MODEL_URL).await;
+        download(ctx, "Whisper model", WHISPER_MODEL_URL, &model, sha.as_deref(), from + (to - from) * 0.3, to).await?;
+    }
+    let mut env = HashMap::new();
+    env.insert("STT_PROVIDER".to_string(), "whisper_cpp".to_string());
+    env.insert("WHISPER_CPP_BIN".to_string(), bin.to_string_lossy().to_string());
+    env.insert("WHISPER_CPP_MODEL".to_string(), model.to_string_lossy().to_string());
+    save_env_updates(&env)?;
+    Ok(format!("whisper.cpp ready ({})", bin.display()))
+}
+
+/// Hugging Face publishes an LFS file's SHA-256 as `X-Linked-Etag` on the resolve URL.
+async fn huggingface_lfs_sha(url: &str) -> Option<String> {
+    let c = Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build().ok()?;
+    let r = c.head(url).send().await.ok()?;
+    let tag = r.headers().get("x-linked-etag").or_else(|| r.headers().get("etag"))?.to_str().ok()?;
+    let h = tag.trim_matches('"').trim_start_matches("W/").trim_matches('"').to_ascii_lowercase();
+    (h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())).then_some(h)
+}
+
+/// Install the requested components (default: everything required that is missing).
+/// Continues past individual failures and reports each one.
+pub async fn install(ctx: &JobCtx, requested: &[String], editor: Option<&str>, vision: Option<&str>) -> Result<Value, String> {
+    let report = component_report().await;
+    let missing: Vec<String> = report["components"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter(|c| !c["installed"].as_bool().unwrap_or(false) && c["supported"].as_bool().unwrap_or(false))
+        .filter(|c| (requested.is_empty() && !c["optional"].as_bool().unwrap_or(false)) || requested.iter().any(|r| c["id"] == r.as_str()))
+        .filter_map(|c| c["id"].as_str().map(String::from))
+        .collect();
+    let comp = |id: &str| report["components"].as_array().and_then(|a| a.iter().find(|c| c["id"] == id).cloned()).unwrap_or(json!({}));
+    let editor = editor.map(String::from).unwrap_or_else(|| comp("models")["editor_model"].as_str().unwrap_or("qwen3:8b").to_string());
+    let vision = vision.map(String::from).unwrap_or_else(|| comp("models")["vision_model"].as_str().unwrap_or("qwen2.5vl:7b").to_string());
+
+    // Ollama must exist before models; order matters.
+    let order: Vec<&str> = COMPONENTS.iter().copied().filter(|c| missing.iter().any(|m| m == c)).collect();
+    if order.is_empty() {
+        ctx.progress(100.0, "Everything is already installed");
+        return Ok(json!({"installed": [], "failed": [], "skipped": [], "summary": "Everything is already installed"}));
+    }
+    let weights: HashMap<&str, f64> = [("ffmpeg", 10.0), ("yt_dlp", 3.0), ("ollama", 20.0), ("whisper", 7.0), ("models", 55.0), ("cloudflared", 3.0)].into_iter().collect();
+    let total: f64 = order.iter().map(|c| weights[c]).sum();
+    let mut at = 0.0;
+    let (mut installed, mut failed) = (Vec::new(), Vec::new());
+    for c in &order {
+        let from = at / total * 100.0;
+        at += weights[c];
+        let to = at / total * 100.0;
+        ctx.progress(from, &format!("Installing {c}..."));
+        let res = match *c {
+            "ffmpeg" => install_ffmpeg(ctx, from, to).await,
+            "yt_dlp" => install_ytdlp(ctx, from, to).await,
+            "ollama" => install_ollama(ctx, from, to).await,
+            "whisper" => install_whisper(ctx, from, to).await,
+            "cloudflared" => install_cloudflared(ctx, from, to).await,
+            "models" => match install_models(ctx, &editor, &vision, from, to).await {
+                Ok((e, v)) => {
+                    let mut env = HashMap::new();
+                    for (k, val) in [
+                        ("EDITOR_PROVIDER", "ollama".to_string()),
+                        ("EDITOR_BASE_URL", format!("{OLLAMA_URL}/v1")),
+                        ("EDITOR_API_KEY", "ollama".to_string()),
+                        ("EDITOR_MODEL", e.clone()),
+                        ("VISION_PROVIDER", "ollama".to_string()),
+                        ("VISION_BASE_URL", format!("{OLLAMA_URL}/v1")),
+                        ("VISION_API_KEY", "ollama".to_string()),
+                        ("VISION_MODEL", v.clone()),
+                    ] {
+                        env.insert(k.to_string(), val);
+                    }
+                    save_env_updates(&env).map(|_| format!("editor {e} + VL Eyes {v} ready"))
+                }
+                Err(e) => Err(e),
+            },
+            _ => Ok("skipped".into()),
+        };
+        match res {
+            Ok(msg) => {
+                tracing::info!(component = c, "{msg}");
+                ctx.step(&format!("✓ {c}: {msg}"));
+                installed.push(json!({"id": c, "detail": msg}));
+            }
+            Err(e) => {
+                tracing::warn!(component = c, error = %e, "install failed");
+                ctx.step(&format!("✗ {c}: {e}"));
+                failed.push(json!({"id": c, "error": e}));
+            }
+        }
+    }
+    let summary = if failed.is_empty() {
+        format!("Installed {} component(s) — CutLoop is ready", installed.len())
+    } else {
+        format!("Installed {}, {} failed: {}", installed.len(), failed.len(), failed.iter().filter_map(|f| f["id"].as_str()).collect::<Vec<_>>().join(", "))
+    };
+    Ok(json!({"installed": installed, "failed": failed, "summary": summary, "engine": "installer"}))
+}
+
+/// Job handler for `install_deps`.
+pub async fn job_install(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
+    let requested: Vec<String> = payload["components"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    let res = install(ctx, &requested, payload["editor_model"].as_str().filter(|s| !s.is_empty()), payload["vision_model"].as_str().filter(|s| !s.is_empty())).await?;
+    if res["failed"].as_array().is_some_and(|f| !f.is_empty()) && res["installed"].as_array().is_some_and(|i| i.is_empty()) {
+        return Err(res["summary"].as_str().unwrap_or("Install failed").to_string());
+    }
+    Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksum_listing_formats() {
+        let h = "ab".repeat(32);
+        let txt = format!("{h}  ffmpeg-master-latest-win64-gpl.zip\n{h} *yt-dlp.exe\n{h}  ./ollama-linux-amd64.tgz\nbad  x\n");
+        assert_eq!(checksum_for(&txt, "ffmpeg-master-latest-win64-gpl.zip").as_deref(), Some(h.as_str()));
+        assert_eq!(checksum_for(&txt, "yt-dlp.exe").as_deref(), Some(h.as_str()));
+        assert_eq!(checksum_for(&txt, "ollama-linux-amd64.tgz").as_deref(), Some(h.as_str()));
+        assert_eq!(checksum_for(&txt, "x"), None, "malformed hash rejected");
+        assert_eq!(checksum_for(&txt, "missing"), None);
+    }
+
+    #[test]
+    fn release_assets_and_digests() {
+        let d = "cd".repeat(32);
+        let rel = json!({"assets": [
+            {"name": "ollama-windows-amd64.zip", "browser_download_url": "https://github.com/x/a.zip", "size": 10, "digest": format!("sha256:{d}")},
+            {"name": "ollama-windows-amd64-rocm.zip", "browser_download_url": "https://github.com/x/b.zip", "size": 20},
+            {"name": "ollama-linux-amd64.tgz", "browser_download_url": "https://github.com/x/c.tgz", "size": 30},
+            {"name": "ollama-darwin.zip", "browser_download_url": "https://github.com/x/d.zip", "size": 40},
+            {"name": "sha256sum.txt", "browser_download_url": "https://github.com/x/s.txt", "size": 1}
+        ]});
+        let assets = parse_release_assets(&rel);
+        assert_eq!(assets.len(), 5);
+        assert_eq!(assets[0].sha256.as_deref(), Some(d.as_str()));
+        assert_eq!(assets[1].sha256, None);
+        let pick = pick_ollama_asset(&assets).unwrap();
+        if cfg!(windows) {
+            assert_eq!(pick.name, "ollama-windows-amd64.zip", "plain build preferred over -rocm");
+        } else if cfg!(target_os = "linux") {
+            assert_eq!(pick.name, "ollama-linux-amd64.tgz");
+        }
+    }
+
+    #[test]
+    fn finds_binaries_on_build_releases_when_tags_are_empty() {
+        let d = "ef".repeat(32);
+        let releases = vec![
+            json!({"tag_name": "v1.9.6", "assets": []}),
+            json!({"tag_name": "b5907", "assets": [
+                {"name": "whisper-bin-x64.zip", "browser_download_url": "https://github.com/w/x.zip", "size": 9, "digest": format!("sha256:{d}")},
+                {"name": "whisper-bin-ubuntu-x64.tar.gz", "browser_download_url": "https://github.com/w/u.tgz", "size": 10}
+            ]}),
+            json!({"tag_name": "b5454", "assets": [{"name": "whisper-bin-x64.zip", "browser_download_url": "https://github.com/w/old.zip", "size": 8}]}),
+        ];
+        let (assets, hit) = find_asset_in_releases(&releases, "whisper-bin-x64.zip").unwrap();
+        assert_eq!(hit.url, "https://github.com/w/x.zip", "newest release that has the asset wins");
+        assert_eq!(hit.sha256.as_deref(), Some(d.as_str()));
+        assert_eq!(assets.len(), 2);
+        assert!(find_asset_in_releases(&releases, "nope.zip").is_none());
+    }
+
+    #[test]
+    fn model_names_sizes_and_fallbacks() {
+        assert_eq!(normalize_model("Qwen3"), "qwen3:latest");
+        assert_eq!(normalize_model("qwen3:14b"), "qwen3:14b");
+        assert_eq!(approx_model_gb("qwen3:14b"), 9.3);
+        assert_eq!(approx_model_gb("unknown-model:1b"), 8.0);
+        let f = model_fallbacks("qwen2.5-omni:7b", true);
+        assert_eq!(f[0], "qwen2.5-omni:7b");
+        assert!(f.contains(&"qwen2.5vl:7b".to_string()));
+        assert_eq!(model_fallbacks("qwen3:14b", false).iter().filter(|m| *m == "qwen3:14b").count(), 1, "no duplicate fallback");
+        let (e, v) = recommended_models("gpu_8_12gb");
+        assert_eq!((e.as_str(), v.as_str()), ("qwen3:14b", "qwen2.5vl:7b"));
+        let (e2, _) = recommended_models("cluster_48_500gb");
+        assert_eq!(e2, "qwen3:14b", "non-Ollama tiers get a local Ollama fallback");
+    }
+
+    #[test]
+    fn zip_extraction_blocks_zip_slip() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let zpath = dir.path().join("t.zip");
+        {
+            let f = std::fs::File::create(&zpath).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let o = zip::write::SimpleFileOptions::default();
+            w.start_file("bin/tool.exe", o).unwrap();
+            w.write_all(b"ok").unwrap();
+            w.start_file("../evil.txt", o).unwrap();
+            w.write_all(b"pwned").unwrap();
+            w.finish().unwrap();
+        }
+        let out = dir.path().join("out");
+        let n = extract_zip(&zpath, &out).unwrap();
+        assert_eq!(n, 1, "only the safe entry is extracted");
+        assert!(out.join("bin").join("tool.exe").is_file());
+        assert!(!dir.path().join("evil.txt").exists(), "zip-slip entry skipped");
+    }
+
+    #[test]
+    fn whisper_cli_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(find_whisper_cli(dir.path()).is_none());
+        let rel = dir.path().join("Release");
+        std::fs::create_dir_all(&rel).unwrap();
+        std::fs::write(rel.join(exe_name("whisper-cli")), b"x").unwrap();
+        assert_eq!(find_whisper_cli(dir.path()).unwrap(), rel.join(exe_name("whisper-cli")));
+    }
+
+    #[test]
+    fn tool_dirs_include_cutloop_tools() {
+        let dirs = extra_tool_dirs();
+        assert!(dirs.contains(&tools_bin()));
+        assert!(dirs.iter().any(|d| d.ends_with("ollama")));
+    }
+}

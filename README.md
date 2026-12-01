@@ -69,8 +69,13 @@ CutLoop `v0.1.0` was compiled and end-to-end verified on:
 
 ### Option A: Prebuilt Native Binary (Recommended)
 1. Download the binary for your OS from **GitHub Releases** (`cutloop-windows-x86_64.exe`, `cutloop-linux-x86_64`, or `cutloop-macos-arm64`).
-2. Make sure **FFmpeg** is installed on your PATH.
-3. Run `cutloop.exe` (or `./cutloop`) and open **`http://127.0.0.1:8420`**.
+2. Run `cutloop.exe` (or `./cutloop`). The **Setup Wizard** opens automatically.
+3. Pick **Free Local AI** and press **Next** — CutLoop installs everything it needs by itself:
+   **FFmpeg**, **yt-dlp**, **Ollama**, **Whisper speech-to-text** (whisper.cpp + model) and the **AI models matched to your RAM/VRAM** (e.g. `qwen3:14b` + `qwen2.5vl:7b` on a 12 GB GPU), with live progress. Optional: **Cloudflare Tunnel** for phone access.
+
+**Headless servers:** `cutloop setup` shows what is missing; `cutloop setup --yes` installs it all unattended (add `--with-remote` for `cloudflared`).
+
+**How the auto-installer stays safe:** downloads come only from each project's official GitHub releases, Hugging Face and the official Ollama package (`winget` on Windows / Homebrew on macOS when available); every file is **SHA-256 verified** (anything without a published checksum is refused); portable tools live in `CUTLOOP_HOME/tools/` with no admin rights; archives are extracted with zip-slip protection. CutLoop starts Ollama hidden in the background when needed and stops the copy it started when it exits. Linux has no prebuilt whisper.cpp — point `STT_BASE_URL` at a faster-whisper / whisper.cpp server for captions there.
 
 ### Option B: Build & Run via One-Command Script
 
