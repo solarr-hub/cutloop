@@ -493,6 +493,60 @@
 
         <!-- AGENT TEAMS, SKILLS & CONTENT TOOLS -->
         <section id="tab-agents" class="view hidden">
+          <div class="card" style="margin-bottom:16px;">
+            <div class="card-head">
+              <div>
+                <h3 class="card-title">⚡ Auto-Adaptive Dual-Mode Swarm Scheduler &amp; Shared-Weights KV Concurrency</h3>
+                <div class="sub">Automatically switches between <strong>Channel-Parallel</strong> (1 clip/agent when queue ≥ 5) and <strong>Clip-Swarm</strong> (up to 10 agents editing 1 clip simultaneously with zero Frankenstein cuts &amp; 1 shared model in VRAM!).</div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <span id="swarmKvBadge" class="tag tag-sky">KV Slots: —</span>
+                <button id="btnSwarmSpeedRun" class="btn btn-primary btn-sm" type="button">⚡ Run Clip-Swarm Speed-Run</button>
+                <button id="btnSwarmUrgent" class="btn btn-purple btn-sm" type="button">🔥 Urgent Live Drop</button>
+              </div>
+            </div>
+
+            <div class="grid-2" style="margin-bottom:12px;">
+              <div>
+                <label class="fl">Execution Mode</label>
+                <div id="swarmModeToggle" class="seg-toggle" style="margin-bottom:10px;">
+                  <button type="button" class="seg-btn active" data-swarm-mode="auto">🤖 Auto-Adaptive</button>
+                  <button type="button" class="seg-btn" data-swarm-mode="channel_parallel">🏭 Channel-Parallel</button>
+                  <button type="button" class="seg-btn" data-swarm-mode="clip_swarm">⚡ Clip-Swarm (1–10)</button>
+                </div>
+                <div class="form-row">
+                  <div>
+                    <label class="fl" for="swarmAgentsSlider">Max Swarm Agents per Clip: <strong id="swarmAgentsVal">6</strong></label>
+                    <input id="swarmAgentsSlider" type="range" min="1" max="10" value="6" style="width:100%;" />
+                  </div>
+                  <div>
+                    <label class="fl" for="swarmKvSlotsInput">Shared-Weights Max KV Slots</label>
+                    <input id="swarmKvSlotsInput" class="input" type="number" min="1" max="32" value="4" />
+                  </div>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap;">
+                  <button id="btnSaveSwarmCfg" class="btn btn-primary btn-sm" type="button">💾 Save Swarm &amp; KV Config</button>
+                  <span id="swarmDecisionNote" class="sub">Auto-Adaptive ready.</span>
+                </div>
+              </div>
+
+              <div>
+                <label class="fl">Shared-Weights Single-Model Parallel Launch Command (0 Duplicate VRAM)</label>
+                <pre id="swarmKvCmdBox" class="prebox mono" style="max-height:110px;margin-bottom:6px;">Loading hardware KV-slot recommendation...</pre>
+                <div id="swarmKvHint" class="sub">All concurrent agents share 1 loaded model via parallel KV-cache slots.</div>
+              </div>
+            </div>
+
+            <div>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;flex-wrap:wrap;">
+                <strong style="font-size:12px;letter-spacing:0.04em;text-transform:uppercase;color:#94a3b8;">Live Swarm Slice Partition Bar &amp; 10-Cursor Waveform Timeline (1.5s Context Overlap · 30ms Acrossfade · 0.35s Viral Loop)</strong>
+                <span id="swarmRunStatus" class="sub mono">Idle — click Run Clip-Swarm Speed-Run to watch live cursors</span>
+              </div>
+              <div id="swarmPartitionBar" class="swarm-bar"></div>
+              <div id="swarmCursorLegend" class="swarm-legend"></div>
+            </div>
+          </div>
+
           <div class="grid-2">
             <div class="card">
               <div class="card-head"><h3 class="card-title">🤖 Agent Team Presets &amp; Scaling</h3></div>

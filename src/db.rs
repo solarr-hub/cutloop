@@ -53,7 +53,15 @@ fn short_id() -> String {
 type Migration = fn(&Connection) -> rusqlite::Result<()>;
 
 /// Ordered schema migrations. Index + 1 == schema version. Never edit a shipped migration.
-const MIGRATIONS: &[Migration] = &[m1_base_schema, m2_jobs_versions_indexes, m3_vods_publishing, m4_v1_agents_social_studio, m5_workflows_browser_v11, m6_board_comfy_advisor];
+const MIGRATIONS: &[Migration] = &[
+    m1_base_schema,
+    m2_jobs_versions_indexes,
+    m3_vods_publishing,
+    m4_v1_agents_social_studio,
+    m5_workflows_browser_v11,
+    m6_board_comfy_advisor,
+    m7_swarm_scheduler_kv,
+];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -493,6 +501,61 @@ fn m6_board_comfy_advisor(c: &Connection) -> rusqlite::Result<()> {
              applied INTEGER NOT NULL DEFAULT 0,
              created_at REAL NOT NULL
          );",
+    )
+}
+
+fn m7_swarm_scheduler_kv(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS swarm_blueprints (
+             id TEXT PRIMARY KEY,
+             clip_id TEXT NOT NULL,
+             channel_slug TEXT NOT NULL DEFAULT '',
+             narrative_arc TEXT NOT NULL DEFAULT 'Setup -> Escalation -> Payoff',
+             caption_preset_json TEXT NOT NULL DEFAULT '{}',
+             bgm_track TEXT NOT NULL DEFAULT '',
+             ducking_lufs REAL NOT NULL DEFAULT -14.0,
+             framing_preset TEXT NOT NULL DEFAULT 'dynamic',
+             slices_json TEXT NOT NULL DEFAULT '[]',
+             created_at REAL NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_swarm_bp_clip ON swarm_blueprints(clip_id, created_at DESC);
+
+         CREATE TABLE IF NOT EXISTS swarm_runs (
+             id TEXT PRIMARY KEY,
+             mode TEXT NOT NULL,
+             effective_mode TEXT NOT NULL,
+             queue_depth INTEGER NOT NULL DEFAULT 1,
+             urgent INTEGER NOT NULL DEFAULT 0,
+             clip_id TEXT NOT NULL DEFAULT '',
+             channel_slug TEXT NOT NULL DEFAULT '',
+             blueprint_id TEXT NOT NULL DEFAULT '',
+             agent_count INTEGER NOT NULL DEFAULT 1,
+             kv_slots_used INTEGER NOT NULL DEFAULT 1,
+             status TEXT NOT NULL DEFAULT 'running',
+             stitched_json TEXT NOT NULL DEFAULT '{}',
+             critic_json TEXT NOT NULL DEFAULT '{}',
+             duration_ms INTEGER NOT NULL DEFAULT 0,
+             created_at REAL NOT NULL,
+             updated_at REAL NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_swarm_runs_time ON swarm_runs(created_at DESC);
+
+         CREATE TABLE IF NOT EXISTS swarm_slices (
+             id TEXT PRIMARY KEY,
+             run_id TEXT NOT NULL,
+             clip_id TEXT NOT NULL,
+             slice_index INTEGER NOT NULL,
+             agent_id TEXT NOT NULL,
+             start_ms INTEGER NOT NULL,
+             end_ms INTEGER NOT NULL,
+             context_start_ms INTEGER NOT NULL,
+             context_end_ms INTEGER NOT NULL,
+             status TEXT NOT NULL DEFAULT 'pending',
+             reassigned_count INTEGER NOT NULL DEFAULT 0,
+             patch_json TEXT NOT NULL DEFAULT '{}',
+             updated_at REAL NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_swarm_slices_run ON swarm_slices(run_id, slice_index);",
     )
 }
 
@@ -2291,6 +2354,224 @@ pub fn list_graph_advice(channel_slug: Option<&str>) -> Vec<Value> {
 
 pub fn mark_graph_advice_applied(id: &str) {
     let _ = conn().execute("UPDATE graph_advice_runs SET applied=1 WHERE id=?1", params![id]);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 10E: Auto-Adaptive Dual-Mode Swarm Scheduler & Blueprints
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn save_swarm_blueprint(
+    id: &str,
+    clip_id: &str,
+    channel_slug: &str,
+    narrative_arc: &str,
+    caption_preset: &Value,
+    bgm_track: &str,
+    ducking_lufs: f64,
+    framing_preset: &str,
+    slices: &Value,
+) -> Result<(), String> {
+    let now = now_f64();
+    conn()
+        .execute(
+            "INSERT OR REPLACE INTO swarm_blueprints (id,clip_id,channel_slug,narrative_arc,caption_preset_json,bgm_track,ducking_lufs,framing_preset,slices_json,created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                id,
+                clip_id,
+                channel_slug,
+                narrative_arc,
+                serde_json::to_string(caption_preset).unwrap_or_else(|_| "{}".into()),
+                bgm_track,
+                ducking_lufs,
+                framing_preset,
+                serde_json::to_string(slices).unwrap_or_else(|_| "[]".into()),
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn get_swarm_blueprint(id: &str) -> Option<Value> {
+    conn()
+        .query_row(
+            "SELECT id,clip_id,channel_slug,narrative_arc,caption_preset_json,bgm_track,ducking_lufs,framing_preset,slices_json,created_at
+             FROM swarm_blueprints WHERE id=?1",
+            params![id],
+            |r| {
+                let cap_s: String = r.get(4)?;
+                let sl_s: String = r.get(8)?;
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "clip_id": r.get::<_, String>(1)?,
+                    "channel_slug": r.get::<_, String>(2)?,
+                    "narrative_arc": r.get::<_, String>(3)?,
+                    "caption_preset": serde_json::from_str::<Value>(&cap_s).unwrap_or_else(|_| json!({})),
+                    "bgm_track": r.get::<_, String>(5)?,
+                    "ducking_lufs": r.get::<_, f64>(6)?,
+                    "framing_preset": r.get::<_, String>(7)?,
+                    "slices": serde_json::from_str::<Value>(&sl_s).unwrap_or_else(|_| json!([])),
+                    "created_at": r.get::<_, f64>(9)?
+                }))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn save_swarm_run(
+    id: &str,
+    mode: &str,
+    effective_mode: &str,
+    queue_depth: usize,
+    urgent: bool,
+    clip_id: &str,
+    channel_slug: &str,
+    blueprint_id: &str,
+    agent_count: usize,
+    kv_slots_used: usize,
+    status: &str,
+    stitched: &Value,
+    critic: &Value,
+    duration_ms: i64,
+) -> Result<(), String> {
+    let now = now_f64();
+    conn()
+        .execute(
+            "INSERT OR REPLACE INTO swarm_runs
+             (id,mode,effective_mode,queue_depth,urgent,clip_id,channel_slug,blueprint_id,agent_count,kv_slots_used,status,stitched_json,critic_json,duration_ms,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,COALESCE((SELECT created_at FROM swarm_runs WHERE id=?1),?15),?15)",
+            params![
+                id,
+                mode,
+                effective_mode,
+                queue_depth as i64,
+                if urgent { 1 } else { 0 },
+                clip_id,
+                channel_slug,
+                blueprint_id,
+                agent_count as i64,
+                kv_slots_used as i64,
+                status,
+                serde_json::to_string(stitched).unwrap_or_else(|_| "{}".into()),
+                serde_json::to_string(critic).unwrap_or_else(|_| "{}".into()),
+                duration_ms,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn save_swarm_slice(
+    id: &str,
+    run_id: &str,
+    clip_id: &str,
+    slice_index: usize,
+    agent_id: &str,
+    start_ms: u64,
+    end_ms: u64,
+    context_start_ms: u64,
+    context_end_ms: u64,
+    status: &str,
+    reassigned_count: usize,
+    patch: &Value,
+) -> Result<(), String> {
+    let now = now_f64();
+    conn()
+        .execute(
+            "INSERT OR REPLACE INTO swarm_slices
+             (id,run_id,clip_id,slice_index,agent_id,start_ms,end_ms,context_start_ms,context_end_ms,status,reassigned_count,patch_json,updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![
+                id,
+                run_id,
+                clip_id,
+                slice_index as i64,
+                agent_id,
+                start_ms as i64,
+                end_ms as i64,
+                context_start_ms as i64,
+                context_end_ms as i64,
+                status,
+                reassigned_count as i64,
+                serde_json::to_string(patch).unwrap_or_else(|_| "{}".into()),
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn list_swarm_runs(limit: usize) -> Vec<Value> {
+    let c = conn();
+    let mut st = match c.prepare(
+        "SELECT id,mode,effective_mode,queue_depth,urgent,clip_id,channel_slug,blueprint_id,agent_count,kv_slots_used,status,stitched_json,critic_json,duration_ms,created_at,updated_at
+         FROM swarm_runs ORDER BY created_at DESC LIMIT ?1",
+    ) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    st.query_map(params![limit.clamp(1, 100) as i64], |r| {
+        let stitch_s: String = r.get(11)?;
+        let critic_s: String = r.get(12)?;
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "mode": r.get::<_, String>(1)?,
+            "effective_mode": r.get::<_, String>(2)?,
+            "queue_depth": r.get::<_, i64>(3)?,
+            "urgent": r.get::<_, i64>(4)? != 0,
+            "clip_id": r.get::<_, String>(5)?,
+            "channel_slug": r.get::<_, String>(6)?,
+            "blueprint_id": r.get::<_, String>(7)?,
+            "agent_count": r.get::<_, i64>(8)?,
+            "kv_slots_used": r.get::<_, i64>(9)?,
+            "status": r.get::<_, String>(10)?,
+            "stitched": serde_json::from_str::<Value>(&stitch_s).unwrap_or_else(|_| json!({})),
+            "critic": serde_json::from_str::<Value>(&critic_s).unwrap_or_else(|_| json!({})),
+            "duration_ms": r.get::<_, i64>(13)?,
+            "created_at": r.get::<_, f64>(14)?,
+            "updated_at": r.get::<_, f64>(15)?
+        }))
+    })
+    .map(|rows| rows.flatten().collect())
+    .unwrap_or_default()
+}
+
+pub fn list_swarm_slices(run_id: &str) -> Vec<Value> {
+    let c = conn();
+    let mut st = match c.prepare(
+        "SELECT id,run_id,clip_id,slice_index,agent_id,start_ms,end_ms,context_start_ms,context_end_ms,status,reassigned_count,patch_json,updated_at
+         FROM swarm_slices WHERE run_id=?1 ORDER BY slice_index ASC",
+    ) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    st.query_map(params![run_id], |r| {
+        let patch_s: String = r.get(11)?;
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "run_id": r.get::<_, String>(1)?,
+            "clip_id": r.get::<_, String>(2)?,
+            "slice_index": r.get::<_, i64>(3)?,
+            "agent_id": r.get::<_, String>(4)?,
+            "start_ms": r.get::<_, i64>(5)?,
+            "end_ms": r.get::<_, i64>(6)?,
+            "context_start_ms": r.get::<_, i64>(7)?,
+            "context_end_ms": r.get::<_, i64>(8)?,
+            "status": r.get::<_, String>(9)?,
+            "reassigned_count": r.get::<_, i64>(10)?,
+            "patch": serde_json::from_str::<Value>(&patch_s).unwrap_or_else(|_| json!({})),
+            "updated_at": r.get::<_, f64>(12)?
+        }))
+    })
+    .map(|rows| rows.flatten().collect())
+    .unwrap_or_default()
 }
 
 #[cfg(test)]

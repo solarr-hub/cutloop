@@ -34,12 +34,12 @@ pub fn editor_endpoint(channel_profile: Option<&Value>) -> Endpoint {
     let s = load_settings();
     let custom_model = channel_profile.and_then(|p| p["models"]["editor_model"].as_str()).unwrap_or("").trim();
     let custom_lora = channel_profile.and_then(|p| p["models"]["editor_lora"].as_str()).unwrap_or("").trim();
+    let slug = channel_profile.and_then(|p| p["slug"].as_str()).unwrap_or("").trim();
+    let base = if !custom_model.is_empty() { custom_model } else { s.editor_model.as_str() };
     let model = if !custom_lora.is_empty() && s.editor_provider == "vllm" {
         custom_lora.to_string()
-    } else if !custom_model.is_empty() {
-        custom_model.to_string()
     } else {
-        s.editor_model
+        crate::providers::resolve_channel_model(base, &s.editor_provider, slug)
     };
     Endpoint {
         name: s.editor_provider,

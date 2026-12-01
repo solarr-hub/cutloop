@@ -247,6 +247,8 @@ pub async fn scan_hardware_and_deps() -> Value {
         list_ollama_installed()
     );
     let s = load_settings();
+    let primary_gpu = gpu_names.first().map(|s| s.as_str()).unwrap_or("");
+    let kv_slots = crate::providers::calculate_safe_kv_slots(total_vram_gb, total_ram_gb, primary_gpu);
     json!({
         "onboarding_completed": s.onboarding_completed,
         "os": std::env::consts::OS,
@@ -259,6 +261,7 @@ pub async fn scan_hardware_and_deps() -> Value {
         "legacy_pascal_gpu": legacy_pascal_gpu,
         "cuda_arch_hint": cuda_arch_hint,
         "recommended_tier": recommended_id,
+        "kv_slots": kv_slots,
         "tiers": model_tiers(),
         "dependencies": {
             "ffmpeg": cmd_exists("ffmpeg"),

@@ -6,7 +6,10 @@
 //! * Distributed Worker Hub, Auto-LoRA Eval Gate, Cloud Sync (GDrive/OneDrive/Dropbox), Brain Packs
 //! * Remote Phone Access Outside Wi-Fi (Cloudflare Tunnel + Tailscale + SVG QR Code) & Desktop Controls
 
-use crate::{agents, auth, board, browser_publisher, cluster, comfy, config, db, nextgen, onboarding, production, publisher, remote, updater, workflows};
+use crate::{
+    agents, auth, board, browser_publisher, cluster, collab_timeline, comfy, config, db, nextgen,
+    onboarding, production, providers, publisher, remote, swarm_scheduler, telemetry, updater, workflows,
+};
 use axum::extract::{Multipart, Path as AxPath, Query};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -1256,6 +1259,109 @@ async fn api_install_niche_preset(Json(b): Json<InstallNicheReq>) -> Response {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Phase 10E: Auto-Adaptive Dual-Mode Swarm Scheduler & Shared-Weights KV Pool
+// ---------------------------------------------------------------------------
+
+async fn api_swarm_config_get() -> Response {
+    ok(swarm_scheduler::get_swarm_config())
+}
+
+#[derive(Deserialize)]
+struct SwarmConfigReq {
+    execution_mode: String,
+    #[serde(default = "default_swarm_agents")]
+    max_agents_per_clip: usize,
+    #[serde(default)]
+    auto_parallel_threshold: Option<usize>,
+    #[serde(default)]
+    max_kv_slots: Option<usize>,
+    #[serde(default)]
+    vllm_channel_lora_map: Option<String>,
+}
+fn default_swarm_agents() -> usize {
+    6
+}
+
+async fn api_swarm_config_save(Json(b): Json<SwarmConfigReq>) -> Response {
+    match swarm_scheduler::save_swarm_config(
+        &b.execution_mode,
+        b.max_agents_per_clip,
+        b.auto_parallel_threshold,
+        b.max_kv_slots,
+        b.vllm_channel_lora_map.as_deref(),
+    ) {
+        Ok(v) => ok(json!({"ok": true, "config": v})),
+        Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct SwarmDispatchReq {
+    #[serde(default)]
+    clip_id: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    urgent: bool,
+    #[serde(default)]
+    live_stream_drop: bool,
+    #[serde(default)]
+    queue_depth: Option<usize>,
+    #[serde(default)]
+    agents_per_clip: Option<usize>,
+    #[serde(default)]
+    simulate_slice_failure: Option<usize>,
+}
+
+async fn api_swarm_dispatch(body: Option<Json<SwarmDispatchReq>>) -> Response {
+    let b = body.map(|x| x.0).unwrap_or_default();
+    match swarm_scheduler::dispatch_swarm(
+        b.clip_id.as_deref(),
+        b.mode.as_deref(),
+        b.urgent,
+        b.live_stream_drop,
+        b.queue_depth,
+        b.agents_per_clip,
+        b.simulate_slice_failure,
+    )
+    .await
+    {
+        Ok(v) => ok(v),
+        Err(e) => bad(e),
+    }
+}
+
+async fn api_swarm_runs() -> Response {
+    let runs = db::list_swarm_runs(25);
+    let latest_slices = runs
+        .first()
+        .and_then(|r| r["id"].as_str())
+        .map(db::list_swarm_slices)
+        .unwrap_or_default();
+    ok(json!({"runs": runs, "latest_slices": latest_slices}))
+}
+
+#[derive(Deserialize, Default)]
+struct ClipFilter {
+    #[serde(default)]
+    clip_id: String,
+}
+
+async fn api_swarm_cursors(Query(q): Query<ClipFilter>) -> Response {
+    let cid = if q.clip_id.trim().is_empty() { None } else { Some(q.clip_id.trim()) };
+    ok(collab_timeline::global().snapshot_cursors(cid))
+}
+
+async fn api_provider_kv_slots() -> Response {
+    let snap = tokio::task::spawn_blocking(telemetry::snapshot).await.unwrap_or_else(|_| json!({}));
+    let ram_gb = snap["memory"]["total_gb"].as_f64().unwrap_or(16.0);
+    let gpus = snap["gpus"].as_array().cloned().unwrap_or_default();
+    let vram_gb: f64 = gpus.iter().map(|g| g["mem_total_mb"].as_f64().unwrap_or(0.0) / 1024.0).sum();
+    let gpu_name = gpus.first().and_then(|g| g["name"].as_str()).unwrap_or("");
+    ok(providers::provider_kv_status(vram_gb, ram_gb, gpu_name))
+}
+
 pub fn v1_routes() -> Router {
     Router::new()
         .route("/sw.js", get(service_worker_js))
@@ -1343,4 +1449,10 @@ pub fn v1_routes() -> Router {
         .route("/api/comfy/generate", post(api_comfy_generate))
         .route("/api/niche-presets", get(api_niche_presets))
         .route("/api/niche-presets/install", post(api_install_niche_preset))
+        // Phase 10E: Auto-Adaptive Dual-Mode Swarm Scheduler, Live 10-Cursor Timeline & Shared KV Slots
+        .route("/api/swarm/config", get(api_swarm_config_get).post(api_swarm_config_save))
+        .route("/api/swarm/dispatch", post(api_swarm_dispatch))
+        .route("/api/swarm/runs", get(api_swarm_runs))
+        .route("/api/swarm/cursors", get(api_swarm_cursors))
+        .route("/api/providers/kv-slots", get(api_provider_kv_slots))
 }

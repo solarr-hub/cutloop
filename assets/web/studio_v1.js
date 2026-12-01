@@ -40,7 +40,10 @@
       if (EXTRA_TITLES[tab]) {
         const pt = $("pageTitle");
         if (pt) pt.textContent = EXTRA_TITLES[tab];
-        if (tab === "agents") loadAgentsTab();
+        if (tab === "agents") {
+          loadAgentsTab();
+          loadSwarmPanel();
+        }
         if (tab === "board") loadBoardTab();
         if (tab === "comfy") loadComfyTab();
         if (tab === "automations") loadAutomationsTab();
@@ -1136,4 +1139,180 @@
       showToast(`Loaded ${btn.dataset.v1Preset} preset — click Save Providers`);
     })
   );
+
+  // -------------------------------------------------------------------------
+  // Phase 10E: Auto-Adaptive Dual-Mode Swarm Scheduler & 10-Cursor Timeline
+  // -------------------------------------------------------------------------
+  let activeSwarmMode = "auto";
+  const liveCursors = new Map();
+  let lastSwarmSlices = [];
+  let lastSwarmDurationMs = 45000;
+
+  function setSwarmModeUI(mode) {
+    activeSwarmMode = mode || "auto";
+    document.querySelectorAll("[data-swarm-mode]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.swarmMode === activeSwarmMode);
+    });
+  }
+
+  document.querySelectorAll("[data-swarm-mode]").forEach((b) =>
+    b.addEventListener("click", () => setSwarmModeUI(b.dataset.swarmMode))
+  );
+
+  $("swarmAgentsSlider")?.addEventListener("input", (e) => {
+    if ($("swarmAgentsVal")) $("swarmAgentsVal").textContent = e.target.value;
+  });
+
+  function renderSwarmPartitionBar(slices, durationMs) {
+    const bar = $("swarmPartitionBar");
+    const legend = $("swarmCursorLegend");
+    if (!bar || !legend) return;
+    const total = Math.max(durationMs || 1000, 1000);
+    if (!slices || !slices.length) {
+      bar.innerHTML = `<div class="sub" style="margin:auto;padding:12px;">No active swarm slices yet — click <strong>Run Clip-Swarm Speed-Run</strong> to partition a clip across up to 10 agents.</div>`;
+      legend.innerHTML = "";
+      return;
+    }
+    bar.innerHTML = slices
+      .map((s) => {
+        const wPct = Math.max(4, (((s.end_ms - s.start_ms) / total) * 100));
+        const cur = Array.from(liveCursors.values()).find((c) => c.slice_index === s.slice_index);
+        const relPct = cur && s.end_ms > s.start_ms
+          ? Math.max(2, Math.min(98, ((cur.position_ms - s.start_ms) / (s.end_ms - s.start_ms)) * 100))
+          : 100;
+        const col = s.color || "#38bdf8";
+        return `
+          <div class="swarm-slice" style="width:${wPct.toFixed(2)}%;background:linear-gradient(180deg, ${col}24, ${col}0d);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+              <strong style="color:${col};">S${s.slice_index + 1}</strong>
+              <span class="mono" style="font-size:10px;color:#cbd5e1;">${(s.start_ms / 1000).toFixed(1)}s–${(s.end_ms / 1000).toFixed(1)}s</span>
+            </div>
+            <div style="font-size:10px;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(cur ? cur.action : (s.narrative_beat || "Ready"))}</div>
+            <div class="swarm-cursor-pin" style="left:${relPct.toFixed(1)}%;background:${col};box-shadow:0 0 10px ${col};"></div>
+          </div>`;
+      })
+      .join("");
+
+    legend.innerHTML = slices
+      .map((s) => {
+        const cur = Array.from(liveCursors.values()).find((c) => c.slice_index === s.slice_index);
+        const col = s.color || "#38bdf8";
+        const pct = cur ? `${cur.progress_pct}%` : "100%";
+        const agent = cur ? cur.agent_id : `swarm-agent-${s.slice_index + 1}`;
+        return `<span class="swarm-chip"><span class="swarm-dot" style="background:${col};box-shadow:0 0 6px ${col};"></span><strong>${esc(agent)}</strong> · <span class="mono">${pct}</span></span>`;
+      })
+      .join("");
+  }
+
+  async function loadSwarmPanel() {
+    if (!$("swarmPartitionBar")) return;
+    try {
+      const [cfg, kv, runs, curs] = await Promise.all([
+        api("/api/swarm/config"),
+        api("/api/providers/kv-slots"),
+        api("/api/swarm/runs"),
+        api("/api/swarm/cursors"),
+      ]);
+      setSwarmModeUI(cfg.execution_mode || "auto");
+      if ($("swarmAgentsSlider")) $("swarmAgentsSlider").value = cfg.max_agents_per_clip || 6;
+      if ($("swarmAgentsVal")) $("swarmAgentsVal").textContent = String(cfg.max_agents_per_clip || 6);
+      if ($("swarmKvSlotsInput")) $("swarmKvSlotsInput").value = cfg.max_kv_slots || 4;
+      if ($("swarmDecisionNote") && cfg.projected_decision) {
+        $("swarmDecisionNote").textContent = cfg.projected_decision.reason;
+      }
+      if ($("swarmKvBadge")) {
+        $("swarmKvBadge").textContent = `KV Slots: ${kv.in_use_slots}/${kv.max_kv_slots} (${kv.provider})`;
+      }
+      if ($("swarmKvCmdBox") && kv.hardware_recommendation) {
+        $("swarmKvCmdBox").textContent = kv.hardware_recommendation.launch_command;
+      }
+      if ($("swarmKvHint") && kv.hardware_recommendation) {
+        $("swarmKvHint").textContent = `${kv.hardware_recommendation.reason} (Safe parallel slots: ${kv.hardware_recommendation.safe_parallel_slots})`;
+      }
+      liveCursors.clear();
+      for (const c of curs.cursors || []) liveCursors.set(c.agent_id, c);
+      if ((runs.latest_slices || []).length) {
+        lastSwarmSlices = runs.latest_slices.map((s, i) => ({
+          ...s,
+          color: (curs.palette || [])[i % 10] || "#38bdf8",
+        }));
+        const maxEnd = Math.max(...lastSwarmSlices.map((s) => s.end_ms || 0), 1000);
+        lastSwarmDurationMs = maxEnd;
+        renderSwarmPartitionBar(lastSwarmSlices, lastSwarmDurationMs);
+      } else {
+        renderSwarmPartitionBar([], 45000);
+      }
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  $("btnSaveSwarmCfg")?.addEventListener("click", async () => {
+    try {
+      await api("/api/swarm/config", {
+        method: "POST",
+        body: JSON.stringify({
+          execution_mode: activeSwarmMode,
+          max_agents_per_clip: Number($("swarmAgentsSlider")?.value) || 6,
+          max_kv_slots: Number($("swarmKvSlotsInput")?.value) || 4,
+        }),
+      });
+      showToast("Saved Auto-Adaptive Swarm & Shared KV-Slot config!");
+      loadSwarmPanel();
+    } catch (e) {
+      showToast(e.message);
+    }
+  });
+
+  async function runSwarmDemo(urgent) {
+    const statusEl = $("swarmRunStatus");
+    if (statusEl) statusEl.textContent = urgent ? "🔥 Urgent Live-Drop Clip-Swarm running..." : "⚡ Clip-Swarm Map-Reduce running...";
+    try {
+      const r = await api("/api/swarm/dispatch", {
+        method: "POST",
+        body: JSON.stringify({
+          mode: urgent ? "auto" : activeSwarmMode === "channel_parallel" ? "clip_swarm" : activeSwarmMode,
+          urgent: !!urgent,
+          live_stream_drop: !!urgent,
+          agents_per_clip: Number($("swarmAgentsSlider")?.value) || 6,
+        }),
+      });
+      liveCursors.clear();
+      for (const c of (r.cursors?.cursors || [])) liveCursors.set(c.agent_id, c);
+      if (r.blueprint?.slices) {
+        lastSwarmSlices = r.blueprint.slices;
+        lastSwarmDurationMs = r.blueprint.duration_ms || 45000;
+        renderSwarmPartitionBar(lastSwarmSlices, lastSwarmDurationMs);
+      }
+      if (statusEl) {
+        const grade = r.critic?.grade ? ` · 6D Critic: ${r.critic.grade} (${r.critic.overall_score}/100)` : "";
+        statusEl.textContent = `✓ ${r.decision?.effective_mode} complete (${r.stitched?.slice_count || 1} slices, ${r.stitched?.seam_count || 0}x 30ms acrossfade seams, ${r.duration_ms}ms${grade})`;
+      }
+      showToast(`Swarm run ${r.run_id} finished in ${r.duration_ms}ms!`);
+    } catch (e) {
+      if (statusEl) statusEl.textContent = `Error: ${e.message}`;
+      showToast(e.message);
+    }
+  }
+
+  $("btnSwarmSpeedRun")?.addEventListener("click", () => runSwarmDemo(false));
+  $("btnSwarmUrgent")?.addEventListener("click", () => runSwarmDemo(true));
+
+  // Subscribe to live 10-cursor SSE events so the waveform slice bar animates in real time
+  if (typeof EventSource !== "undefined") {
+    try {
+      const swarmEs = new EventSource("/api/events");
+      swarmEs.addEventListener("agent_cursor", (ev) => {
+        try {
+          const payload = JSON.parse(ev.data);
+          const cur = payload.data || payload;
+          if (!cur || !cur.agent_id) return;
+          liveCursors.set(cur.agent_id, cur);
+          if (lastSwarmSlices.length) {
+            renderSwarmPartitionBar(lastSwarmSlices, lastSwarmDurationMs);
+          }
+        } catch {}
+      });
+    } catch {}
+  }
 })();

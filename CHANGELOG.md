@@ -2,6 +2,19 @@
 
 All notable changes to **CutLoop** are documented in this file.
 
+## [1.3.0] - 2026-12-01
+
+### Added
+- **Auto-Adaptive Dual-Mode Swarm Scheduler (`src/swarm_scheduler.rs`, schema `v7`):**
+  - Supports **Channel-Parallel Mode** (1 agent pipeline per queued clip across channels for max Shorts/hour), **Clip-Swarm Mode** (up to 10 agents concurrently editing slices of 1 clip), and **Auto-Adaptive Mode** (switches to Channel-Parallel at queue depth ≥ 5, or pools idle agents into Clip-Swarm when queue depth is 1–2 or a clip is flagged `urgent` / `live_stream_drop`).
+- **3-Stage Map-Reduce Pipeline (Zero "Frankenstein Cuts"):**
+  - **Stage 1 (Global Director Pass):** Locks a shared `EditBlueprint` in SQLite (global `.ass` preset, global BGM track + `-14 LUFS` ducking target, framing preset, `Setup -> Escalation -> Payoff` arc) and partitions clips strictly at natural Whisper sentence/silence boundaries with a clamped **1.5-second read-only context overlap**.
+  - **Stage 2 (Parallel Slice Swarm & Live 10-Cursor Timeline, `src/collab_timeline.rs`, `src/motion.rs`, `src/captions_ass.rs`):** Exclusive `[start_ms..end_ms]` region leases via `TimelineLockManager`, concurrent transcript surgery, 0-VRAM Kalman motion cropping, slice-clamped kinetic `.ass` captions, live 10-color `AgentCursorEvent` SSE broadcasts, and fault-tolerant peer slice reassignment on failure/timeout.
+  - **Stage 3 (Global Stitcher & Master Pass):** Chronological continuity validation, `30ms` `acrossfade=d=0.03:c1=tri:c2=tri` audio seam joins, single continuous sidechain-ducked BGM (`-14 LUFS`), `0.35s` Viral Loop Ending, unified `.ass` merge, and 6D VL Quality Critic evaluation.
+- **Shared-Weights Multi-Slot KV Concurrency (`src/providers.rs`):**
+  - Single-weight multi-slot KV routing for `llama.cpp` (`--parallel` + `--cont-batching`), `vLLM` (continuous batching + optional per-channel LoRA adapters via `VLLM_CHANNEL_LORA_MAP`), and `Ollama` (`OLLAMA_NUM_PARALLEL`), with `MAX_KV_SLOTS` enforcement and hardware-aware safe slot recommendations in `GET /api/onboarding/hardware` (capping 8–12 GB GPUs while unlocking 8–10 parallel 30B slots on 48 GB Dual Tesla P40 and 128 GB+ RAM rigs).
+- **Web Studio Controls:** Execution Mode (`Auto` / `Channel-Parallel` / `Clip-Swarm`) toggle, Max Swarm Agents per Clip (1–10) slider, Shared-Weights KV slot badge & launch command card, and live 10-cursor Swarm Slice Partition Bar.
+
 ## [1.2.0] - 2026-12-01
 
 ### Added

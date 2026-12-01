@@ -105,6 +105,17 @@ pub struct Settings {
     pub comfyui_video_model: String,
     pub image_gen_base_url: String,
     pub image_gen_api_key: String,
+    // Phase 10E: Auto-Adaptive Dual-Mode Swarm Scheduler & Shared-Weights KV Concurrency
+    /// `auto` | `channel_parallel` | `clip_swarm`
+    pub swarm_execution_mode: String,
+    /// Maximum agents swarming a single clip in Clip-Swarm mode (1..=10).
+    pub swarm_max_agents_per_clip: usize,
+    /// Queue depth threshold where Auto mode switches to Channel-Parallel (default 5).
+    pub swarm_auto_parallel_threshold: usize,
+    /// Shared-weights parallel KV-cache slot cap (`--parallel` / `OLLAMA_NUM_PARALLEL` / `vLLM --max-num-seqs`).
+    pub max_kv_slots: usize,
+    /// Optional per-channel vLLM LoRA adapter mapping (`{"slug":"adapter"}` or `slug=adapter`).
+    pub vllm_channel_lora_map: String,
 }
 
 static ROOT_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
@@ -389,6 +400,11 @@ pub fn settings_from_map(env_map: &HashMap<String, String>) -> Settings {
         comfyui_video_model: get("COMFYUI_VIDEO_MODEL", "wan2.1_t2v_1.3B_fp16.safetensors"),
         image_gen_base_url: get("IMAGE_GEN_BASE_URL", ""),
         image_gen_api_key: get("IMAGE_GEN_API_KEY", ""),
+        swarm_execution_mode: get("SWARM_EXECUTION_MODE", "auto").to_lowercase(),
+        swarm_max_agents_per_clip: get("SWARM_MAX_AGENTS_PER_CLIP", "6").parse::<usize>().unwrap_or(6).clamp(1, 10),
+        swarm_auto_parallel_threshold: get("SWARM_AUTO_PARALLEL_THRESHOLD", "5").parse::<usize>().unwrap_or(5).clamp(2, 100),
+        max_kv_slots: get("MAX_KV_SLOTS", "4").parse::<usize>().unwrap_or(4).clamp(1, 32),
+        vllm_channel_lora_map: get("VLLM_CHANNEL_LORA_MAP", ""),
     }
 }
 
