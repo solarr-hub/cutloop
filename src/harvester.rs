@@ -350,7 +350,7 @@ pub fn vod_dir(channel: &str) -> PathBuf {
 }
 
 async fn ytdlp_info(url: &str) -> Result<Value, String> {
-    let out = tokio::process::Command::new("yt-dlp")
+    let out = crate::util::tokio_cmd("yt-dlp")
         .args(["-J", "--no-playlist", "--no-warnings", "--", &crate::util::validate_remote_media_url(url)?])
         .kill_on_drop(true)
         .output()
@@ -363,7 +363,7 @@ async fn ytdlp_info(url: &str) -> Result<Value, String> {
 }
 
 async fn ytdlp_download_vod(ctx: &JobCtx, url: &str, dest: &Path) -> Result<(), String> {
-    let mut child = tokio::process::Command::new("yt-dlp")
+    let mut child = crate::util::tokio_cmd("yt-dlp")
         .args(["--newline", "--no-playlist", "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080]/b", "--merge-output-format", "mp4", "-o"])
         .arg(dest)
         .arg("--")

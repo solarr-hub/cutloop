@@ -4,7 +4,6 @@
 use regex::Regex;
 use serde_json::{Value, json};
 use std::path::Path;
-use std::process::Command;
 use std::sync::LazyLock;
 
 static MEAN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"mean_volume:\s*([-\d.]+)\s*dB").unwrap());
@@ -70,7 +69,7 @@ pub fn parse_frame_rate(raw: &str) -> Option<f64> {
 }
 
 pub fn ffprobe_json(path: &Path) -> Value {
-    Command::new("ffprobe")
+    crate::util::cmd("ffprobe")
         .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
         .arg(path)
         .output()
@@ -108,7 +107,7 @@ pub fn detect_silences(path: &Path, start: f64, end: f64, noise_db: f64, min_dur
     if len <= 0.0 {
         return Vec::new();
     }
-    let out = Command::new("ffmpeg")
+    let out = crate::util::cmd("ffmpeg")
         .args(["-hide_banner", "-nostats", "-ss", &format!("{start:.3}"), "-t", &format!("{len:.3}"), "-i"])
         .arg(path)
         .args(["-vn", "-af", &format!("silencedetect=noise={noise_db}dB:d={min_dur:.2}"), "-f", "null", "-"])
@@ -154,7 +153,7 @@ fn compute_sharpness(video_path: &Path) -> f64 {
         return 50.0;
     };
     let out_pat = tmp.path().join("s_%02d.jpg");
-    let _ = Command::new("ffmpeg")
+    let _ = crate::util::cmd("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(video_path)
         .args(["-vf", "fps=1/4,scale=360:-2", "-frames:v", "5"])
@@ -192,7 +191,7 @@ pub fn run_signal_probes(video_path: &Path) -> Value {
 
     // Audio loudness (volumedetect + EBU R128) + dead-air detection in a single pass
     let stderr = if has_audio {
-        Command::new("ffmpeg")
+        crate::util::cmd("ffmpeg")
             .args(["-hide_banner", "-nostats", "-i"])
             .arg(video_path)
             .args(["-vn", "-af", "volumedetect,silencedetect=noise=-38dB:d=0.45,ebur128=peak=true", "-f", "null", "-"])
@@ -209,7 +208,7 @@ pub fn run_signal_probes(video_path: &Path) -> Value {
     let silence_ratio = if dur > 0.0 { round_to(dead_air / dur, 3) } else { 0.0 };
 
     // Visual scene-cut cadence
-    let sc_err = Command::new("ffmpeg")
+    let sc_err = crate::util::cmd("ffmpeg")
         .args(["-hide_banner", "-nostats", "-i"])
         .arg(video_path)
         .args(["-vf", "scale=320:-2,select='gt(scene,0.28)',showinfo", "-an", "-f", "null", "-"])

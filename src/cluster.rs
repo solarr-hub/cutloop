@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
 
@@ -216,7 +215,7 @@ pub fn sync_to_cloud(scope: &str) -> Result<Value, String> {
 
     // Use rclone for direct Google Drive (`gdrive:CutLoop`), OneDrive (`onedrive:CutLoop`), Dropbox (`dropbox:CutLoop`), S3/R2
     let target = format!("{}/{}", remote.trim_end_matches('/'), scope);
-    let out = Command::new("rclone")
+    let out = crate::util::cmd("rclone")
         .args(["copy", &src_dir.to_string_lossy(), &target, "--transfers", "4"])
         .output()
         .map_err(|_| "Install `rclone` (https://rclone.org) or pick `local_folder` pointing to your Google Drive / OneDrive / Dropbox desktop sync folder.".to_string())?;

@@ -16,7 +16,6 @@ use serde_json::{Value, json};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::process::Command as AsyncCommand;
 use tokio_tungstenite::tungstenite::Message;
 
 pub fn chrome_profile_dir() -> PathBuf {
@@ -86,7 +85,7 @@ pub fn open_login_browser(platform: Option<&str>) -> Result<Value, String> {
             "https://www.tiktok.com/tiktokstudio/upload",
         ],
     };
-    let mut cmd = std::process::Command::new(&chrome);
+    let mut cmd = crate::util::cmd(&chrome);
     cmd.arg(format!("--user-data-dir={}", profile.display()))
         .arg("--no-first-run")
         .arg("--no-default-browser-check");
@@ -222,7 +221,7 @@ pub async fn publish_via_chrome_cdp(
     let target_url = platform_upload_url(&acc.platform);
 
     // Launch headed-minimized (never --headless) with kill_on_drop(true) so zero orphan Chrome processes survive
-    let mut child = AsyncCommand::new(&chrome)
+    let mut child = crate::util::tokio_cmd(&chrome)
         .arg(format!("--remote-debugging-port={port}"))
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("--start-minimized")

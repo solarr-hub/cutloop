@@ -686,7 +686,7 @@ async fn api_source_frame(AxPath(clip_id): AxPath<String>, Query(q): Query<Frame
     if !src.is_file() {
         return Err(not_found("Source media missing"));
     }
-    let out = tokio::process::Command::new("ffmpeg")
+    let out = crate::util::tokio_cmd("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-ss", &format!("{:.3}", q.t.max(0.0)), "-i"])
         .arg(&src)
         .args(["-frames:v", "1", "-vf", &format!("scale={}:-2", q.w.clamp(160, 1920)), "-f", "image2", "-c:v", "mjpeg", "pipe:1"])

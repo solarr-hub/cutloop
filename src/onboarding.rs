@@ -14,12 +14,11 @@ use crate::vault::ensure_channel_vault;
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::process::Command;
 use std::time::Duration;
 
 fn cmd_exists(bin: &str) -> bool {
     let checker = if cfg!(windows) { "where" } else { "which" };
-    Command::new(checker).arg(bin).output().map(|o| o.status.success()).unwrap_or(false)
+    crate::util::cmd(checker).arg(bin).output().map(|o| o.status.success()).unwrap_or(false)
 }
 
 async fn http_alive(url: &str) -> bool {
@@ -317,7 +316,7 @@ pub async fn run_interactive_demo() -> Result<Value, String> {
 
     let demo_src = uploads_dir().join("demo_sample_source.mp4");
     if !demo_src.is_file() {
-        let out = Command::new("ffmpeg")
+        let out = crate::util::cmd("ffmpeg")
             .args([
                 "-y",
                 "-f",

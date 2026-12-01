@@ -18,7 +18,6 @@ use crate::router::{Endpoint, chat_completion, chat_json, editor_endpoint};
 use crate::vault::load_channel_profile;
 use serde_json::{Value, json};
 use std::path::Path;
-use std::process::Command;
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -66,7 +65,7 @@ pub async fn dub_clip_to_language(clip: &ClipRecord, lang_code: &str, voice_over
     let dubbed_mp4 = out_dir.join(format!("{}_{}.mp4", clip.id, lang_code));
     let mut rendered = false;
     if tts_status.is_ok() && Path::new(&clip.export_path).is_file() {
-        let mux = Command::new("ffmpeg")
+        let mux = crate::util::cmd("ffmpeg")
             .args([
                 "-y",
                 "-i",
@@ -157,7 +156,7 @@ pub fn detect_audio_beats(media_path: &Path) -> Value {
     if !media_path.is_file() {
         return json!({"bpm": 120.0, "beats": [], "note": "File not found"});
     }
-    let out = Command::new("ffmpeg")
+    let out = crate::util::cmd("ffmpeg")
         .args(["-v", "error", "-i", &media_path.to_string_lossy(), "-ac", "1", "-ar", "16000", "-f", "s16le", "-"])
         .output();
     let Ok(o) = out else {
@@ -269,7 +268,7 @@ pub fn compute_video_phash(video_path: &Path) -> Option<String> {
     }
     let tmp = tempfile::tempdir().ok()?;
     let frame = tmp.path().join("mid.jpg");
-    let ok = Command::new("ffmpeg")
+    let ok = crate::util::cmd("ffmpeg")
         .args(["-y", "-ss", "1.0", "-i", &video_path.to_string_lossy(), "-frames:v", "1", "-q:v", "5", &frame.to_string_lossy()])
         .output()
         .map(|o| o.status.success())

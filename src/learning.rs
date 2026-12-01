@@ -713,7 +713,7 @@ pub async fn job_manual_edit(ctx: &JobCtx, payload: &Value) -> Result<Value, Str
 // ---------------------------------------------------------------------------
 
 async fn ytdlp_download(ctx: &JobCtx, url: &str, out_mp4: &Path, pct_from: f64, pct_to: f64) -> Result<(), String> {
-    let mut child = tokio::process::Command::new("yt-dlp")
+    let mut child = crate::util::tokio_cmd("yt-dlp")
         .args(["--newline", "--no-playlist", "-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best", "--merge-output-format", "mp4", "-o"])
         .arg(out_mp4)
         .arg("--")

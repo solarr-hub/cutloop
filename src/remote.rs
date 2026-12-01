@@ -11,7 +11,7 @@ use qrcode::QrCode;
 use qrcode::render::svg;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{LazyLock, Mutex};
 
 struct TunnelState {
@@ -47,7 +47,7 @@ pub fn generate_qr_svg(url: &str) -> Result<String, String> {
 
 /// Detect Tailscale IPv4 or MagicDNS URL if `tailscale` is installed & logged in.
 pub fn detect_tailscale_url(port: u16) -> Option<String> {
-    let out = Command::new("tailscale").args(["ip", "-4"]).output().ok()?;
+    let out = crate::util::cmd("tailscale").args(["ip", "-4"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -102,7 +102,7 @@ pub fn remote_status() -> Value {
 
 fn cmd_exists(bin: &str) -> bool {
     let checker = if cfg!(windows) { "where" } else { "which" };
-    Command::new(checker).arg(bin).output().map(|o| o.status.success()).unwrap_or(false)
+    crate::util::cmd(checker).arg(bin).output().map(|o| o.status.success()).unwrap_or(false)
 }
 
 /// Start Cloudflare Quick Tunnel (`trycloudflare.com` — free, zero account), Named Tunnel (with token),
@@ -131,7 +131,7 @@ pub fn start_tunnel(mode: &str, token_override: Option<&str>) -> Result<Value, S
                 return Err("cloudflared is not installed. Install it from https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/".into());
             }
             let local_url = format!("http://127.0.0.1:{}", s.port);
-            let mut cmd = Command::new("cloudflared");
+            let mut cmd = crate::util::cmd("cloudflared");
             if mode == "cloudflare_named" {
                 let tok = token_override
                     .filter(|t| !t.trim().is_empty())
@@ -211,20 +211,20 @@ pub fn launch_desktop_window(url: &str) {
         ];
         for exe in candidates {
             if std::path::Path::new(exe).is_file()
-                && Command::new(exe).args([app_arg.as_str(), "--window-size=1440,920"]).spawn().is_ok()
+                && crate::util::cmd(exe).args([app_arg.as_str(), "--window-size=1440,920"]).spawn().is_ok()
             {
                 return;
             }
         }
-        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+        let _ = crate::util::cmd("cmd").args(["/C", "start", "", url]).spawn();
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open").arg(url).spawn();
+        let _ = crate::util::cmd("open").arg(url).spawn();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+        let _ = crate::util::cmd("xdg-open").arg(url).spawn();
     }
 }
 

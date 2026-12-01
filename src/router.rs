@@ -214,7 +214,7 @@ pub fn plan_inspection_times(dur: f64, caption_peak: Option<f64>) -> Vec<(String
 }
 
 async fn extract_frame(video: &Path, t: f64, dest: &Path) -> bool {
-    tokio::process::Command::new("ffmpeg")
+    crate::util::tokio_cmd("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "error", "-ss", &format!("{t:.3}"), "-i"])
         .arg(video)
         .args(["-frames:v", "1", "-vf", "scale=-2:640", "-q:v", "4"])
@@ -247,7 +247,7 @@ pub fn build_contact_sheet(frames: &[PathBuf], out: &Path) -> Option<PathBuf> {
 async fn audio_excerpt_b64(video: &Path) -> Option<String> {
     let tmp = tempfile::tempdir().ok()?;
     let wav = tmp.path().join("eyes.wav");
-    let ok = tokio::process::Command::new("ffmpeg")
+    let ok = crate::util::tokio_cmd("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "error", "-t", "20", "-i"])
         .arg(video)
         .args(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])

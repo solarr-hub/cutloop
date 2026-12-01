@@ -65,6 +65,32 @@ pub fn absolute(p: &Path) -> PathBuf {
     std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// Windows `CREATE_NO_WINDOW`: the double-click desktop build is a GUI-subsystem app, so every
+/// console child (ffmpeg, ffprobe, nvidia-smi, yt-dlp, ollama…) would otherwise flash a black window.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A `std::process::Command` that never pops up a console window on Windows.
+pub fn cmd(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut c = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
+/// A `tokio::process::Command` that never pops up a console window on Windows.
+pub fn tokio_cmd(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    #[allow(unused_mut)]
+    let mut c = tokio::process::Command::new(program);
+    #[cfg(windows)]
+    c.creation_flags(CREATE_NO_WINDOW);
+    c
+}
+
 /// Validate a user-supplied remote media URL before it reaches `yt-dlp` (or any CLI tool).
 /// Rejects option injection (`--exec=...`), non-http(s) schemes, whitespace and control chars.
 pub fn validate_remote_media_url(raw: &str) -> Result<String, String> {

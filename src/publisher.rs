@@ -214,7 +214,7 @@ pub async fn pick_thumbnail(clip: &ClipRecord) -> Option<PathBuf> {
     for i in 0..6 {
         let t = (dur * (0.08 + 0.16 * i as f64)).min(dur - 0.2).max(0.0);
         let p = tmp.path().join(format!("c{i}.jpg"));
-        let ok = tokio::process::Command::new("ffmpeg")
+        let ok = crate::util::tokio_cmd("ffmpeg")
             .args(["-y", "-hide_banner", "-loglevel", "error", "-ss", &format!("{t:.2}"), "-i"])
             .arg(&src)
             .args(["-frames:v", "1", "-vf", "scale=-2:480"])
@@ -235,7 +235,7 @@ pub async fn pick_thumbnail(clip: &ClipRecord) -> Option<PathBuf> {
     }
     let (_, t) = best?;
     let out = thumbnail_path(clip);
-    let ok = tokio::process::Command::new("ffmpeg")
+    let ok = crate::util::tokio_cmd("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "error", "-ss", &format!("{t:.2}"), "-i"])
         .arg(&src)
         .args(["-frames:v", "1", "-q:v", "2"])

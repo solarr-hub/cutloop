@@ -14,7 +14,7 @@ use crate::probes::{detect_silences, has_audio_stream, media_duration};
 use crate::util::absolute;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::LazyLock;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
@@ -24,7 +24,7 @@ static BEST_ENCODER: LazyLock<Vec<String>> = LazyLock::new(|| {
     if pref == "libx264" {
         return x264();
     }
-    let enc_list = Command::new("ffmpeg")
+    let enc_list = crate::util::cmd("ffmpeg")
         .args(["-hide_banner", "-encoders"])
         .output()
         .ok()
@@ -32,7 +32,7 @@ static BEST_ENCODER: LazyLock<Vec<String>> = LazyLock::new(|| {
         .unwrap_or_default();
 
     if (pref == "auto" || pref == "h264_nvenc") && enc_list.contains("h264_nvenc") {
-        let ok = Command::new("ffmpeg")
+        let ok = crate::util::cmd("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1", "-c:v", "h264_nvenc", "-f", "null", "-"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -454,7 +454,7 @@ pub fn parse_progress_line(line: &str) -> Option<f64> {
 
 /// Run FFmpeg, streaming progress (mapped into `[pct_from, pct_to]`) to the job feed.
 pub async fn run_ffmpeg(args: &[String], cwd: Option<&Path>, expected: f64, ctx: &JobCtx, pct_from: f64, pct_to: f64, label: &str) -> Result<(), String> {
-    let mut cmd = tokio::process::Command::new("ffmpeg");
+    let mut cmd = crate::util::tokio_cmd("ffmpeg");
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     if let Some(d) = cwd {
         cmd.current_dir(d);

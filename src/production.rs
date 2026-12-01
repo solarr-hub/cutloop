@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -108,7 +107,7 @@ pub fn measure_hook_motion_0_3s(video_path: &Path) -> f64 {
     let f1 = tmp.path().join("h1.jpg");
     let f2 = tmp.path().join("h2.jpg");
     for (ts, out) in [("0.25", &f1), ("2.2", &f2)] {
-        let _ = Command::new("ffmpeg")
+        let _ = crate::util::cmd("ffmpeg")
             .args(["-y", "-ss", ts, "-i", &video_path.to_string_lossy(), "-frames:v", "1", "-vf", "scale=160:-1", "-q:v", "5", &out.to_string_lossy()])
             .output();
     }
@@ -334,7 +333,7 @@ pub fn analyze_motion_reframe(video_path: &Path) -> Value {
         return json!({"center_x": 0.5, "trajectory": [], "crop_expr": "crop=ih*9/16:ih:(iw-ih*9/16)/2:0", "samples": 0});
     };
     let pattern = tmp.path().join("f_%02d.jpg");
-    let _ = Command::new("ffmpeg")
+    let _ = crate::util::cmd("ffmpeg")
         .args(["-y", "-i", &video_path.to_string_lossy(), "-vf", "fps=0.5,scale=160:-1", "-frames:v", "12", "-q:v", "6", &pattern.to_string_lossy()])
         .output();
 
@@ -557,7 +556,7 @@ pub async fn synthesize_tts(text: &str, voice_override: Option<&str>, out_path: 
     fs::write(&raw_out, &bytes).map_err(|e| e.to_string())?;
 
     // Trim trailing/leading silences & normalize voiceover cleanly to -14 LUFS
-    let norm = Command::new("ffmpeg")
+    let norm = crate::util::cmd("ffmpeg")
         .args([
             "-y",
             "-i",

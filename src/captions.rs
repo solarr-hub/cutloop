@@ -503,7 +503,7 @@ pub fn transcript_cache_path(media: &Path) -> PathBuf {
 }
 
 async fn extract_wav(media: &Path, dest: &Path) -> Result<(), String> {
-    let out = tokio::process::Command::new("ffmpeg")
+    let out = crate::util::tokio_cmd("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(media)
         .args(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
@@ -551,7 +551,7 @@ async fn transcribe_whisper_cpp(wav: &Path) -> Result<Transcript, String> {
         return Err("WHISPER_CPP_MODEL is not set".into());
     }
     let out_base = wav.with_extension("wcpp");
-    let out = tokio::process::Command::new(&s.whisper_cpp_bin)
+    let out = crate::util::tokio_cmd(&s.whisper_cpp_bin)
         .args(["-m", &s.whisper_cpp_model, "-f"])
         .arg(wav)
         .args(["-ml", "1", "-sow", "-oj", "-of"])

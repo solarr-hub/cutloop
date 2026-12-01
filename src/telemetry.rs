@@ -10,7 +10,6 @@ use chrono::{Datelike, TimeZone, Utc};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use sysinfo::{Disks, ProcessesToUpdate, System};
@@ -64,7 +63,7 @@ pub fn gpus() -> Vec<Value> {
             && t.elapsed() < Duration::from_secs(3) {
                 return v.clone();
             }
-    let v = Command::new("nvidia-smi")
+    let v = crate::util::cmd("nvidia-smi")
         .args(["--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw", "--format=csv,noheader,nounits"])
         .output()
         .ok()
