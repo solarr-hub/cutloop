@@ -130,6 +130,103 @@ pub fn set_password(plain: &str) -> Result<(), String> {
     save_env_updates(&updates)
 }
 
+/// Rotate the HMAC session secret so every active cookie is immediately invalidated.
+pub fn revoke_all_sessions() -> Result<(), String> {
+    let mut sec = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut sec);
+    let mut updates = HashMap::new();
+    updates.insert("CUTLOOP_SESSION_SECRET".into(), hex::encode(sec));
+    save_env_updates(&updates)
+}
+
+/// Authenticated symmetric encryption for stored OAuth tokens / secrets at rest in SQLite.
+/// Format: `enc1:<nonce_hex>:<ciphertext_hex>:<hmac_hex>` using SHA-256 CTR + HMAC-SHA256.
+pub fn encrypt_secret(plaintext: &str) -> String {
+    if plaintext.is_empty() {
+        return String::new();
+    }
+    let key = effective_secret();
+    let mut nonce = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let ct = xor_keystream(key.as_bytes(), &nonce, plaintext.as_bytes());
+    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).expect("HMAC accepts any key");
+    mac.update(b"enc1:");
+    mac.update(&nonce);
+    mac.update(&ct);
+    let tag = mac.finalize().into_bytes();
+    format!("enc1:{}:{}:{}", hex::encode(nonce), hex::encode(ct), hex::encode(tag))
+}
+
+/// Decrypt a secret encrypted with [`encrypt_secret`]. Plain legacy values pass through safely.
+pub fn decrypt_secret(stored: &str) -> Result<String, String> {
+    if stored.is_empty() {
+        return Ok(String::new());
+    }
+    let Some(rest) = stored.strip_prefix("enc1:") else {
+        return Ok(stored.to_string());
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() != 3 {
+        return Err("Malformed encrypted secret".into());
+    }
+    let nonce = hex::decode(parts[0]).map_err(|_| "Invalid nonce".to_string())?;
+    let ct = hex::decode(parts[1]).map_err(|_| "Invalid ciphertext".to_string())?;
+    let tag = hex::decode(parts[2]).map_err(|_| "Invalid tag".to_string())?;
+    let key = effective_secret();
+    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(|_| "HMAC key error".to_string())?;
+    mac.update(b"enc1:");
+    mac.update(&nonce);
+    mac.update(&ct);
+    let expected = mac.finalize().into_bytes();
+    if !constant_time_eq(&tag, &expected) {
+        return Err("Secret authentication failed (session secret rotated?)".into());
+    }
+    let plain = xor_keystream(key.as_bytes(), &nonce, &ct);
+    String::from_utf8(plain).map_err(|_| "Invalid UTF-8 in secret".to_string())
+}
+
+fn xor_keystream(key: &[u8], nonce: &[u8], data: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    let mut out = Vec::with_capacity(data.len());
+    let mut block_idx: u32 = 0;
+    let mut offset = 0;
+    while offset < data.len() {
+        let mut h = Sha256::new();
+        h.update(key);
+        h.update(nonce);
+        h.update(block_idx.to_be_bytes());
+        let ks = h.finalize();
+        for b in ks {
+            if offset >= data.len() {
+                break;
+            }
+            out.push(data[offset] ^ b);
+            offset += 1;
+        }
+        block_idx = block_idx.wrapping_add(1);
+    }
+    out
+}
+
+/// Verify a distributed worker bearer token (`Authorization: Bearer <token>` or `X-CutLoop-Worker-Token`).
+pub fn verify_worker_token(headers: &HeaderMap, expected: &str) -> bool {
+    if expected.trim().is_empty() {
+        return !is_password_enabled();
+    }
+    let provided = headers
+        .get("x-cutloop-worker-token")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        })
+        .unwrap_or("")
+        .trim();
+    !provided.is_empty() && constant_time_eq(provided.as_bytes(), expected.trim().as_bytes())
+}
+
 pub fn verify_password(plain: &str) -> bool {
     let s = load_settings();
     if s.password_salt.is_empty() || s.password_hash.is_empty() {
@@ -293,5 +390,23 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("cookie", HeaderValue::from_static("a=1; cutloop_session=abc.def; b=2"));
         assert_eq!(session_cookie_value(&h).as_deref(), Some("abc.def"));
+    }
+
+    #[test]
+    fn secret_encryption_roundtrip_and_tamper() {
+        let enc = encrypt_secret("oauth-refresh-token-12345");
+        assert!(enc.starts_with("enc1:"));
+        assert_eq!(decrypt_secret(&enc).unwrap(), "oauth-refresh-token-12345");
+        let tampered = format!("{enc}00");
+        assert!(decrypt_secret(&tampered).is_err());
+        assert_eq!(decrypt_secret("legacy-plain").unwrap(), "legacy-plain");
+    }
+
+    #[test]
+    fn worker_token_verification() {
+        let mut h = HeaderMap::new();
+        h.insert("authorization", HeaderValue::from_static("Bearer top-secret-worker"));
+        assert!(verify_worker_token(&h, "top-secret-worker"));
+        assert!(!verify_worker_token(&h, "wrong-secret"));
     }
 }

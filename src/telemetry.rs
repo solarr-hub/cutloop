@@ -15,7 +15,12 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use sysinfo::{Disks, ProcessesToUpdate, System};
 
-static SYS: LazyLock<Mutex<System>> = LazyLock::new(|| Mutex::new(System::new()));
+static SYS: LazyLock<Mutex<System>> = LazyLock::new(|| {
+    let mut s = System::new_all();
+    s.refresh_cpu_all();
+    s.refresh_memory();
+    Mutex::new(s)
+});
 type Timed<T> = Option<(Instant, T)>;
 static GPU_CACHE: LazyLock<Mutex<Timed<Vec<Value>>>> = LazyLock::new(|| Mutex::new(None));
 static STORAGE_CACHE: LazyLock<Mutex<Timed<Value>>> = LazyLock::new(|| Mutex::new(None));
