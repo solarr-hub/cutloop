@@ -984,13 +984,17 @@ pub const PROVIDER_KEYS: &[&str] = &[
     "LLAMACPP_CTX_SIZE", "LLAMACPP_MAX_TOKENS", "LLAMACPP_GPU_LAYERS",
     "ZERNIO_API_KEY", "ZERNIO_BASE_URL", "PUBLISH_DRIVER_CHAIN", "CHROME_BINARY_PATH", "CHROME_DRY_RUN",
     "COMFYUI_BASE_URL", "COMFYUI_IMAGE_MODEL", "COMFYUI_VIDEO_MODEL", "IMAGE_GEN_BASE_URL", "IMAGE_GEN_API_KEY",
+    "OLLAMA_NUM_CTX", "SWARM_EXECUTION_MODE", "SWARM_MAX_AGENTS_PER_CLIP", "SWARM_AUTO_PARALLEL_THRESHOLD",
+    "MAX_KV_SLOTS", "VLLM_CHANNEL_LORA_MAP",
 ];
 
 async fn api_get_providers() -> ApiResult {
     let s = load_settings();
     ok(json!({
         "editor_provider": s.editor_provider, "editor_base_url": s.editor_base_url, "editor_model": s.editor_model,
+        "editor_has_key": !s.editor_api_key.is_empty() && s.editor_api_key != "ollama" && s.editor_api_key != "local",
         "vision_provider": s.vision_provider, "vision_base_url": s.vision_base_url, "vision_model": s.vision_model,
+        "vision_has_key": !s.vision_api_key.is_empty() && s.vision_api_key != "ollama" && s.vision_api_key != "local",
         "vision_contact_sheet": s.vision_contact_sheet, "vision_send_audio": s.vision_send_audio,
         "teacher_enabled": s.teacher_enabled, "teacher_base_url": s.teacher_base_url, "teacher_model": s.teacher_model, "teacher_has_key": !s.teacher_api_key.is_empty(),
         "openpipe_enabled": s.openpipe_enabled, "openpipe_base_url": s.openpipe_base_url, "openpipe_has_key": !s.openpipe_api_key.is_empty(),
@@ -1032,6 +1036,7 @@ async fn api_save_providers(Json(body): Json<UpdateProvidersReq>) -> ApiResult {
     let rejected: Vec<String> = body.updates.keys().filter(|k| !allowed.contains(k.as_str())).cloned().collect();
     let filtered: HashMap<String, String> = body.updates.into_iter().filter(|(k, _)| allowed.contains(k.as_str())).collect();
     save_env_updates(&filtered).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    telemetry::invalidate_model_cache().await;
     let mut keys: Vec<&String> = filtered.keys().collect();
     keys.sort();
     ok(json!({"ok": true, "updated_keys": keys, "rejected_keys": rejected, "restart_needed": filtered.keys().any(|k| ["QUEUE_BACKEND", "MAX_CONCURRENT_WORKERS", "REDIS_URL", "MAX_UPLOAD_MB", "VIDEO_ENCODER"].contains(&k.as_str()))}))
@@ -1042,10 +1047,20 @@ struct TestProvReq {
     base_url: String,
     #[serde(default)]
     api_key: String,
+    #[serde(default)]
+    role: String,
 }
 
 async fn api_test_provider(Json(body): Json<TestProvReq>) -> ApiResult {
-    ok(probe_endpoint(&body.base_url, &body.api_key).await)
+    let s = load_settings();
+    let key = if !body.api_key.trim().is_empty() && body.api_key.trim() != "local" {
+        body.api_key.trim().to_string()
+    } else if body.role == "vision" || body.base_url.trim_end_matches('/') == s.vision_base_url.trim_end_matches('/') {
+        s.vision_api_key
+    } else {
+        s.editor_api_key
+    };
+    ok(probe_endpoint(&body.base_url, &key).await)
 }
 
 // ---------------------------------------------------------------------------

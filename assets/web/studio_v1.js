@@ -143,16 +143,17 @@
   function renderWizFinalSummary() {
     const el = $("wizFinalSummary");
     if (!el) return;
-    const prov = $("wizProv")?.value || "ollama";
+    const prov = $("wizProv")?.value || "anthropic";
     const url = $("wizBaseUrl")?.value || "";
     const ed = $("wizEdModel")?.value || "";
+    const vprov = $("wizVisProv")?.value || prov;
     const vis = $("wizVisModel")?.value || "";
     const team = $("wizTeamPreset")?.value || "growth_squad";
     const ag = $("wizAgentCount")?.value || "5";
     const pw = ($("wizPass")?.value || "").trim();
     el.innerHTML = `
-      <div><strong>AI Provider:</strong> <span class="tag tag-sky">${esc(prov)}</span> · <span class="mono">${esc(url)}</span></div>
-      <div><strong>Models:</strong> Editor <code>${esc(ed)}</code> · VL Eyes <code>${esc(vis)}</code></div>
+      <div><strong>Editor Brain:</strong> <span class="tag tag-sky">${esc(prov)}</span> <code>${esc(ed)}</code> · <span class="mono">${esc(url)}</span></div>
+      <div><strong>VL Eyes (Vision):</strong> <span class="tag tag-purple">${esc(vprov)}</span> <code>${esc(vis)}</code></div>
       <div><strong>Swarm Team:</strong> <code>${esc(team)}</code> (${esc(ag)} agents · safe KV slots: <code>${esc(hwCache?.kv_slots?.safe_parallel_slots || 4)}</code>)</div>
       <div><strong>Studio Lock:</strong> ${pw.length >= 8 ? `<span class="tag tag-green">PBKDF2 Password Armed</span>` : `<span class="tag">Open Local Mode</span>`}</div>
     `;
@@ -163,12 +164,21 @@
       c.classList.toggle("selected", c.dataset.quickMode === mode);
     });
     const wrap = $("wizTiersWrap");
-    if (mode === "openrouter") {
+    if (mode === "antigravity") {
+      selectedTierId = "antigravity_native";
+      wrap?.classList.add("hidden");
+      applySelectedTierToInputs();
+    } else if (mode === "claude_gemini") {
+      selectedTierId = "claude_gemini_direct";
+      wrap?.classList.add("hidden");
+      applySelectedTierToInputs();
+    } else if (mode === "openrouter") {
       selectedTierId = "openrouter_cloud";
       wrap?.classList.add("hidden");
       applySelectedTierToInputs();
     } else if (mode === "local") {
-      selectedTierId = hwCache?.recommended_tier === "openrouter_cloud" ? "cpu_16gb" : (hwCache?.recommended_tier || "gpu_8_12gb");
+      const rec = hwCache?.recommended_tier || "gpu_8_12gb";
+      selectedTierId = rec.includes("openrouter") || rec.includes("claude") || rec.includes("gemini") || rec.includes("antigravity") ? "cpu_16gb" : rec;
       wrap?.classList.add("hidden");
       applySelectedTierToInputs();
     } else {
@@ -194,12 +204,12 @@
     if (!modal) return;
     modal.classList.remove("hidden");
     setWizStep(1);
-    $("wizHwBox").innerHTML = `<div class="sub">Scanning CPU, RAM, GPU/VRAM, Encoder, Ollama, FFmpeg…</div>`;
+    $("wizHwBox").innerHTML = `<div class="sub">Scanning CPU, RAM, GPU/VRAM, Encoder, Antigravity CLI, Ollama, FFmpeg…</div>`;
     try {
       hwCache = await api("/api/onboarding/hardware");
-      selectedTierId = hwCache.recommended_tier;
+      selectedTierId = "antigravity_native";
       renderWizardHardware();
-      pickQuickMode(selectedTierId === "openrouter_cloud" ? "openrouter" : "local");
+      pickQuickMode("antigravity");
     } catch (e) {
       $("wizHwBox").innerHTML = `<div class="sub" style="color:#fca5a5;">Hardware scan error: ${esc(e.message)}</div>`;
     }
@@ -254,6 +264,8 @@
     if ($("wizProv")) $("wizProv").value = t.provider;
     if ($("wizBaseUrl")) $("wizBaseUrl").value = t.base_url;
     if ($("wizEdModel")) $("wizEdModel").value = t.editor_model;
+    if ($("wizVisProv")) $("wizVisProv").value = t.vision_provider || t.provider;
+    if ($("wizVisUrl")) $("wizVisUrl").value = t.vision_base_url || t.base_url;
     if ($("wizVisModel")) $("wizVisModel").value = t.vision_model;
     if ($("wizTeamPreset")) $("wizTeamPreset").value = t.recommended_preset;
     if ($("wizAgentCount")) $("wizAgentCount").value = t.recommended_agents;
@@ -412,8 +424,8 @@
       EDITOR_PROVIDER: $("wizProv").value.trim(),
       EDITOR_BASE_URL: $("wizBaseUrl").value.trim(),
       EDITOR_MODEL: $("wizEdModel").value.trim(),
-      VISION_PROVIDER: $("wizProv").value.trim(),
-      VISION_BASE_URL: $("wizBaseUrl").value.trim(),
+      VISION_PROVIDER: ($("wizVisProv")?.value || $("wizProv").value).trim(),
+      VISION_BASE_URL: ($("wizVisUrl")?.value || $("wizBaseUrl").value).trim(),
       VISION_MODEL: $("wizVisModel").value.trim(),
       AGENT_TEAM_PRESET: $("wizTeamPreset").value,
       AGENT_COUNT: $("wizAgentCount").value,
@@ -422,10 +434,11 @@
       LLAMACPP_MAX_TOKENS: $("wizMaxTokens").value || "4096",
       MAX_KV_SLOTS: String(hwCache?.kv_slots?.safe_parallel_slots || 4),
     };
-    if ($("wizApiKey").value.trim()) {
-      updates.EDITOR_API_KEY = $("wizApiKey").value.trim();
-      updates.VISION_API_KEY = $("wizApiKey").value.trim();
-    }
+    const edKey = ($("wizApiKey")?.value || "").trim();
+    const visKey = ($("wizVisKey")?.value || "").trim();
+    if (edKey) updates.EDITOR_API_KEY = edKey;
+    if (visKey) updates.VISION_API_KEY = visKey;
+    else if (edKey && updates.VISION_PROVIDER === updates.EDITOR_PROVIDER) updates.VISION_API_KEY = edKey;
     await api("/api/onboarding/complete", { method: "POST", body: JSON.stringify({ updates }) });
     if (pw.length >= 8) {
       await api("/api/auth/set-password", { method: "POST", body: JSON.stringify({ password: pw }) });
@@ -537,11 +550,11 @@
       const [hw, ch] = await Promise.all([api("/api/onboarding/hardware"), api("/api/channels")]);
       if (!hw.onboarding_completed && (ch.channels || []).length === 0) {
         hwCache = hw;
-        selectedTierId = hw.recommended_tier;
+        selectedTierId = "antigravity_native";
         $("onboardingModal")?.classList.remove("hidden");
         setWizStep(1);
         renderWizardHardware();
-        pickQuickMode(selectedTierId === "openrouter_cloud" ? "openrouter" : "local");
+        pickQuickMode("antigravity");
       }
     } catch {}
   }, 900);
@@ -1469,10 +1482,15 @@
     }
   });
 
-  // Extra quick presets for Tesla P40 (llama.cpp) and OpenRouter (No GPU)
+  // Quick presets for Antigravity Native (Opus 5.5 + Gemini 4 Neon), Claude+Gemini API, OpenRouter, and Local GPU/CPU
   const V1_PRESETS = {
-    llamacpp_p40: { prov: "llamacpp", url: "http://127.0.0.1:8081/v1", model: "qwen3-30b-a3b-q4_k_m.gguf", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen2.5vl:7b" },
-    openrouter: { prov: "openrouter", url: "https://openrouter.ai/api/v1", model: "qwen/qwen3-30b-a3b:free", vurl: "https://openrouter.ai/api/v1", vmodel: "qwen/qwen2.5-vl-72b-instruct:free" },
+    antigravity_native: { prov: "antigravity", url: "antigravity://local", model: "claude-opus-5-5-medium", vprov: "antigravity", vurl: "antigravity://local", vmodel: "gemini-4-neon-medium" },
+    antigravity_max: { prov: "antigravity", url: "antigravity://local", model: "claude-opus-5-5-high", vprov: "antigravity", vurl: "antigravity://local", vmodel: "gemini-4-neon-high" },
+    claude_gemini: { prov: "anthropic", url: "https://api.anthropic.com/v1", model: "claude-sonnet-4-5", vprov: "gemini", vurl: "https://generativelanguage.googleapis.com/v1beta/openai", vmodel: "gemini-2.5-flash" },
+    claude_gemini_or: { prov: "openrouter", url: "https://openrouter.ai/api/v1", model: "anthropic/claude-sonnet-4", vprov: "openrouter", vurl: "https://openrouter.ai/api/v1", vmodel: "google/gemini-2.5-flash" },
+    gemini_direct: { prov: "gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-pro", vprov: "gemini", vurl: "https://generativelanguage.googleapis.com/v1beta/openai", vmodel: "gemini-2.5-flash" },
+    llamacpp_p40: { prov: "llamacpp", url: "http://127.0.0.1:8081/v1", model: "qwen3-30b-a3b-q4_k_m.gguf", vprov: "ollama", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen2.5vl:7b" },
+    openrouter: { prov: "openrouter", url: "https://openrouter.ai/api/v1", model: "qwen/qwen3-30b-a3b:free", vprov: "openrouter", vurl: "https://openrouter.ai/api/v1", vmodel: "qwen/qwen2.5-vl-72b-instruct:free" },
   };
   document.querySelectorAll("[data-v1-preset]").forEach((btn) =>
     btn.addEventListener("click", () => {
@@ -1481,6 +1499,7 @@
       if ($("pEdProv")) $("pEdProv").value = pr.prov;
       if ($("pEdUrl")) $("pEdUrl").value = pr.url;
       if ($("pEdModel")) $("pEdModel").value = pr.model;
+      if ($("pVisProv")) $("pVisProv").value = pr.vprov || pr.prov;
       if ($("pVisUrl")) $("pVisUrl").value = pr.vurl;
       if ($("pVisModel")) $("pVisModel").value = pr.vmodel;
       showToast(`Loaded ${btn.dataset.v1Preset} preset — click Save Providers`);

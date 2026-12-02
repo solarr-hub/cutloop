@@ -185,9 +185,14 @@ fn ollama_root(base_url: &str) -> Option<String> {
     b.strip_suffix("/v1").map(String::from)
 }
 
+pub async fn invalidate_model_cache() {
+    let mut g = MODEL_CACHE.lock().await;
+    *g = None;
+}
+
 /// Endpoint health + loaded models (Ollama `/api/ps`, OpenAI `/models`).
 /// Single-flight cached for 15 s (holding the async mutex across refresh eliminates thundering herds),
-/// deduplicates identical endpoint URLs, and skips `/api/ps` when the base endpoint is unreachable.
+/// deduplicates identical `(url, key)` pairs, and skips `/api/ps` when the base endpoint is unreachable.
 pub async fn model_health() -> Value {
     let mut g = MODEL_CACHE.lock().await;
     if let Some((t, v)) = g.as_ref()
@@ -198,7 +203,7 @@ pub async fn model_health() -> Value {
     let s = load_settings();
     let mut endpoints = Vec::new();
     let mut seen_ps = HashSet::new();
-    let mut probed_urls: HashMap<String, Value> = HashMap::new();
+    let mut probed_urls: HashMap<(String, String), Value> = HashMap::new();
     for (role, provider, url, key, model) in [
         ("editor", s.editor_provider.clone(), s.editor_base_url.clone(), s.editor_api_key.clone(), s.editor_model.clone()),
         ("vision", s.vision_provider.clone(), s.vision_base_url.clone(), s.vision_api_key.clone(), s.vision_model.clone()),
@@ -207,11 +212,12 @@ pub async fn model_health() -> Value {
         if url.is_empty() || (role == "stt" && matches!(s.stt_provider.as_str(), "none" | "whisper_cpp")) {
             continue;
         }
-        let probe = if let Some(cached) = probed_urls.get(&url) {
+        let cache_key = (url.clone(), key.clone());
+        let probe = if let Some(cached) = probed_urls.get(&cache_key) {
             cached.clone()
         } else {
             let p = probe_endpoint(&url, &key).await;
-            probed_urls.insert(url.clone(), p.clone());
+            probed_urls.insert(cache_key, p.clone());
             p
         };
         let is_ok = probe["ok"].as_bool().unwrap_or(false);
@@ -239,7 +245,18 @@ pub async fn model_health() -> Value {
             "latency_ms": probe["latency_ms"],
             "error": probe["error"],
             "available_models": probe["models"].as_array().map(|a| a.len()).unwrap_or(0),
-            "model_listed": probe["models"].as_array().map(|a| a.iter().any(|m| m.as_str() == Some(model.as_str()))).unwrap_or(false),
+            "model_listed": probe["models"]
+                .as_array()
+                .map(|a| {
+                    let norm_agy = crate::router::normalize_agy_model(&model);
+                    a.iter().any(|m| {
+                        let s = m.as_str().unwrap_or("");
+                        s == model.as_str()
+                            || s == norm_agy.as_str()
+                            || s.strip_prefix("models/") == Some(model.as_str())
+                    })
+                })
+                .unwrap_or(false),
             "loaded": loaded
         }));
     }

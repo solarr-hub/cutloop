@@ -2,6 +2,23 @@
 
 All notable changes to **CutLoop** are documented in this file.
 
+## [1.6.0] - 2026-12-01
+
+### Added
+- **Native Antigravity CLI (`agy`) Integration — Opus 5.5 + Gemini 4 Neon (`src/router.rs`, `src/onboarding.rs`):**
+  - CutLoop now natively runs **Claude Opus 5.5** (`claude-opus-5-5-medium` / `claude-opus-5-5-high` / `opus-5.5`) for editing/scripts/titles and **Gemini 4 Neon** (`gemini-4-neon-medium` / `gemini-4-neon-high` / `gemini-4-neon`) for full **multimodal video + audio VL Eyes QA** directly through your signed-in Antigravity CLI (`antigravity://local`) — zero API keys and zero GPU VRAM required.
+  - Added automatic `agy` binary discovery (`AGY_EXECUTABLE`, `~/.local/bin/agy`, `PATH`), model alias normalization (`opus-5.5` → `claude-opus-5-5-medium`, `gemini-4-neon` → `gemini-4-neon-medium`), live `agy models` connection probing, and native rendered MP4 inspection via Gemini 4 Neon.
+- **Native Anthropic Claude & Google Gemini Direct HTTP APIs (`src/router.rs`, `src/onboarding.rs`):**
+  - Added native **Anthropic Messages API (`/v1/messages`)** support (`x-api-key`, `anthropic-version: 2023-06-01`, top-level `system` prompt, consecutive same-role turn merging, native base64 vision `image` blocks, and `/v1/models` connection probing) alongside **Google Gemini Direct** (`https://generativelanguage.googleapis.com/v1beta/openai`) and **OpenRouter** presets.
+  - Preserved **100% Free Local Models** (Ollama / `llama.cpp` / LM Studio / vLLM + 1-click Auto-Installer) right alongside as an instant 1-click option.
+- **Separate VL Eyes Provider & Key Controls (`assets/web/index.html`, `assets/web/app.js`, `assets/web/studio_v1.js`):**
+  - Added dedicated **VL Eyes Provider**, **VL Eyes Base URL**, **VL Eyes API Key**, and **👁️ Test VL Eyes Connection** buttons so Editor and Vision models run cleanly side-by-side.
+
+### Fixed
+- **Instant Model Health Telemetry Refresh (`src/telemetry.rs`, `src/server.rs`):** Saving provider credentials immediately invalidates the 15s model health cache, matches Gemini's `models/` prefix, and resolves Antigravity model aliases cleanly.
+- **Saved API Key Testing (`src/server.rs`):** `POST /api/providers/test` now falls back to saved `EDITOR_API_KEY` or `VISION_API_KEY` when testing from Settings without re-entering secrets.
+- **Settings Password Toast (`assets/web/app.js`):** Kept the active session signed in without an unnecessary reload after setting a Studio password.
+
 ## [1.5.1] - 2026-12-01
 
 ### Fixed

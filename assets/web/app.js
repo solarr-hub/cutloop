@@ -1267,7 +1267,10 @@
   async function loadProviders() {
     const [p, u] = await Promise.all([api("/api/providers"), api("/api/update/status")]);
     $("pEdProv").value = p.editor_provider; $("pEdModel").value = p.editor_model; $("pEdUrl").value = p.editor_base_url;
+    $("pEdKey").placeholder = p.editor_has_key ? "•••• set (leave blank to keep)" : "Anthropic / Gemini / OpenRouter key (blank for local)";
+    $("pVisProv").value = p.vision_provider || p.editor_provider;
     $("pVisUrl").value = p.vision_base_url; $("pVisModel").value = p.vision_model;
+    $("pVisKey").placeholder = p.vision_has_key ? "•••• set (leave blank to keep)" : "Gemini / Vision API key (blank to reuse or local)";
     $("pVisSheet").value = String(p.vision_contact_sheet); $("pVisAudio").value = String(p.vision_send_audio);
     $("pSttProv").value = p.stt_provider; $("pSttUrl").value = p.stt_base_url; $("pSttModel").value = p.stt_model; $("pWhisperModel").value = p.whisper_cpp_model;
     $("pTeachEn").value = String(p.teacher_enabled); $("pTeachModel").value = p.teacher_model; $("pTeachUrl").value = p.teacher_base_url;
@@ -1327,30 +1330,36 @@
   document.querySelectorAll("[data-preset]").forEach((b) => b.addEventListener("click", () => {
     const pr = PRESETS[b.dataset.preset];
     $("pEdProv").value = pr.prov; $("pEdUrl").value = pr.url; $("pEdModel").value = pr.model;
-    $("pVisUrl").value = pr.vurl; $("pVisModel").value = pr.vmodel;
+    $("pVisProv").value = pr.vprov || pr.prov; $("pVisUrl").value = pr.vurl; $("pVisModel").value = pr.vmodel;
     toast(`Loaded ${b.dataset.preset} preset — click Save Providers`);
   }));
   $("providersForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const updates = {
-      EDITOR_PROVIDER: $("pEdProv").value, EDITOR_BASE_URL: $("pEdUrl").value, EDITOR_MODEL: $("pEdModel").value,
-      VISION_BASE_URL: $("pVisUrl").value, VISION_MODEL: $("pVisModel").value, VISION_CONTACT_SHEET: $("pVisSheet").value, VISION_SEND_AUDIO: $("pVisAudio").value,
+      EDITOR_PROVIDER: $("pEdProv").value.trim(), EDITOR_BASE_URL: $("pEdUrl").value.trim(), EDITOR_MODEL: $("pEdModel").value.trim(),
+      VISION_PROVIDER: $("pVisProv").value.trim() || $("pEdProv").value.trim(),
+      VISION_BASE_URL: $("pVisUrl").value.trim(), VISION_MODEL: $("pVisModel").value.trim(), VISION_CONTACT_SHEET: $("pVisSheet").value, VISION_SEND_AUDIO: $("pVisAudio").value,
       STT_PROVIDER: $("pSttProv").value, STT_BASE_URL: $("pSttUrl").value, STT_MODEL: $("pSttModel").value, WHISPER_CPP_MODEL: $("pWhisperModel").value,
       TEACHER_ENABLED: $("pTeachEn").value, TEACHER_BASE_URL: $("pTeachUrl").value, TEACHER_MODEL: $("pTeachModel").value,
       TTS_PROVIDER: $("pTts").value, ELEVENLABS_VOICE_ID: $("pElVoice").value, OPENPIPE_ENABLED: $("pOpEn").value,
     };
     if ($("pEdKey").value) updates.EDITOR_API_KEY = $("pEdKey").value;
+    if ($("pVisKey").value) updates.VISION_API_KEY = $("pVisKey").value;
     if ($("pTeachKey").value) updates.TEACHER_API_KEY = $("pTeachKey").value;
     if ($("pElKey").value) updates.ELEVENLABS_API_KEY = $("pElKey").value;
-    try { await saveEnv(updates, "Saved provider config to .env"); ["pEdKey", "pTeachKey", "pElKey"].forEach((id) => { $(id).value = ""; }); loadSystem(); } catch (err) { toast(err.message); }
+    try { await saveEnv(updates, "Saved provider config to .env"); ["pEdKey", "pVisKey", "pTeachKey", "pElKey"].forEach((id) => { $(id).value = ""; }); loadProviders(); loadSystem(); } catch (err) { toast(err.message); }
   });
   $("btnTestEd").addEventListener("click", async () => {
-    $("testResult").textContent = "Testing...";
-    try { const r = await api("/api/providers/test", { method: "POST", body: JSON.stringify({ base_url: $("pEdUrl").value, api_key: $("pEdKey").value || "local" }) }); $("testResult").textContent = r.ok ? `Connected in ${r.latency_ms} ms! Models: ${(r.models || []).slice(0, 6).join(", ") || "ready"}` : `Failed: ${r.error}`; } catch (err) { $("testResult").textContent = err.message; }
+    $("testResult").textContent = "Testing Editor connection...";
+    try { const r = await api("/api/providers/test", { method: "POST", body: JSON.stringify({ base_url: $("pEdUrl").value, api_key: $("pEdKey").value.trim(), role: "editor" }) }); $("testResult").textContent = r.ok ? `✓ Editor connected in ${r.latency_ms} ms! Models: ${(r.models || []).slice(0, 6).join(", ") || "ready"}` : `Failed: ${r.error}`; } catch (err) { $("testResult").textContent = err.message; }
+  });
+  $("btnTestVis")?.addEventListener("click", async () => {
+    $("testResult").textContent = "Testing VL Eyes connection...";
+    try { const r = await api("/api/providers/test", { method: "POST", body: JSON.stringify({ base_url: $("pVisUrl").value, api_key: $("pVisKey").value.trim(), role: "vision" }) }); $("testResult").textContent = r.ok ? `✓ VL Eyes connected in ${r.latency_ms} ms! Models: ${(r.models || []).slice(0, 6).join(", ") || "ready"}` : `Failed: ${r.error}`; } catch (err) { $("testResult").textContent = err.message; }
   });
   $("setPassForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    try { await api("/api/auth/set-password", { method: "POST", body: JSON.stringify({ password: $("newStudioPass").value }) }); $("newStudioPass").value = ""; toast("Password set! Log in again to continue."); setTimeout(() => location.reload(), 1200); } catch (err) { toast(err.message); }
+    try { await api("/api/auth/set-password", { method: "POST", body: JSON.stringify({ password: $("newStudioPass").value }) }); $("newStudioPass").value = ""; toast("✓ Studio Password saved — you remain signed in."); $("logoutBtn")?.classList.remove("hidden"); } catch (err) { toast(err.message); }
   });
 
   // ---------------------------------------------------------------- boot

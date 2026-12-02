@@ -946,29 +946,35 @@
           <div class="grid-2">
             <div class="card">
               <div class="card-head">
-                <h3 class="card-title">🔌 Universal Model Router (Free Local → Top-Tier Clusters)</h3>
+                <h3 class="card-title">🔌 Universal Model Router (Antigravity Opus 5.5 + Gemini 4 Neon · Local Optional)</h3>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button class="btn btn-sm" data-preset="ollama" type="button">Ollama (GPU)</button>
-                  <button class="btn btn-sm" data-preset="cpu128" type="button">128GB RAM CPU</button>
-                  <button class="btn btn-sm" data-v1-preset="llamacpp_p40" type="button">llama.cpp (Tesla P40)</button>
-                  <button class="btn btn-sm" data-v1-preset="openrouter" type="button">OpenRouter (No GPU)</button>
+                  <button class="btn btn-sm btn-primary" data-v1-preset="antigravity_native" type="button">🚀 Antigravity (Opus 5.5 + Gemini 4 Neon)</button>
+                  <button class="btn btn-sm btn-purple" data-v1-preset="antigravity_max" type="button">Antigravity Max (High)</button>
+                  <button class="btn btn-sm" data-v1-preset="claude_gemini" type="button">Claude + Gemini API</button>
+                  <button class="btn btn-sm" data-v1-preset="claude_gemini_or" type="button">OpenRouter</button>
+                  <button class="btn btn-sm" data-preset="ollama" type="button">Local: Ollama (GPU)</button>
+                  <button class="btn btn-sm" data-v1-preset="llamacpp_p40" type="button">Local: llama.cpp (P40)</button>
+                  <button class="btn btn-sm" data-preset="cpu128" type="button">Local: 128GB CPU</button>
                   <button class="btn btn-sm" data-preset="lmstudio" type="button">LM Studio</button>
-                  <button class="btn btn-sm" data-preset="vllm_glm" type="button">vLLM (GLM-5.2/5.3)</button>
-                  <button class="btn btn-sm" data-preset="openpipe" type="button">OpenPipe</button>
+                  <button class="btn btn-sm" data-preset="vllm_glm" type="button">vLLM</button>
                 </div>
               </div>
               <form id="providersForm">
                 <div class="form-row">
-                  <div><label class="fl" for="pEdProv">Editor Provider</label><input id="pEdProv" class="input" /></div>
-                  <div><label class="fl" for="pEdModel">Editor Model (e.g. qwen3:14b, glm-5.2, openpipe:...)</label><input id="pEdModel" class="input" /></div>
+                  <div><label class="fl" for="pEdProv">Editor Provider (antigravity / anthropic / gemini / openrouter / ollama / llamacpp)</label><input id="pEdProv" class="input" /></div>
+                  <div><label class="fl" for="pEdModel">Editor Model (claude-opus-5-5-medium, opus-5.5, gemini-4-neon-medium, qwen3:14b)</label><input id="pEdModel" class="input" /></div>
                 </div>
                 <div class="form-row">
-                  <div><label class="fl" for="pEdUrl">Editor OpenAI Base URL</label><input id="pEdUrl" class="input" /></div>
-                  <div><label class="fl" for="pEdKey">Editor API Key</label><input id="pEdKey" class="input" type="password" placeholder="Leave blank to keep existing" autocomplete="off" /></div>
+                  <div><label class="fl" for="pEdUrl">Editor Base URL (<code>antigravity://local</code> for native agy CLI)</label><input id="pEdUrl" class="input" /></div>
+                  <div><label class="fl" for="pEdKey">Editor API Key (Not needed for Antigravity / Local Ollama)</label><input id="pEdKey" class="input" type="password" placeholder="Leave blank for Antigravity or to keep existing" autocomplete="off" /></div>
+                </div>
+                <div class="form-row">
+                  <div><label class="fl" for="pVisProv">VL Eyes Provider (antigravity / gemini / anthropic / openrouter / ollama)</label><input id="pVisProv" class="input" /></div>
+                  <div><label class="fl" for="pVisModel">VL Eyes Model (gemini-4-neon-medium, gemini-4-neon-high, qwen2.5vl:7b)</label><input id="pVisModel" class="input" /></div>
                 </div>
                 <div class="form-row">
                   <div><label class="fl" for="pVisUrl">VL Eyes Base URL</label><input id="pVisUrl" class="input" /></div>
-                  <div><label class="fl" for="pVisModel">VL Eyes Model (qwen2.5vl:7b, qwen2.5-omni:7b…)</label><input id="pVisModel" class="input" /></div>
+                  <div><label class="fl" for="pVisKey">VL Eyes API Key (Optional if same as Editor)</label><input id="pVisKey" class="input" type="password" placeholder="Leave blank to keep existing" autocomplete="off" /></div>
                 </div>
                 <div class="form-row">
                   <div><label class="fl" for="pVisSheet">VL frames</label><select id="pVisSheet"><option value="false">4 labelled frames</option><option value="true">1 contact sheet (small models)</option></select></div>
@@ -1010,6 +1016,7 @@
                 <div style="display:flex;gap:8px;flex-wrap:wrap;">
                   <button class="btn btn-primary" type="submit">💾 Save Providers (.env)</button>
                   <button id="btnTestEd" class="btn" type="button">🧪 Test Editor Connection</button>
+                  <button id="btnTestVis" class="btn" type="button">👁️ Test VL Eyes Connection</button>
                 </div>
                 <div id="testResult" class="sub mono" style="margin-top:8px;"></div>
               </form>
@@ -1160,22 +1167,22 @@
               <label class="sub" style="display:flex;gap:6px;align-items:center;"><input id="wizInstallRemote" type="checkbox" /> also install Cloudflare Tunnel (phone access)</label>
             </div>
           </div>
-          <label class="fl" style="margin-bottom:8px;">Choose How You Want to Run AI</label>
+          <label class="fl" style="margin-bottom:8px;">Choose Your Main AI Engine (Switch Anytime in Settings)</label>
           <div class="grid-3" style="margin-bottom:12px;gap:10px;">
-            <div class="mode-pick selected" data-quick-mode="local" id="wizModeLocal">
-              <div style="font-size:20px;margin-bottom:4px;">🖥️</div>
-              <strong>100% Free Local AI</strong>
-              <div class="sub" style="margin-top:4px;">Auto-tuned for your detected GPU/RAM (Ollama / llama.cpp · $0 forever).</div>
+            <div class="mode-pick selected" data-quick-mode="antigravity" id="wizModeCloud">
+              <div style="font-size:20px;margin-bottom:4px;">🚀</div>
+              <strong>Antigravity Native (Main)</strong>
+              <div class="sub" style="margin-top:4px;">Opus 5.5 Editor + Gemini 4 Neon Vision directly via <code>agy</code> CLI — zero API keys, full video+audio QA.</div>
             </div>
-            <div class="mode-pick" data-quick-mode="openrouter" id="wizModeCloud">
-              <div style="font-size:20px;margin-bottom:4px;">☁️</div>
-              <strong>Free Cloud (No GPU)</strong>
-              <div class="sub" style="margin-top:4px;">Uses OpenRouter free-tier models — runs smoothly on any laptop or weak PC.</div>
+            <div class="mode-pick" data-quick-mode="local" id="wizModeLocal">
+              <div style="font-size:20px;margin-bottom:4px;">🖥️</div>
+              <strong>Local Models (Optional · $0)</strong>
+              <div class="sub" style="margin-top:4px;">100% offline Ollama / llama.cpp auto-tuned for your GPU/RAM with 1-click install.</div>
             </div>
             <div class="mode-pick" data-quick-mode="custom" id="wizModeCustom">
               <div style="font-size:20px;margin-bottom:4px;">⚡</div>
-              <strong>All 8 Hardware Presets</strong>
-              <div class="sub" style="margin-top:4px;">Pick Tesla P40, Dual P40, 128 GB Server, RTX 4070/4090, or vLLM cluster.</div>
+              <strong>All Cloud &amp; Hardware Presets</strong>
+              <div class="sub" style="margin-top:4px;">Antigravity High, Direct Claude/Gemini API, OpenRouter, RTX 4070/4090, Tesla P40, 128 GB Server.</div>
             </div>
           </div>
 
@@ -1194,25 +1201,46 @@
         <div id="wizPane2" class="wiz-pane hidden">
           <div class="form-row">
             <div>
-              <label class="fl" for="wizProv">AI Provider</label>
+              <label class="fl" for="wizProv">Editor Provider (Main Brain)</label>
               <select id="wizProv">
-                <option value="ollama">Ollama (100% Free Local)</option>
-                <option value="llamacpp">llama.cpp Server (Tesla P40 / GGUF / CPU)</option>
+                <option value="antigravity">Antigravity Native CLI (Opus 5.5 + Gemini 4 Neon · Zero Key)</option>
+                <option value="anthropic">Claude — Anthropic Direct API</option>
+                <option value="gemini">Gemini — Google AI Studio Direct</option>
+                <option value="openrouter">OpenRouter (Claude + Gemini via 1 Key)</option>
+                <option value="ollama">Ollama (Local Model Option · $0)</option>
+                <option value="llamacpp">llama.cpp Server (Local GGUF / Tesla P40)</option>
                 <option value="lmstudio">LM Studio (Local)</option>
                 <option value="vllm">vLLM (Multi-GPU / LoRA)</option>
-                <option value="openrouter">OpenRouter (Free Cloud / No GPU)</option>
                 <option value="openai">Custom OpenAI-Compatible API</option>
               </select>
             </div>
-            <div><label class="fl" for="wizBaseUrl">API Base URL (/v1)</label><input id="wizBaseUrl" class="input" required /></div>
+            <div><label class="fl" for="wizBaseUrl">Editor Base URL</label><input id="wizBaseUrl" class="input" required /></div>
           </div>
           <div class="form-row">
             <div><label class="fl" for="wizEdModel">Editor Brain Model</label><input id="wizEdModel" class="input" required /></div>
-            <div><label class="fl" for="wizVisModel">VL Eyes Model (Inspects Video Frames)</label><input id="wizVisModel" class="input" required /></div>
+            <div><label class="fl" for="wizApiKey">Editor API Key (Not needed for Antigravity / Local)</label><input id="wizApiKey" class="input" type="password" placeholder="Leave blank for Antigravity or local Ollama" autocomplete="off" /></div>
           </div>
           <div class="form-row">
-            <div><label class="fl" for="wizApiKey">API Key (Only needed for OpenRouter / Cloud)</label><input id="wizApiKey" class="input" type="password" placeholder="Leave blank for 100% free local" autocomplete="off" /></div>
+            <div>
+              <label class="fl" for="wizVisProv">VL Eyes Provider (Vision Critic)</label>
+              <select id="wizVisProv">
+                <option value="antigravity">Antigravity Native CLI (Gemini 4 Neon · Video+Audio QA)</option>
+                <option value="gemini">Gemini — Google AI Studio Direct</option>
+                <option value="anthropic">Claude — Anthropic Direct API</option>
+                <option value="openrouter">OpenRouter (1 Key)</option>
+                <option value="ollama">Ollama (Local Vision Option)</option>
+                <option value="llamacpp">llama.cpp / Custom Local</option>
+              </select>
+            </div>
+            <div><label class="fl" for="wizVisUrl">VL Eyes Base URL</label><input id="wizVisUrl" class="input" required /></div>
+          </div>
+          <div class="form-row">
+            <div><label class="fl" for="wizVisModel">VL Eyes Model (Inspects Video Frames)</label><input id="wizVisModel" class="input" required /></div>
+            <div><label class="fl" for="wizVisKey">VL Eyes API Key (Gemini Key · Optional if same as Editor)</label><input id="wizVisKey" class="input" type="password" placeholder="Leave blank if same key or local" autocomplete="off" /></div>
+          </div>
+          <div class="form-row">
             <div><label class="fl" for="wizMaxTokens">Max Output Tokens</label><input id="wizMaxTokens" class="input" type="number" min="256" max="65536" value="4096" /></div>
+            <div></div>
           </div>
 
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:10px 12px;border-radius:10px;background:rgba(15,23,42,0.7);border:1px solid var(--border);margin-bottom:12px;">

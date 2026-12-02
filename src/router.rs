@@ -81,18 +81,156 @@ fn client(timeout_secs: u64) -> Result<Client, String> {
         .map_err(|e| e.to_string())
 }
 
+pub fn is_antigravity(provider: &str, base_url: &str) -> bool {
+    let p = provider.trim().to_lowercase();
+    let u = base_url.trim().to_lowercase();
+    p == "antigravity" || p == "agy" || u.starts_with("antigravity://") || u.starts_with("agy://")
+}
+
+/// Normalize short Antigravity model aliases (`opus-5.5`, `gemini-4-neon`, etc.) into exact `agy models` IDs.
+pub fn normalize_agy_model(model: &str) -> String {
+    let m = model.trim();
+    match m.to_lowercase().as_str() {
+        "" | "opus-5.5" | "claude-opus-5.5" | "claude-opus-5-5" => "claude-opus-5-5-medium".into(),
+        "opus-5.5-low" | "claude-opus-5.5-low" => "claude-opus-5-5-low".into(),
+        "opus-5.5-medium" | "claude-opus-5.5-medium" => "claude-opus-5-5-medium".into(),
+        "opus-5.5-high" | "claude-opus-5.5-high" => "claude-opus-5-5-high".into(),
+        "sonnet-5.5" | "claude-sonnet-5.5" | "claude-sonnet-5-5" => "claude-sonnet-5-5-medium".into(),
+        "sonnet-5.5-low" | "claude-sonnet-5.5-low" => "claude-sonnet-5-5-low".into(),
+        "sonnet-5.5-high" | "claude-sonnet-5.5-high" => "claude-sonnet-5-5-high".into(),
+        "gemini-4-neon" | "gemini-4-neon-default" => "gemini-4-neon-medium".into(),
+        "gemini-4-carbon" => "gemini-4-carbon-medium".into(),
+        "gemini-4-hydrogen" => "gemini-4-hydrogen-medium".into(),
+        _ => m.to_string(),
+    }
+}
+
+/// Locate the `agy` Antigravity CLI binary (`AGY_EXECUTABLE`, custom `antigravity:///path`, `~/.local/bin/agy`, or `PATH`).
+pub fn resolve_agy_binary(base_url: &str) -> Option<PathBuf> {
+    let custom = base_url
+        .trim()
+        .strip_prefix("antigravity://")
+        .or_else(|| base_url.trim().strip_prefix("agy://"))
+        .unwrap_or("")
+        .trim();
+    if !custom.is_empty() && !matches!(custom.to_lowercase().as_str(), "local" | "cli" | "default") {
+        let p = PathBuf::from(custom);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for var in ["AGY_EXECUTABLE", "AGY_BIN"] {
+        if let Ok(v) = std::env::var(var) {
+            let p = PathBuf::from(v.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if !home.is_empty() {
+        let h = PathBuf::from(&home);
+        candidates.push(h.join(".local/bin/agy"));
+        candidates.push(h.join(".local/bin/agy.exe"));
+        candidates.push(h.join("bin/agy"));
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(&local_app).join("Programs/antigravity/agy.exe"));
+        candidates.push(PathBuf::from(&local_app).join("antigravity/agy.exe"));
+    }
+    for c in candidates {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    let bin_name = if cfg!(windows) { "agy.exe" } else { "agy" };
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join(bin_name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_agy_models_output(stdout: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.to_lowercase().starts_with("fetching ") {
+            continue;
+        }
+        if let Some(id) = trimmed.split('\t').next().map(str::trim)
+            && !id.is_empty()
+            && !id.contains(' ')
+        {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+async fn probe_antigravity(base_url: &str) -> Value {
+    let started = std::time::Instant::now();
+    let Some(bin) = resolve_agy_binary(base_url) else {
+        return json!({
+            "ok": false,
+            "status": 0,
+            "models": [],
+            "error": "Antigravity CLI (agy) not found in ~/.local/bin or PATH. Install Antigravity CLI and sign in, or switch to Direct API / Local Ollama."
+        });
+    };
+    let bin_str = bin.to_string_lossy().to_string();
+    let res = tokio::time::timeout(
+        Duration::from_secs(12),
+        crate::util::tokio_cmd(&bin_str).arg("models").kill_on_drop(true).output(),
+    )
+    .await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    match res {
+        Ok(Ok(out)) if out.status.success() => {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let models = parse_agy_models_output(&txt);
+            json!({"ok": !models.is_empty(), "status": 200, "latency_ms": latency_ms, "models": models, "binary": bin_str})
+        }
+        Ok(Ok(out)) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            json!({"ok": false, "status": 500, "latency_ms": latency_ms, "models": [], "binary": bin_str, "error": err.chars().take(200).collect::<String>()})
+        }
+        Ok(Err(e)) => json!({"ok": false, "status": 0, "latency_ms": latency_ms, "models": [], "error": e.to_string()}),
+        Err(_) => json!({"ok": false, "status": 504, "latency_ms": latency_ms, "models": [], "error": "Timed out running `agy models`"}),
+    }
+}
+
 pub async fn probe_endpoint(base_url: &str, api_key: &str) -> Value {
-    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let base = base_url.trim_end_matches('/');
+    if is_antigravity("", base) {
+        return probe_antigravity(base).await;
+    }
+    let is_anthropic = base.to_lowercase().contains("anthropic.com") || api_key.starts_with("sk-ant-");
+    let url = if is_anthropic && !base.ends_with("/v1") {
+        format!("{base}/v1/models")
+    } else {
+        format!("{base}/models")
+    };
     let Ok(c) = Client::builder()
         .connect_timeout(Duration::from_millis(1200))
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(4))
         .build()
     else {
         return json!({"ok": false, "status": 0, "models": [], "error": "HTTP client init failed"});
     };
     let started = std::time::Instant::now();
     let mut req = c.get(&url);
-    if !api_key.is_empty() {
+    if is_anthropic {
+        req = req.header("anthropic-version", "2023-06-01");
+        if !api_key.is_empty() {
+            req = req.header("x-api-key", api_key);
+        }
+    } else if !api_key.is_empty() {
         req = req.bearer_auth(api_key);
     }
     match req.send().await {
@@ -203,10 +341,291 @@ async fn ollama_native_chat(messages: &Value, ep: &Endpoint, temperature: f32, j
     Ok(data["message"]["content"].as_str().unwrap_or("").trim().to_string())
 }
 
+/// Convert OpenAI-style chat messages (including base64 `image_url` parts) into Anthropic's
+/// native `/v1/messages` format: returns `(system_prompt, messages_array)`.
+pub fn to_anthropic_messages(messages: &Value) -> (String, Value) {
+    let msgs = messages.as_array().cloned().unwrap_or_default();
+    let mut sys_parts: Vec<String> = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
+
+    for m in &msgs {
+        let role = m["role"].as_str().unwrap_or("user");
+        if role == "system" {
+            if let Some(s) = m["content"].as_str()
+                && !s.trim().is_empty()
+            {
+                sys_parts.push(s.trim().to_string());
+            }
+            continue;
+        }
+        let target_role = if role == "assistant" { "assistant" } else { "user" };
+        let content_blocks: Vec<Value> = match &m["content"] {
+            Value::Array(parts) => {
+                let mut blocks = Vec::new();
+                for p in parts {
+                    match p["type"].as_str() {
+                        Some("text") => {
+                            let t = p["text"].as_str().unwrap_or("");
+                            if !t.is_empty() {
+                                blocks.push(json!({"type": "text", "text": t}));
+                            }
+                        }
+                        Some("image_url") => {
+                            let url = p["image_url"]["url"].as_str().or(p["image_url"].as_str()).unwrap_or("");
+                            if let Some((prefix, b64)) = url.split_once(";base64,") {
+                                let mime = prefix.strip_prefix("data:").unwrap_or("image/jpeg");
+                                blocks.push(json!({
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": mime,
+                                        "data": b64
+                                    }
+                                }));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                blocks
+            }
+            other => {
+                let t = other.as_str().unwrap_or("");
+                vec![json!({"type": "text", "text": t})]
+            }
+        };
+        if content_blocks.is_empty() {
+            continue;
+        }
+        // Anthropic requires strictly alternating user/assistant turns; merge consecutive same-role messages.
+        if let Some(last) = out.last_mut()
+            && last["role"].as_str() == Some(target_role)
+            && let Some(arr) = last["content"].as_array_mut()
+        {
+            arr.extend(content_blocks);
+            continue;
+        }
+        out.push(json!({"role": target_role, "content": content_blocks}));
+    }
+    if out.is_empty() {
+        out.push(json!({"role": "user", "content": [{"type": "text", "text": "Proceed."}]}));
+    } else if out[0]["role"].as_str() != Some("user") {
+        out.insert(0, json!({"role": "user", "content": [{"type": "text", "text": "Proceed."}]}));
+    }
+    (sys_parts.join("\n\n"), Value::Array(out))
+}
+
+/// Anthropic Claude native Messages API (`POST https://api.anthropic.com/v1/messages`).
+async fn anthropic_native_chat(messages: &Value, ep: &Endpoint, temperature: f32, json_mode: bool, max_toks: u32) -> Result<String, String> {
+    let base = ep.base_url.trim_end_matches('/');
+    let url = if base.ends_with("/messages") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/messages")
+    } else {
+        format!("{base}/v1/messages")
+    };
+    let (mut system_prompt, anth_msgs) = to_anthropic_messages(messages);
+    if json_mode && !system_prompt.to_lowercase().contains("json") {
+        if !system_prompt.is_empty() {
+            system_prompt.push_str("\n\n");
+        }
+        system_prompt.push_str("Return ONLY a valid JSON object with no markdown fences or extra commentary.");
+    }
+    let mut body = json!({
+        "model": ep.model,
+        "max_tokens": max_toks.clamp(256, 8192),
+        "temperature": temperature.clamp(0.0, 1.0),
+        "messages": anth_msgs
+    });
+    if !system_prompt.is_empty() {
+        body["system"] = json!(system_prompt);
+    }
+    let c = client(300)?;
+    let resp = c
+        .post(&url)
+        .header("x-api-key", &ep.api_key)
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let txt = resp.text().await.unwrap_or_default();
+        return Err(format!("Anthropic HTTP {code}: {}", txt.chars().take(240).collect::<String>()));
+    }
+    let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let text = data["content"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|b| if b["type"].as_str() == Some("text") { b["text"].as_str() } else { None })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    Ok(text.trim().to_string())
+}
+
+/// Antigravity CLI (`agy`) native runner: executes `claude-opus-5-5-*`, `gemini-4-neon-*`, etc.
+/// directly through the authenticated local `agy` CLI with zero API keys required.
+/// Any attached base64 images/audio or video paths are staged for multimodal `read_file` inspection.
+async fn antigravity_native_chat(messages: &Value, ep: &Endpoint, json_mode: bool) -> Result<String, String> {
+    let bin = resolve_agy_binary(&ep.base_url).ok_or_else(|| {
+        "Antigravity CLI (agy) not found in ~/.local/bin or PATH. Install Antigravity CLI or switch provider.".to_string()
+    })?;
+    let model = normalize_agy_model(&ep.model);
+    let tmp = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+    let mut sections: Vec<String> = Vec::new();
+    let mut media_paths: Vec<PathBuf> = Vec::new();
+    let mut extra_dirs: Vec<PathBuf> = Vec::new();
+    let mut img_idx = 0usize;
+
+    for m in messages.as_array().cloned().unwrap_or_default() {
+        let role = m["role"].as_str().unwrap_or("user").to_uppercase();
+        match &m["content"] {
+            Value::Array(parts) => {
+                let mut text_parts = Vec::new();
+                for p in parts {
+                    match p["type"].as_str() {
+                        Some("text") => {
+                            let t = p["text"].as_str().unwrap_or("").trim();
+                            if !t.is_empty() {
+                                text_parts.push(t.to_string());
+                            }
+                        }
+                        Some("image_url") => {
+                            let url = p["image_url"]["url"].as_str().or(p["image_url"].as_str()).unwrap_or("");
+                            if let Some((prefix, b64)) = url.split_once(";base64,")
+                                && let Ok(bytes) = STANDARD.decode(b64)
+                            {
+                                let ext = if prefix.contains("png") { "png" } else if prefix.contains("webp") { "webp" } else { "jpg" };
+                                img_idx += 1;
+                                let path = tmp.path().join(format!("frame_{img_idx}.{ext}"));
+                                if std::fs::write(&path, bytes).is_ok() {
+                                    media_paths.push(path);
+                                }
+                            }
+                        }
+                        Some("input_audio") => {
+                            if let Some(b64) = p["input_audio"]["data"].as_str()
+                                && let Ok(bytes) = STANDARD.decode(b64)
+                            {
+                                let path = tmp.path().join("audio_excerpt.wav");
+                                if std::fs::write(&path, bytes).is_ok() {
+                                    media_paths.push(path);
+                                }
+                            }
+                        }
+                        Some("video_path") => {
+                            if let Some(vp) = p["path"].as_str() {
+                                let pb = PathBuf::from(vp);
+                                if pb.is_file() {
+                                    if let Some(parent) = pb.parent() {
+                                        extra_dirs.push(parent.to_path_buf());
+                                    }
+                                    media_paths.push(pb);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !text_parts.is_empty() {
+                    sections.push(format!("[{role}]\n{}", text_parts.join("\n")));
+                }
+            }
+            other => {
+                let t = other.as_str().unwrap_or("").trim();
+                if !t.is_empty() {
+                    sections.push(format!("[{role}]\n{t}"));
+                }
+            }
+        }
+    }
+
+    if !media_paths.is_empty() {
+        let list = media_paths
+            .iter()
+            .map(|p| format!("- {}", p.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!(
+            "[ATTACHED MEDIA — USE YOUR read_file TOOL TO INSPECT THESE FILES BEFORE REPLYING]\n{list}"
+        ));
+    }
+    if json_mode {
+        sections.push("OUTPUT RULE: Return ONLY a single valid raw JSON object with no markdown fences, preamble, or extra commentary.".into());
+    }
+
+    let full_prompt = sections.join("\n\n");
+    let mut needs_tools = !media_paths.is_empty();
+    let cli_prompt = if full_prompt.len() > 20_000 {
+        let pfile = tmp.path().join("cutloop_prompt.txt");
+        std::fs::write(&pfile, &full_prompt).map_err(|e| format!("write prompt file: {e}"))?;
+        needs_tools = true;
+        format!(
+            "Use your read_file tool to read {} completely and follow every instruction inside it. Return ONLY the requested final answer.",
+            pfile.to_string_lossy()
+        )
+    } else {
+        full_prompt
+    };
+
+    let bin_str = bin.to_string_lossy().to_string();
+    let mut cmd = crate::util::tokio_cmd(&bin_str);
+    cmd.args([
+        "--model",
+        &model,
+        "--output-format",
+        "text",
+        "--disable-slash-commands",
+        "--print-timeout",
+        "240s",
+    ]);
+    if needs_tools {
+        cmd.arg("--dangerously-skip-permissions");
+        cmd.arg("--add-dir").arg(tmp.path());
+        for d in &extra_dirs {
+            cmd.arg("--add-dir").arg(d);
+        }
+    }
+    cmd.arg(format!("-p={cli_prompt}")).kill_on_drop(true);
+
+    let out = tokio::time::timeout(Duration::from_secs(260), cmd.output())
+        .await
+        .map_err(|_| "Antigravity CLI timed out after 260s".to_string())?
+        .map_err(|e| format!("Failed to spawn agy: {e}"))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let detail = if !stderr.trim().is_empty() { stderr } else { stdout };
+        return Err(format!("Antigravity CLI ({model}) failed: {}", detail.trim().chars().take(260).collect::<String>()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 pub async fn chat_completion(messages: Value, ep: &Endpoint, temperature: f32, json_mode: bool, openpipe_tags: Option<Value>) -> Result<String, String> {
     let max_toks = load_settings().llamacpp_max_tokens.clamp(256, 65536);
+    if is_antigravity(&ep.name, &ep.base_url) {
+        let content = antigravity_native_chat(&messages, ep, json_mode).await?;
+        if let Some(tags) = openpipe_tags {
+            log_openpipe(&messages, &content, tags).await;
+        }
+        return Ok(content);
+    }
     if ep.name == "ollama" {
         let content = ollama_native_chat(&messages, ep, temperature, json_mode, max_toks).await?;
+        if let Some(tags) = openpipe_tags {
+            log_openpipe(&messages, &content, tags).await;
+        }
+        return Ok(content);
+    }
+    if ep.name == "anthropic" || ep.base_url.to_lowercase().contains("anthropic.com") {
+        let content = anthropic_native_chat(&messages, ep, temperature, json_mode, max_toks).await?;
         if let Some(tags) = openpipe_tags {
             log_openpipe(&messages, &content, tags).await;
         }
@@ -503,11 +922,39 @@ pub async fn evaluate_video_with_eyes(video_path: &Path, probes: &Value, channel
         }
     }
     let mut sent_audio = false;
-    if s.vision_send_audio
-        && let Some(b64) = audio_excerpt_b64(video_path).await {
-            content.push(json!({"type": "input_audio", "input_audio": {"data": b64, "format": "wav"}}));
-            sent_audio = true;
-        }
+    let mut agy_video_preview: Option<PathBuf> = None;
+    if is_antigravity(&ep.name, &ep.base_url) && video_path.is_file() {
+        // Antigravity (Gemini 4 Neon) natively watches + listens to MP4 videos via read_file!
+        let size = std::fs::metadata(video_path).map(|m| m.len()).unwrap_or(0);
+        let watch_target = if size > 18 * 1024 * 1024 {
+            let preview = dir.join("agy_preview_540p.mp4");
+            let ok = crate::util::tokio_cmd("ffmpeg")
+                .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+                .arg(video_path)
+                .args(["-vf", "scale=540:-2,fps=30", "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-c:a", "aac", "-b:a", "128k"])
+                .arg(&preview)
+                .kill_on_drop(true)
+                .output()
+                .await
+                .map(|o| o.status.success() && preview.is_file())
+                .unwrap_or(false);
+            if ok {
+                agy_video_preview = Some(preview.clone());
+                preview
+            } else {
+                video_path.to_path_buf()
+            }
+        } else {
+            video_path.to_path_buf()
+        };
+        content.push(json!({"type": "video_path", "path": watch_target.to_string_lossy()}));
+        sent_audio = true;
+    } else if s.vision_send_audio
+        && let Some(b64) = audio_excerpt_b64(video_path).await
+    {
+        content.push(json!({"type": "input_audio", "input_audio": {"data": b64, "format": "wav"}}));
+        sent_audio = true;
+    }
     let msgs = json!([{"role": "system", "content": sys}, {"role": "user", "content": content}]);
 
     opts.ctx.vl_step("model", &format!("VL Eyes: {} inspecting {} frame(s){}...", ep.model, frames.len(), if sent_audio { " + audio" } else { "" }));
@@ -538,6 +985,9 @@ pub async fn evaluate_video_with_eyes(video_path: &Path, probes: &Value, channel
     report["frames_inspected"] = json!(frames.len());
     report["contact_sheet"] = json!(sheet.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()));
     report["audio_inspected"] = json!(sent_audio);
+    if let Some(p) = agy_video_preview {
+        let _ = std::fs::remove_file(p);
+    }
     opts.ctx.vl_step("done", &format!("VL Eyes verdict: {} ({}/100)", report["verdict"].as_str().unwrap_or("?"), report["score"]));
     report
 }
@@ -632,5 +1082,48 @@ score it");
         let img = image::open(&out).unwrap();
         assert_eq!((img.width(), img.height()), (540, 960));
         assert!(build_contact_sheet(&[], &dir.path().join("none.png")).is_none());
+    }
+
+    #[test]
+    fn anthropic_message_conversion_extracts_system_and_base64_images() {
+        let msgs = json!([
+            {"role": "system", "content": "You are a Shorts editor."},
+            {"role": "user", "content": [
+                {"type": "text", "text": "Inspect this frame"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}
+            ]},
+            {"role": "user", "content": "Also check audio."}
+        ]);
+        let (sys, out) = to_anthropic_messages(&msgs);
+        assert_eq!(sys, "You are a Shorts editor.");
+        let arr = out.as_array().unwrap();
+        // Consecutive user turns must be merged into one user turn for Anthropic /v1/messages.
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["role"], "user");
+        assert_eq!(arr[0]["content"].as_array().unwrap().len(), 3);
+        assert_eq!(arr[0]["content"][0]["type"], "text");
+        assert_eq!(arr[0]["content"][1]["type"], "image");
+        assert_eq!(arr[0]["content"][1]["source"]["media_type"], "image/jpeg");
+        assert_eq!(arr[0]["content"][1]["source"]["data"], "AAAA");
+        assert_eq!(arr[0]["content"][2]["text"], "Also check audio.");
+    }
+
+    #[test]
+    fn antigravity_model_aliases_and_models_list_parser() {
+        assert!(is_antigravity("antigravity", "antigravity://local"));
+        assert!(is_antigravity("agy", ""));
+        assert!(is_antigravity("", "antigravity://local"));
+        assert!(!is_antigravity("ollama", "http://127.0.0.1:11434/v1"));
+
+        assert_eq!(normalize_agy_model("opus-5.5"), "claude-opus-5-5-medium");
+        assert_eq!(normalize_agy_model("opus-5.5-high"), "claude-opus-5-5-high");
+        assert_eq!(normalize_agy_model("claude-opus-5-5-high"), "claude-opus-5-5-high");
+        assert_eq!(normalize_agy_model("gemini-4-neon"), "gemini-4-neon-medium");
+        assert_eq!(normalize_agy_model("gemini-4-neon-xhigh"), "gemini-4-neon-xhigh");
+
+        let parsed = parse_agy_models_output(
+            "Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n",
+        );
+        assert_eq!(parsed, vec!["gemini-4-neon-high", "claude-opus-5-5-medium"]);
     }
 }
