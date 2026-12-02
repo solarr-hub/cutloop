@@ -97,7 +97,21 @@
   $("logoutBtn").addEventListener("click", async () => { await fetch("/api/auth/logout", { method: "POST" }); if (ES) ES.close(); showLock(); });
 
   // ---------------------------------------------------------------- tabs
-  const TITLES = { overview: "Studio Overview", channels: "Channels, References & Audio Library", harvester: "VOD Harvester & Highlight Finder", review: "Clip Review & Self-Learning Loop", vault: "Obsidian-Compatible Taste Vault", training: "DPO Datasets & Local LoRA Training", providers: "Model Providers, Publishing & Security" };
+  const TITLES = {
+    overview: "Home",
+    channels: "My Channels",
+    harvester: "Find & Cut Clips",
+    review: "Review & Fix Clips",
+    social: "Post & Schedule",
+    vault: "Style Memory (Taste Vault)",
+    agents: "Swarm & AI Agents",
+    board: "Red-Pin Board & Advisor",
+    comfy: "AI Image/Video & 18 Niches",
+    automations: "Workflows & Power Tools",
+    training: "DPO Datasets & Local LoRA",
+    remote: "Phone Remote & Cloud Sync",
+    providers: "Settings",
+  };
   function switchTab(tab) {
     S.tab = tab;
     $("pageTitle").textContent = TITLES[tab] || "CutLoop";
@@ -220,13 +234,24 @@
     $("bClips").textContent = s.counts.pending_clips;
     $("bDpo").textContent = s.counts.dpo_pairs;
     $("topVerTag").textContent = `v${s.version}`;
-    $("topModelTag").textContent = `Editor: ${s.models.editor}`;
-    $("topEncTag").textContent = `Encoder: ${s.encoder}`;
+    const edStr = String(s.models.editor || "");
+    const friendlyAi = edStr.startsWith("antigravity") ? "🤖 AI: Antigravity"
+      : edStr.startsWith("ollama") || edStr.startsWith("llamacpp") || edStr.startsWith("lmstudio") ? "💻 AI: Free Built-In"
+      : edStr.startsWith("anthropic") ? "✨ AI: Claude"
+      : edStr.startsWith("gemini") ? "✨ AI: Gemini"
+      : edStr.startsWith("openrouter") ? "☁️ AI: Cloud"
+      : `🤖 AI Ready`;
+    const encStr = String(s.encoder || "");
+    const friendlyEnc = /nvenc|videotoolbox|qsv|amf|vaapi/i.test(encStr) ? "⚡ Fast GPU Video" : "🎬 Video Ready";
+    $("topModelTag").textContent = friendlyAi;
+    $("topModelTag").title = `Editor: ${edStr} | Vision: ${s.models.vision || ""}`;
+    $("topEncTag").textContent = friendlyEnc;
+    $("topEncTag").title = `Video Encoder: ${encStr}`;
     if (s.update) renderUpdateStatus(s.update);
     $("gpuPill").textContent = s.gpu ? `${s.gpu.name} · ${s.gpu.util_pct}% · ${s.gpu.temp_c}°C` : `${s.platform} · ${s.encoder}`;
     $("stackSummary").innerHTML = `
-      <div><strong>Editor:</strong> ${esc(s.models.editor)} · <strong>VL Eyes:</strong> ${esc(s.models.vision)}</div>
-      <div><strong>Teacher:</strong> ${esc(s.models.teacher)} · <strong>STT:</strong> ${s.stt.configured ? esc(s.stt.provider) : "not configured (captions skipped)"} · <strong>Queue:</strong> ${esc(s.queue_backend)}</div>`;
+      <div><strong>AI Engine:</strong> ${esc(friendlyAi.replace(/^[^\s]+\s*/, ""))} · <strong>Video Speed:</strong> ${esc(friendlyEnc.replace(/^[^\s]+\s*/, ""))} · <strong>Auto-Captions:</strong> ${s.stt.configured ? "Ready" : "Optional (enable in Settings)"}</div>
+      <div class="sub mono pro-only" style="margin-top:4px;">Editor: ${esc(s.models.editor)} · Vision: ${esc(s.models.vision)} · Queue: ${esc(s.queue_backend)}</div>`;
     for (const j of s.jobs || []) if (!S.jobs.has(j.id) || (S.jobs.get(j.id).updated_at || 0) < j.updated_at) S.jobs.set(j.id, j);
     renderJobs();
     if (s.telemetry) renderTelemetry(s.telemetry);

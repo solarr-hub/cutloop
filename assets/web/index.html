@@ -12,12 +12,12 @@
   <link rel="stylesheet" href="/static/studio.css" />
   <link rel="stylesheet" href="/static/sexy.css" />
 </head>
-<body>
+<body class="simple-mode">
   <section id="lockScreen" class="lock-screen hidden">
     <div class="lock-card">
       <img src="/static/icon.svg" alt="CutLoop" />
       <h1 style="margin:0 0 6px;font-size:22px;">CutLoop Studio</h1>
-      <p class="sub" style="margin:0 0 20px;">Password-Protected Local AI Video Studio</p>
+      <p class="sub" style="margin:0 0 20px;">Enter your password to open your video studio</p>
       <form id="loginForm" style="display:flex;flex-direction:column;gap:10px;">
         <input id="loginPass" class="input" type="password" placeholder="Enter Studio password" autocomplete="current-password" required />
         <button class="btn btn-primary" type="submit">Unlock Studio</button>
@@ -32,33 +32,35 @@
         <img src="/static/icon.svg" alt="CutLoop" />
         <div>
           <div class="brand-t">CutLoop</div>
-          <div class="brand-s">Local Self-Learning Studio</div>
+          <div class="brand-s">AI Video Shorts Studio</div>
         </div>
       </div>
       <nav class="nav">
+        <div class="nav-group">Create</div>
+        <button class="nav-btn active" data-tab="overview">🏠 Home</button>
+        <button class="nav-btn" data-tab="harvester">✂️ Find &amp; Cut Clips</button>
+        <button class="nav-btn" data-tab="review">🎬 Review &amp; Fix <span id="bClips" class="badge">0</span></button>
+        <button class="nav-btn" data-tab="channels">📺 My Channels <span id="bChannels" class="badge">0</span></button>
+        <button class="nav-btn" data-tab="social">📤 Post &amp; Schedule</button>
+        <div class="nav-group pro-only">Pro AI Tools</div>
+        <button class="nav-btn pro-only" data-tab="vault">🧠 Style Memory (Vault)</button>
+        <button class="nav-btn pro-only" data-tab="agents">🤖 Swarm &amp; Agents</button>
+        <button class="nav-btn pro-only" data-tab="board">📌 Red-Pin Board &amp; Advisor</button>
+        <button class="nav-btn pro-only" data-tab="comfy">🎨 AI Gen &amp; 18 Niches</button>
+        <button class="nav-btn pro-only" data-tab="automations">⚡ Workflows &amp; Power</button>
+        <button class="nav-btn pro-only" data-tab="training">🧬 DPO &amp; LoRA <span id="bDpo" class="badge">0</span></button>
+        <button class="nav-btn pro-only" data-tab="remote">📱 Phone Remote &amp; Cloud</button>
         <div class="nav-group">Studio</div>
-        <button class="nav-btn active" data-tab="overview">⚡ Overview</button>
-        <button class="nav-btn" data-tab="channels">🎬 Channels &amp; Audio <span id="bChannels" class="badge">0</span></button>
-        <button class="nav-btn" data-tab="harvester">🌾 VOD Harvester</button>
-        <button class="nav-btn" data-tab="review">👁️ Clip Review <span id="bClips" class="badge">0</span></button>
-        <button class="nav-btn" data-tab="vault">🧠 Taste Vault</button>
-        <div class="nav-group">AI Factory</div>
-        <button class="nav-btn" data-tab="agents">🤖 Swarm &amp; Agents</button>
-        <button class="nav-btn" data-tab="board">📌 Red-Pin Board &amp; Advisor</button>
-        <button class="nav-btn" data-tab="comfy">🎨 AI Gen &amp; 18 Niches</button>
-        <div class="nav-group">Auto-Post &amp; Growth</div>
-        <button class="nav-btn" data-tab="automations">⚡ Workflows &amp; Power</button>
-        <button class="nav-btn" data-tab="social">📅 Auto-Post, Buffer &amp; Stats</button>
-        <button class="nav-btn" data-tab="training">🧬 DPO &amp; LoRA <span id="bDpo" class="badge">0</span></button>
-        <div class="nav-group">System</div>
-        <button class="nav-btn" data-tab="remote">📱 Phone Remote &amp; Cloud</button>
-        <button class="nav-btn" data-tab="providers">⚙️ Models &amp; Settings</button>
+        <button class="nav-btn" data-tab="providers">⚙️ Settings</button>
       </nav>
       <div class="sidebar-foot">
-        <div id="liveDot" class="sub mono"><span class="dot dot-off"></span> Live feed: connecting…</div>
-        <div id="gpuPill" class="sub mono">GPU: checking...</div>
+        <button id="powerModeBtn" class="btn btn-sm mode-toggle-btn" type="button" title="Switch between clean Simple Mode and all 13 Pro tools">
+          <span>⚡ Power Mode</span><span id="powerModeState" class="tag">OFF</span>
+        </button>
+        <div id="liveDot" class="sub mono"><span class="dot dot-off"></span> Connecting…</div>
+        <div id="gpuPill" class="sub mono pro-only">GPU: checking...</div>
         <div style="display:grid;grid-template-columns:1fr auto;gap:6px;">
-          <button id="openWizardBtn" class="btn btn-sm btn-primary" type="button">✨ Setup Wizard</button>
+          <button id="openWizardBtn" class="btn btn-sm btn-primary" type="button">✨ Quick Setup</button>
           <button id="helpBtn" class="btn btn-sm" type="button" title="Keyboard shortcuts (?)">?</button>
         </div>
         <button id="logoutBtn" class="btn btn-sm hidden" type="button">🔒 Lock Studio</button>
@@ -68,66 +70,88 @@
 
     <div class="main">
       <header class="topbar">
-        <h2 id="pageTitle">Studio Overview</h2>
+        <h2 id="pageTitle">Home</h2>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button id="topUpdateBadge" class="btn btn-sm btn-purple hidden" type="button" title="New CutLoop release available!">⬆ Update Available</button>
-          <span id="topJobsTag" class="tag">0 jobs</span>
-          <span id="topVerTag" class="tag">v--</span>
-          <span id="topModelTag" class="tag tag-sky">Editor: --</span>
-          <span id="topEncTag" class="tag tag-green">Encoder: --</span>
+          <span id="topJobsTag" class="tag">0 active</span>
+          <span id="topVerTag" class="tag pro-only">v--</span>
+          <span id="topModelTag" class="tag tag-sky">🤖 AI Ready</span>
+          <span id="topEncTag" class="tag tag-green">⚡ Fast Video</span>
           <button id="refreshBtn" class="btn btn-sm" type="button">↻ Refresh</button>
         </div>
       </header>
 
       <main class="content">
-        <!-- OVERVIEW -->
+        <!-- HOME / OVERVIEW -->
         <section id="tab-overview" class="view">
+          <div class="hero-welcome" id="homeQuickStart">
+            <h2>Turn any video into ready-to-post Shorts</h2>
+            <div class="sub">No AI jargon needed — pick a starting point below, and CutLoop edits, captions, and learns your style automatically.</div>
+            <div class="quick-cards">
+              <button class="quick-card" id="homeQuickDemo" type="button">
+                <span class="qc-icon">🎬</span>
+                <strong>Try a 10-Second Sample</strong>
+                <span>Create an instant test Short right now to see how Review &amp; Fix works.</span>
+              </button>
+              <button class="quick-card" data-go-tab="harvester" type="button">
+                <span class="qc-icon">🔗</span>
+                <strong>Paste a YouTube or Stream Link</strong>
+                <span>CutLoop scans long videos and pulls out the most exciting moments for you.</span>
+              </button>
+              <button class="quick-card" data-go-tab="review" type="button">
+                <span class="qc-icon">✨</span>
+                <strong>Review &amp; Fix My Clips</strong>
+                <span>Watch finished Shorts, approve winners, or tell CutLoop what to tweak in plain English.</span>
+              </button>
+            </div>
+          </div>
+
           <div class="kpi-grid">
-            <div class="card"><div class="sub">Active Channels</div><div id="kChannels" class="kpi-val">0</div><div class="sub">Isolated Taste Vaults</div></div>
-            <div class="card"><div class="sub">Clips Awaiting Review</div><div id="kClips" class="kpi-val">0</div><div id="kClipsSub" class="sub">of 0 total</div></div>
-            <div class="card"><div class="sub">DPO Preference Pairs</div><div id="kDpo" class="kpi-val">0</div><div class="sub">Ready for Unsloth / OpenPipe</div></div>
-            <div class="card"><div class="sub">Cloned Reference Shorts</div><div id="kRefs" class="kpi-val">0</div><div class="sub">Style DNA learned</div></div>
+            <div class="card"><div class="sub">My Channels</div><div id="kChannels" class="kpi-val">0</div><div class="sub">Saved editing styles</div></div>
+            <div class="card"><div class="sub">Clips Ready to Review</div><div id="kClips" class="kpi-val">0</div><div id="kClipsSub" class="sub">of 0 total</div></div>
+            <div class="card pro-only"><div class="sub">DPO Preference Pairs</div><div id="kDpo" class="kpi-val">0</div><div class="sub">Ready for Unsloth / OpenPipe</div></div>
+            <div class="card pro-only"><div class="sub">Cloned Reference Shorts</div><div id="kRefs" class="kpi-val">0</div><div class="sub">Style DNA learned</div></div>
           </div>
 
           <div class="grid-2">
             <div class="card">
-              <div class="card-head"><h3 class="card-title">📤 Import Video into Review &amp; Learning Loop</h3></div>
+              <div class="card-head"><h3 class="card-title">📤 Drop a Video to Turn Into a Short</h3></div>
               <form id="importClipForm">
                 <div class="form-row">
-                  <div><label class="fl" for="impChannel">Channel</label><select id="impChannel" required></select></div>
-                  <div><label class="fl" for="impTitle">Title</label><input id="impTitle" class="input" placeholder="e.g. Drag Strip Launch #1" required /></div>
+                  <div><label class="fl" for="impChannel">Channel Style</label><select id="impChannel" required></select></div>
+                  <div><label class="fl" for="impTitle">Short Title</label><input id="impTitle" class="input" placeholder="e.g. Crazy Ending Moment #1" required /></div>
                 </div>
                 <div class="form-row">
                   <div>
-                    <label class="fl" for="impPipeline">Renderer Plugin</label>
+                    <label class="fl" for="impPipeline">Video Type</label>
                     <select id="impPipeline">
-                      <option value="vod_clip">vod_clip (Gaming / Car Clips / Podcasts)</option>
-                      <option value="faceless_explainer">faceless_explainer (Voiceover Explainers)</option>
+                      <option value="vod_clip">Clip / Stream / Gaming / Podcast</option>
+                      <option value="faceless_explainer">Voiceover Explainer</option>
                     </select>
                   </div>
                   <div>
-                    <label class="fl" for="impLayout">Layout Mode</label>
+                    <label class="fl" for="impLayout">Screen Framing</label>
                     <select id="impLayout">
-                      <option value="full_action">full_action (9:16 Car / Action)</option>
-                      <option value="split_facecam">split_facecam (Top Cam + Bottom Gameplay)</option>
-                      <option value="full_facecam">full_facecam (Vertical Cam)</option>
+                      <option value="full_action">Full-Screen Vertical (Action / General)</option>
+                      <option value="split_facecam">Facecam on Top + Gameplay Below</option>
+                      <option value="full_facecam">Talking Head / Selfie Vertical</option>
                     </select>
                   </div>
                 </div>
-                <div style="margin-bottom:10px;"><label class="fl" for="impFile">Video / Voiceover File</label><input id="impFile" class="input" type="file" accept="video/*,audio/*" required /></div>
-                <button class="btn btn-primary" type="submit">Queue Render &amp; Probe</button>
+                <div style="margin-bottom:10px;"><label class="fl" for="impFile">Choose Video or Audio File</label><input id="impFile" class="input" type="file" accept="video/*,audio/*" required /></div>
+                <button class="btn btn-primary" type="submit">✨ Make My Short</button>
                 <div id="impProgress" class="upload-progress hidden"><div class="bar"><span></span></div><div class="sub mono"></div></div>
               </form>
             </div>
 
             <div class="card">
-              <div class="card-head"><h3 class="card-title">⚡ Live Job Queue</h3><span id="workersTag" class="tag">workers --</span></div>
+              <div class="card-head"><h3 class="card-title">⚡ Recent Activity</h3><span id="workersTag" class="tag pro-only">workers --</span></div>
               <div id="stackSummary" class="item" style="margin-bottom:10px;"></div>
               <div id="jobsList" class="list" style="max-height:300px;"></div>
             </div>
           </div>
 
-          <div class="card" style="margin-bottom:18px;">
+          <div class="card pro-only" style="margin-bottom:18px;">
             <div class="card-head">
               <div><h3 class="card-title">🖥️ Cluster Dashboard</h3><div class="sub">Live CPU, RAM, GPU and disk telemetry (refreshes every few seconds while this tab is open).</div></div>
               <span id="telemetryAge" class="sub mono">--</span>
@@ -941,91 +965,122 @@
           </div>
         </section>
 
-        <!-- PROVIDERS & SECURITY -->
+        <!-- SETTINGS (CLEAN SIMPLE AI SWITCHER + COLLAPSIBLE ADVANCED DRAWERS) -->
         <section id="tab-providers" class="view hidden">
           <div class="grid-2">
             <div class="card">
               <div class="card-head">
-                <h3 class="card-title">🔌 Universal Model Router (Antigravity Opus 5.5 + Gemini 4 Neon · Local Optional)</h3>
-                <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button class="btn btn-sm btn-primary" data-v1-preset="antigravity_native" type="button">🚀 Antigravity (Opus 5.5 + Gemini 4 Neon)</button>
-                  <button class="btn btn-sm btn-purple" data-v1-preset="antigravity_max" type="button">Antigravity Max (High)</button>
-                  <button class="btn btn-sm" data-v1-preset="claude_gemini" type="button">Claude + Gemini API</button>
-                  <button class="btn btn-sm" data-v1-preset="claude_gemini_or" type="button">OpenRouter</button>
-                  <button class="btn btn-sm" data-preset="ollama" type="button">Local: Ollama (GPU)</button>
-                  <button class="btn btn-sm" data-v1-preset="llamacpp_p40" type="button">Local: llama.cpp (P40)</button>
-                  <button class="btn btn-sm" data-preset="cpu128" type="button">Local: 128GB CPU</button>
-                  <button class="btn btn-sm" data-preset="lmstudio" type="button">LM Studio</button>
-                  <button class="btn btn-sm" data-preset="vllm_glm" type="button">vLLM</button>
+                <div>
+                  <h3 class="card-title">🤖 Choose Your AI</h3>
+                  <div class="sub">Pick how CutLoop thinks — you don't need to know anything about local AI.</div>
                 </div>
               </div>
+
+              <div class="simple-ai-grid">
+                <button class="simple-ai-card" data-v1-preset="antigravity_native" type="button">
+                  <div style="font-size:20px;">🚀</div>
+                  <strong>Antigravity Account</strong>
+                  <span>Uses your signed-in Antigravity account (Opus 5.5 + Gemini 4 Neon). No API key or downloads.</span>
+                </button>
+                <button class="simple-ai-card" data-preset="ollama" type="button">
+                  <div style="font-size:20px;">💻</div>
+                  <strong>Free Built-In AI ($0)</strong>
+                  <span>Runs privately on your own PC with zero monthly bills. Click Auto-Setup if you haven't installed it yet.</span>
+                </button>
+                <button class="simple-ai-card" data-v1-preset="claude_gemini" type="button">
+                  <div style="font-size:20px;">☁️</div>
+                  <strong>Cloud API Key</strong>
+                  <span>Best for older laptops. Paste a Claude, Gemini, or OpenRouter key below.</span>
+                </button>
+              </div>
+
               <form id="providersForm">
-                <div class="form-row">
-                  <div><label class="fl" for="pEdProv">Editor Provider (antigravity / anthropic / gemini / openrouter / ollama / llamacpp)</label><input id="pEdProv" class="input" /></div>
-                  <div><label class="fl" for="pEdModel">Editor Model (claude-opus-5-5-medium, opus-5.5, gemini-4-neon-medium, qwen3:14b)</label><input id="pEdModel" class="input" /></div>
-                </div>
-                <div class="form-row">
-                  <div><label class="fl" for="pEdUrl">Editor Base URL (<code>antigravity://local</code> for native agy CLI)</label><input id="pEdUrl" class="input" /></div>
-                  <div><label class="fl" for="pEdKey">Editor API Key (Not needed for Antigravity / Local Ollama)</label><input id="pEdKey" class="input" type="password" placeholder="Leave blank for Antigravity or to keep existing" autocomplete="off" /></div>
-                </div>
-                <div class="form-row">
-                  <div><label class="fl" for="pVisProv">VL Eyes Provider (antigravity / gemini / anthropic / openrouter / ollama)</label><input id="pVisProv" class="input" /></div>
-                  <div><label class="fl" for="pVisModel">VL Eyes Model (gemini-4-neon-medium, gemini-4-neon-high, qwen2.5vl:7b)</label><input id="pVisModel" class="input" /></div>
-                </div>
-                <div class="form-row">
-                  <div><label class="fl" for="pVisUrl">VL Eyes Base URL</label><input id="pVisUrl" class="input" /></div>
-                  <div><label class="fl" for="pVisKey">VL Eyes API Key (Optional if same as Editor)</label><input id="pVisKey" class="input" type="password" placeholder="Leave blank to keep existing" autocomplete="off" /></div>
-                </div>
-                <div class="form-row">
-                  <div><label class="fl" for="pVisSheet">VL frames</label><select id="pVisSheet"><option value="false">4 labelled frames</option><option value="true">1 contact sheet (small models)</option></select></div>
-                  <div><label class="fl" for="pVisAudio">Send audio to Omni models</label><select id="pVisAudio"><option value="false">No</option><option value="true">Yes (20 s WAV excerpt)</option></select></div>
-                </div>
-                <div class="form-row">
-                  <div><label class="fl" for="pSttProv">Speech-to-Text (captions)</label><select id="pSttProv"><option value="auto">auto</option><option value="openai">OpenAI-compatible server</option><option value="whisper_cpp">whisper.cpp CLI</option><option value="none">Disabled</option></select></div>
-                  <div><label class="fl" for="pSttUrl">STT Base URL (/v1)</label><input id="pSttUrl" class="input" placeholder="http://127.0.0.1:8080/v1" /></div>
-                </div>
-                <div class="form-row">
-                  <div><label class="fl" for="pSttModel">STT model</label><input id="pSttModel" class="input" placeholder="whisper-1 / Systran/faster-whisper-small" /></div>
-                  <div><label class="fl" for="pWhisperModel">whisper.cpp model path</label><input id="pWhisperModel" class="input" placeholder="models/ggml-base.en.bin" /></div>
-                </div>
-                <div class="form-row">
-                  <div>
-                    <label class="fl" for="pTeachEn">Frontier Teacher Escalation</label>
-                    <select id="pTeachEn"><option value="false">Disabled ($0 100% Free Local)</option><option value="true">Enabled (Escalate on 2nd Reject)</option></select>
-                  </div>
-                  <div><label class="fl" for="pTeachModel">Teacher Model</label><input id="pTeachModel" class="input" placeholder="any OpenAI-compatible model id" /></div>
-                </div>
-                <div class="form-row">
-                  <div><label class="fl" for="pTeachUrl">Teacher Base URL</label><input id="pTeachUrl" class="input" /></div>
-                  <div><label class="fl" for="pTeachKey">Teacher API Key</label><input id="pTeachKey" class="input" type="password" placeholder="Optional" autocomplete="off" /></div>
-                </div>
-                <div class="form-row">
-                  <div>
-                    <label class="fl" for="pTts">TTS Voice Provider</label>
-                    <select id="pTts"><option value="kokoro">Kokoro-82M (100% Free Local)</option><option value="elevenlabs">ElevenLabs (Optional Cloud)</option></select>
-                  </div>
-                  <div><label class="fl" for="pElVoice">ElevenLabs Voice ID</label><input id="pElVoice" class="input" placeholder="Voice ID (optional)" /></div>
-                </div>
-                <div class="form-row">
-                  <div><label class="fl" for="pElKey">ElevenLabs API Key</label><input id="pElKey" class="input" type="password" placeholder="Optional" autocomplete="off" /></div>
-                  <div>
-                    <label class="fl" for="pOpEn">OpenPipe Auto-Logging</label>
-                    <select id="pOpEn"><option value="false">Disabled</option><option value="true">Enabled</option></select>
+                <div id="simpleKeyRow" class="form-row" style="margin-bottom:10px;">
+                  <div><label class="fl" for="pEdKey">API Key (Only needed for Cloud AI — leave blank for Antigravity or Free Built-In AI)</label><input id="pEdKey" class="input" type="password" placeholder="Leave blank unless using Cloud AI" autocomplete="off" /></div>
+                  <div style="display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap;">
+                    <button class="btn btn-primary" type="submit">💾 Save AI Settings</button>
+                    <button id="btnTestEd" class="btn" type="button">✅ Check AI Connection</button>
+                    <button id="btnSettingsAutoInstall" class="btn btn-purple" type="button">⚡ Auto-Install Local Tools</button>
                   </div>
                 </div>
-                <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                  <button class="btn btn-primary" type="submit">💾 Save Providers (.env)</button>
-                  <button id="btnTestEd" class="btn" type="button">🧪 Test Editor Connection</button>
-                  <button id="btnTestVis" class="btn" type="button">👁️ Test VL Eyes Connection</button>
-                </div>
-                <div id="testResult" class="sub mono" style="margin-top:8px;"></div>
+                <div id="testResult" class="sub mono" style="margin-bottom:10px;"></div>
+
+                <details class="adv-drawer">
+                  <summary>🔧 Advanced Model, Vision, Captions &amp; Developer Settings</summary>
+                  <div class="adv-body">
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
+                      <button class="btn btn-sm btn-purple" data-v1-preset="antigravity_max" type="button">Antigravity High</button>
+                      <button class="btn btn-sm" data-v1-preset="claude_gemini_or" type="button">OpenRouter (1 Key)</button>
+                      <button class="btn btn-sm" data-v1-preset="gemini_direct" type="button">Gemini Direct</button>
+                      <button class="btn btn-sm" data-v1-preset="llamacpp_p40" type="button">llama.cpp (P40)</button>
+                      <button class="btn btn-sm" data-preset="cpu128" type="button">128GB CPU</button>
+                      <button class="btn btn-sm" data-preset="lmstudio" type="button">LM Studio</button>
+                      <button class="btn btn-sm" data-preset="vllm_glm" type="button">vLLM</button>
+                    </div>
+                    <div class="form-row">
+                      <div><label class="fl" for="pEdProv">Editor Provider (antigravity / anthropic / gemini / openrouter / ollama / llamacpp)</label><input id="pEdProv" class="input" /></div>
+                      <div><label class="fl" for="pEdModel">Editor Model</label><input id="pEdModel" class="input" /></div>
+                    </div>
+                    <div class="form-row">
+                      <div><label class="fl" for="pEdUrl">Editor Base URL (<code>antigravity://local</code> for native agy)</label><input id="pEdUrl" class="input" /></div>
+                      <div><label class="fl" for="pVisKey">Vision API Key (Optional if same as Editor)</label><input id="pVisKey" class="input" type="password" placeholder="Leave blank to keep existing" autocomplete="off" /></div>
+                    </div>
+                    <div class="form-row">
+                      <div><label class="fl" for="pVisProv">Vision Provider</label><input id="pVisProv" class="input" /></div>
+                      <div><label class="fl" for="pVisModel">Vision Model</label><input id="pVisModel" class="input" /></div>
+                    </div>
+                    <div class="form-row">
+                      <div><label class="fl" for="pVisUrl">Vision Base URL</label><input id="pVisUrl" class="input" /></div>
+                      <div style="display:flex;align-items:flex-end;">
+                        <button id="btnTestVis" class="btn btn-sm" type="button">👁️ Test Vision Connection</button>
+                      </div>
+                    </div>
+                    <div class="form-row">
+                      <div><label class="fl" for="pVisSheet">Vision frames</label><select id="pVisSheet"><option value="false">4 labelled frames</option><option value="true">1 contact sheet (small models)</option></select></div>
+                      <div><label class="fl" for="pVisAudio">Send audio to Omni models</label><select id="pVisAudio"><option value="false">No</option><option value="true">Yes (20 s WAV excerpt)</option></select></div>
+                    </div>
+                    <div class="form-row">
+                      <div><label class="fl" for="pSttProv">Auto-Captions Engine (Speech-to-Text)</label><select id="pSttProv"><option value="auto">Auto (Recommended)</option><option value="openai">OpenAI-compatible server</option><option value="whisper_cpp">Built-in Whisper</option><option value="none">Disabled</option></select></div>
+                      <div><label class="fl" for="pSttUrl">STT Base URL (/v1)</label><input id="pSttUrl" class="input" placeholder="http://127.0.0.1:8080/v1" /></div>
+                    </div>
+                    <div class="form-row">
+                      <div><label class="fl" for="pSttModel">STT model</label><input id="pSttModel" class="input" placeholder="whisper-1 / Systran/faster-whisper-small" /></div>
+                      <div><label class="fl" for="pWhisperModel">whisper.cpp model path</label><input id="pWhisperModel" class="input" placeholder="models/ggml-base.en.bin" /></div>
+                    </div>
+                    <div class="form-row">
+                      <div>
+                        <label class="fl" for="pTeachEn">Backup Cloud Teacher</label>
+                        <select id="pTeachEn"><option value="false">Disabled</option><option value="true">Enabled (Escalate on 2nd Reject)</option></select>
+                      </div>
+                      <div><label class="fl" for="pTeachModel">Teacher Model</label><input id="pTeachModel" class="input" placeholder="Optional model id" /></div>
+                    </div>
+                    <div class="form-row">
+                      <div><label class="fl" for="pTeachUrl">Teacher Base URL</label><input id="pTeachUrl" class="input" /></div>
+                      <div><label class="fl" for="pTeachKey">Teacher API Key</label><input id="pTeachKey" class="input" type="password" placeholder="Optional" autocomplete="off" /></div>
+                    </div>
+                    <div class="form-row">
+                      <div>
+                        <label class="fl" for="pTts">Voiceover Engine</label>
+                        <select id="pTts"><option value="kokoro">Free Built-In Voice (Kokoro)</option><option value="elevenlabs">ElevenLabs (Optional Cloud)</option></select>
+                      </div>
+                      <div><label class="fl" for="pElVoice">ElevenLabs Voice ID</label><input id="pElVoice" class="input" placeholder="Voice ID (optional)" /></div>
+                    </div>
+                    <div class="form-row">
+                      <div><label class="fl" for="pElKey">ElevenLabs API Key</label><input id="pElKey" class="input" type="password" placeholder="Optional" autocomplete="off" /></div>
+                      <div>
+                        <label class="fl" for="pOpEn">OpenPipe Logging</label>
+                        <select id="pOpEn"><option value="false">Disabled</option><option value="true">Enabled</option></select>
+                      </div>
+                    </div>
+                  </div>
+                </details>
               </form>
             </div>
 
             <div style="display:flex;flex-direction:column;gap:16px;">
               <div class="card">
                 <div class="card-head">
-                  <h3 class="card-title">🚀 Auto-Updater (GitHub Releases)</h3>
+                  <h3 class="card-title">🔄 App Updates</h3>
                   <span id="updVersionTag" class="tag tag-sky">v--</span>
                 </div>
                 <div id="updStatusBox" class="item" style="margin-bottom:12px;">
@@ -1033,64 +1088,71 @@
                   <div id="updProgress" class="meter hidden" style="margin-top:6px;"><span></span></div>
                   <div id="updMeta" class="sub mono" style="margin-top:4px;"></div>
                 </div>
-                <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
-                  <button id="btnCheckUpdate" class="btn btn-sm" type="button">🔍 Check Now</button>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+                  <button id="btnCheckUpdate" class="btn btn-sm" type="button">🔍 Check for Updates</button>
                   <button id="btnApplyUpdate" class="btn btn-sm btn-purple" type="button">⬆ Update &amp; Restart</button>
                 </div>
-                <form id="updaterSettingsForm">
-                  <div class="form-row">
-                    <div>
-                      <label class="fl" for="uCheckEn">Background Update Check</label>
-                      <select id="uCheckEn"><option value="true">Enabled</option><option value="false">Disabled</option></select>
-                    </div>
-                    <div>
-                      <label class="fl" for="uAutoUpd">Unattended Auto-Update (Server Mode)</label>
-                      <select id="uAutoUpd"><option value="false">Notify Only (Manual Click)</option><option value="true">Auto-Download &amp; Restart When Idle</option></select>
-                    </div>
+                <details class="adv-drawer">
+                  <summary>⚙️ Automatic Update Preferences</summary>
+                  <div class="adv-body">
+                    <form id="updaterSettingsForm">
+                      <div class="form-row">
+                        <div>
+                          <label class="fl" for="uCheckEn">Check automatically</label>
+                          <select id="uCheckEn"><option value="true">Enabled</option><option value="false">Disabled</option></select>
+                        </div>
+                        <div>
+                          <label class="fl" for="uAutoUpd">Install mode</label>
+                          <select id="uAutoUpd"><option value="false">Ask me first (Desktop)</option><option value="true">Auto-install when idle (Server)</option></select>
+                        </div>
+                      </div>
+                      <div class="form-row">
+                        <div><label class="fl" for="uInterval">Check every (minutes)</label><input id="uInterval" class="input" type="number" min="15" value="360" /></div>
+                        <div><label class="fl" for="uRepo">Updates source</label><input id="uRepo" class="input" placeholder="solarr-hub/cutloop" /></div>
+                      </div>
+                      <button class="btn btn-primary btn-sm" type="submit">💾 Save Update Preferences</button>
+                    </form>
                   </div>
-                  <div class="form-row">
-                    <div><label class="fl" for="uInterval">Check Every (Minutes)</label><input id="uInterval" class="input" type="number" min="15" value="360" /></div>
-                    <div><label class="fl" for="uRepo">GitHub Releases Repo</label><input id="uRepo" class="input" placeholder="solarr-hub/cutloop" /></div>
-                  </div>
-                  <button class="btn btn-primary btn-sm" type="submit">💾 Save Update Settings</button>
-                </form>
+                </details>
               </div>
 
               <div class="card">
-                <div class="card-head"><h3 class="card-title">📣 Publishing &amp; Scaling</h3></div>
-                <form id="publishSettingsForm">
-                  <div class="form-row">
-                    <div><label class="fl" for="sPublicUrl">Public Studio URL (for signed media links)</label><input id="sPublicUrl" class="input" placeholder="https://studio.example.com" /></div>
-                    <div><label class="fl" for="sWebhook">Publish webhook URL</label><input id="sWebhook" class="input" placeholder="https://hooks.example.com/…" /></div>
-                  </div>
-                  <div class="form-row">
-                    <div><label class="fl" for="sWebhookSecret">Webhook HMAC secret</label><input id="sWebhookSecret" class="input" type="password" placeholder="Leave blank to keep" autocomplete="off" /></div>
-                    <div><label class="fl" for="sBuffer">Buffer access token</label><input id="sBuffer" class="input" type="password" placeholder="Leave blank to keep" autocomplete="off" /></div>
-                  </div>
-                  <div class="form-row">
-                    <div><label class="fl" for="sYtId">YouTube OAuth client ID</label><input id="sYtId" class="input" type="password" placeholder="Leave blank to keep" autocomplete="off" /></div>
-                    <div><label class="fl" for="sYtSecret">YouTube OAuth client secret</label><input id="sYtSecret" class="input" type="password" placeholder="Leave blank to keep" autocomplete="off" /></div>
-                  </div>
-                  <div class="form-row">
-                    <div><label class="fl" for="sYtToken">YouTube refresh token</label><input id="sYtToken" class="input" type="password" placeholder="Leave blank to keep" autocomplete="off" /></div>
-                    <div><label class="fl" for="sYtPrivacy">YouTube upload privacy</label><select id="sYtPrivacy"><option value="private">private (review first)</option><option value="unlisted">unlisted</option><option value="public">public</option></select></div>
-                  </div>
-                  <div class="form-row">
-                    <div><label class="fl" for="sQueue">Queue backend (restart needed)</label><select id="sQueue"><option value="sqlite">sqlite (single machine)</option><option value="redis">redis (multi-node cluster)</option></select></div>
-                    <div><label class="fl" for="sWorkers">Concurrent workers (restart needed)</label><input id="sWorkers" class="input" type="number" min="1" max="256" /></div>
-                  </div>
-                  <button class="btn btn-primary btn-sm" type="submit">💾 Save Publishing &amp; Scaling</button>
-                </form>
-              </div>
-
-              <div class="card">
-                <div class="card-head"><h3 class="card-title">🔒 Studio Password</h3></div>
-                <p class="sub">Set a password before exposing CutLoop over a tunnel or LAN. Password is salted with PBKDF2-SHA256 in your local <code>.env</code> (never committed to Git). Behind Nginx / Cloudflare set <code>CUTLOOP_TRUST_PROXY=true</code> so lockouts use the real client IP.</p>
+                <div class="card-head"><h3 class="card-title">🔒 Optional Studio Password</h3></div>
+                <p class="sub">Only needed if you want to open CutLoop from your phone or another computer on your Wi-Fi. Leave blank for instant 1-click desktop launch.</p>
                 <form id="setPassForm" style="display:flex;gap:8px;">
                   <input id="newStudioPass" class="input" type="password" placeholder="New password (min 8 chars)" minlength="8" autocomplete="new-password" required aria-label="New Studio password" />
                   <button class="btn btn-primary" type="submit">Set Password</button>
                 </form>
               </div>
+
+              <details class="adv-drawer">
+                <summary>📣 Publishing Accounts (Buffer / YouTube) &amp; Server Scaling</summary>
+                <div class="adv-body">
+                  <form id="publishSettingsForm">
+                    <div class="form-row">
+                      <div><label class="fl" for="sBuffer">Buffer access token</label><input id="sBuffer" class="input" type="password" placeholder="Leave blank to keep" autocomplete="off" /></div>
+                      <div><label class="fl" for="sYtPrivacy">YouTube upload privacy</label><select id="sYtPrivacy"><option value="private">Private (review first)</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select></div>
+                    </div>
+                    <div class="form-row">
+                      <div><label class="fl" for="sYtId">YouTube OAuth client ID</label><input id="sYtId" class="input" type="password" placeholder="Leave blank to keep" autocomplete="off" /></div>
+                      <div><label class="fl" for="sYtSecret">YouTube OAuth client secret</label><input id="sYtSecret" class="input" type="password" placeholder="Leave blank to keep" autocomplete="off" /></div>
+                    </div>
+                    <div class="form-row">
+                      <div><label class="fl" for="sYtToken">YouTube refresh token</label><input id="sYtToken" class="input" type="password" placeholder="Leave blank to keep" autocomplete="off" /></div>
+                      <div><label class="fl" for="sPublicUrl">Public Studio URL</label><input id="sPublicUrl" class="input" placeholder="https://studio.example.com" /></div>
+                    </div>
+                    <div class="form-row">
+                      <div><label class="fl" for="sWebhook">Publish webhook URL</label><input id="sWebhook" class="input" placeholder="https://hooks.example.com/…" /></div>
+                      <div><label class="fl" for="sWebhookSecret">Webhook secret</label><input id="sWebhookSecret" class="input" type="password" placeholder="Leave blank to keep" autocomplete="off" /></div>
+                    </div>
+                    <div class="form-row">
+                      <div><label class="fl" for="sQueue">Queue backend (restart needed)</label><select id="sQueue"><option value="sqlite">Single Computer (Default)</option><option value="redis">Multi-PC Cluster (Redis)</option></select></div>
+                      <div><label class="fl" for="sWorkers">Parallel video workers</label><input id="sWorkers" class="input" type="number" min="1" max="256" /></div>
+                    </div>
+                    <button class="btn btn-primary btn-sm" type="submit">💾 Save Publishing Settings</button>
+                  </form>
+                </div>
+              </details>
             </div>
           </div>
         </section>
@@ -1098,11 +1160,11 @@
     </div>
 
     <nav class="mobile-nav">
-      <button class="mbtn active" data-tab="overview" type="button">⚡<span>HQ</span></button>
-      <button class="mbtn" data-tab="channels" type="button">🎬<span>Ch</span></button>
-      <button class="mbtn" data-tab="harvester" type="button">🌾<span>VODs</span></button>
-      <button class="mbtn" data-tab="review" type="button">👁️<span>Review</span></button>
-      <button class="mbtn" data-tab="vault" type="button">🧠<span>Vault</span></button>
+      <button class="mbtn active" data-tab="overview" type="button">🏠<span>Home</span></button>
+      <button class="mbtn" data-tab="harvester" type="button">✂️<span>Clips</span></button>
+      <button class="mbtn" data-tab="review" type="button">🎬<span>Review</span></button>
+      <button class="mbtn" data-tab="channels" type="button">📺<span>Channels</span></button>
+      <button class="mbtn" data-tab="providers" type="button">⚙️<span>Settings</span></button>
       <button id="mobileMoreBtn" class="mbtn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="mobileMoreSheet">☰<span>More</span></button>
     </nav>
     <div id="mobileMoreSheet" class="mobile-more hidden" role="menu" aria-label="More Studio sections">
@@ -1133,161 +1195,182 @@
       </table>
     </div>
   </div>
-  <!-- GUIDED 3-STEP FIRST-RUN SETUP WIZARD MODAL -->
+  <!-- GUIDED 3-STEP BEGINNER-FRIENDLY SETUP WIZARD -->
   <div id="onboardingModal" class="wizard-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="wizTitle">
     <div class="wizard-card">
       <div class="card-head" style="margin-bottom:14px;">
         <div>
-          <h2 id="wizTitle" style="margin:0;font-size:20px;">✨ CutLoop Studio Setup</h2>
-          <div class="sub">Get running in 30 seconds — 100% free local AI on your hardware, or free cloud AI via OpenRouter.</div>
+          <h2 id="wizTitle" style="margin:0;font-size:20px;">✨ Welcome to CutLoop</h2>
+          <div class="sub">Let's get your video studio ready in 3 quick clicks — no AI experience needed.</div>
         </div>
-        <button id="closeWizardBtn" class="btn btn-sm" type="button">Skip Setup</button>
+        <button id="closeWizardBtn" class="btn btn-sm" type="button">Skip for now</button>
       </div>
 
       <div class="wiz-stepper" id="wizStepper">
-        <button type="button" class="wiz-step-pill active" data-wiz-jump="1"><span>1</span> Hardware &amp; Mode</button>
-        <button type="button" class="wiz-step-pill" data-wiz-jump="2"><span>2</span> Connect &amp; Test AI</button>
-        <button type="button" class="wiz-step-pill" data-wiz-jump="3"><span>3</span> Launch Studio</button>
+        <button type="button" class="wiz-step-pill active" data-wiz-jump="1"><span>1</span> Pick Your AI</button>
+        <button type="button" class="wiz-step-pill" data-wiz-jump="2"><span>2</span> Quick Check</button>
+        <button type="button" class="wiz-step-pill" data-wiz-jump="3"><span>3</span> Start Making Shorts</button>
       </div>
 
       <form id="wizSaveForm">
-        <!-- STEP 1: HARDWARE & QUICK MODE -->
+        <!-- STEP 1: SIMPLE PLAIN-ENGLISH CHOICE -->
         <div id="wizPane1" class="wiz-pane">
-          <div id="wizHwBox" style="margin-bottom:14px;"></div>
-          <div id="wizInstallBox" class="item install-box" style="margin-bottom:14px;">
-            <div class="meter-head"><strong>⚡ Everything CutLoop needs</strong><span id="wizInstallTag" class="tag">checking…</span></div>
-            <div class="sub" style="margin:4px 0 8px;">Free local AI runs on this PC. Pick <strong>Free Local AI</strong> and press Next — CutLoop downloads and sets up anything missing automatically (official sources, SHA-256 verified, no admin rights).</div>
+          <div id="wizHwSimple" class="item" style="margin-bottom:12px;border-color:rgba(56,189,248,0.3);background:rgba(56,189,248,0.06);">
+            <strong>Checking your computer…</strong>
+          </div>
+
+          <label class="fl" style="margin-bottom:8px;">How should CutLoop run AI? (You can switch anytime in Settings)</label>
+          <div class="grid-3" style="margin-bottom:12px;gap:10px;">
+            <div class="mode-pick" data-quick-mode="local" id="wizModeLocal">
+              <div style="font-size:22px;margin-bottom:4px;">💻</div>
+              <strong>Free Built-In AI ($0)</strong>
+              <div class="sub" style="margin-top:4px;">Runs privately on your PC with zero accounts or bills. CutLoop downloads &amp; sets up everything automatically.</div>
+            </div>
+            <div class="mode-pick selected" data-quick-mode="antigravity" id="wizModeCloud">
+              <div style="font-size:22px;margin-bottom:4px;">🚀</div>
+              <strong>Antigravity Account</strong>
+              <div class="sub" style="margin-top:4px;">Already signed into Antigravity? Works instantly with zero downloads or API keys.</div>
+            </div>
+            <div class="mode-pick" data-quick-mode="claude_gemini" id="wizModeCustom">
+              <div style="font-size:22px;margin-bottom:4px;">☁️</div>
+              <strong>Cloud API Key</strong>
+              <div class="sub" style="margin-top:4px;">Best for older laptops without a gaming graphics card. Just paste a Claude, Gemini, or OpenRouter key.</div>
+            </div>
+          </div>
+
+          <div id="wizInstallBox" class="item install-box hidden" style="margin-bottom:14px;">
+            <div class="meter-head"><strong>⚡ Automatic 1-Click Setup</strong><span id="wizInstallTag" class="tag">checking…</span></div>
+            <div class="sub" style="margin:4px 0 8px;">CutLoop will automatically download and set up the free video &amp; AI tools your PC needs — no admin password or tech setup required.</div>
             <div id="wizInstallList" class="install-list"></div>
             <div id="wizInstallProgress" class="hidden" style="margin-top:10px;">
               <div class="meter"><span id="wizInstallBar"></span></div>
               <div id="wizInstallStatus" class="sub mono" style="margin-top:6px;"></div>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
-              <button id="wizInstallBtn" class="btn btn-primary btn-sm" type="button">⚡ Install everything now</button>
-              <label class="sub" style="display:flex;gap:6px;align-items:center;"><input id="wizInstallRemote" type="checkbox" /> also install Cloudflare Tunnel (phone access)</label>
-            </div>
-          </div>
-          <label class="fl" style="margin-bottom:8px;">Choose Your Main AI Engine (Switch Anytime in Settings)</label>
-          <div class="grid-3" style="margin-bottom:12px;gap:10px;">
-            <div class="mode-pick selected" data-quick-mode="antigravity" id="wizModeCloud">
-              <div style="font-size:20px;margin-bottom:4px;">🚀</div>
-              <strong>Antigravity Native (Main)</strong>
-              <div class="sub" style="margin-top:4px;">Opus 5.5 Editor + Gemini 4 Neon Vision directly via <code>agy</code> CLI — zero API keys, full video+audio QA.</div>
-            </div>
-            <div class="mode-pick" data-quick-mode="local" id="wizModeLocal">
-              <div style="font-size:20px;margin-bottom:4px;">🖥️</div>
-              <strong>Local Models (Optional · $0)</strong>
-              <div class="sub" style="margin-top:4px;">100% offline Ollama / llama.cpp auto-tuned for your GPU/RAM with 1-click install.</div>
-            </div>
-            <div class="mode-pick" data-quick-mode="custom" id="wizModeCustom">
-              <div style="font-size:20px;margin-bottom:4px;">⚡</div>
-              <strong>All Cloud &amp; Hardware Presets</strong>
-              <div class="sub" style="margin-top:4px;">Antigravity High, Direct Claude/Gemini API, OpenRouter, RTX 4070/4090, Tesla P40, 128 GB Server.</div>
+              <button id="wizInstallBtn" class="btn btn-primary btn-sm" type="button">⚡ Set up everything automatically</button>
+              <label class="sub" style="display:flex;gap:6px;align-items:center;"><input id="wizInstallRemote" type="checkbox" /> also enable phone remote access</label>
             </div>
           </div>
 
-          <div id="wizTiersWrap" class="hidden" style="margin-bottom:12px;">
-            <label class="fl">Select Exact Hardware Profile</label>
-            <div id="wizTiers" class="grid-2" style="gap:8px;max-height:240px;overflow-y:auto;"></div>
-          </div>
+          <details class="adv-drawer">
+            <summary>🔧 Show my computer specs &amp; all hardware presets (optional)</summary>
+            <div class="adv-body">
+              <div id="wizHwBox" style="margin-bottom:12px;"></div>
+              <div id="wizTiersWrap">
+                <label class="fl">All Cloud &amp; Hardware Presets</label>
+                <div id="wizTiers" class="grid-2" style="gap:8px;max-height:220px;overflow-y:auto;"></div>
+              </div>
+            </div>
+          </details>
 
           <div class="wiz-actions">
-            <span id="wizStep1Summary" class="sub mono">Detecting best preset…</span>
-            <button id="wizNext1" class="btn btn-primary" type="button">Next: Connect AI →</button>
+            <span id="wizStep1Summary" class="sub">Pick an option above to continue</span>
+            <button id="wizNext1" class="btn btn-primary" type="button">Continue →</button>
           </div>
         </div>
 
-        <!-- STEP 2: AI CONNECTION, LIVE TEST & OPTIONAL PASSWORD -->
+        <!-- STEP 2: SIMPLE CHECK + COLLAPSIBLE ADVANCED -->
         <div id="wizPane2" class="wiz-pane hidden">
-          <div class="form-row">
-            <div>
-              <label class="fl" for="wizProv">Editor Provider (Main Brain)</label>
-              <select id="wizProv">
-                <option value="antigravity">Antigravity Native CLI (Opus 5.5 + Gemini 4 Neon · Zero Key)</option>
-                <option value="anthropic">Claude — Anthropic Direct API</option>
-                <option value="gemini">Gemini — Google AI Studio Direct</option>
-                <option value="openrouter">OpenRouter (Claude + Gemini via 1 Key)</option>
-                <option value="ollama">Ollama (Local Model Option · $0)</option>
-                <option value="llamacpp">llama.cpp Server (Local GGUF / Tesla P40)</option>
-                <option value="lmstudio">LM Studio (Local)</option>
-                <option value="vllm">vLLM (Multi-GPU / LoRA)</option>
-                <option value="openai">Custom OpenAI-Compatible API</option>
-              </select>
-            </div>
-            <div><label class="fl" for="wizBaseUrl">Editor Base URL</label><input id="wizBaseUrl" class="input" required /></div>
-          </div>
-          <div class="form-row">
-            <div><label class="fl" for="wizEdModel">Editor Brain Model</label><input id="wizEdModel" class="input" required /></div>
-            <div><label class="fl" for="wizApiKey">Editor API Key (Not needed for Antigravity / Local)</label><input id="wizApiKey" class="input" type="password" placeholder="Leave blank for Antigravity or local Ollama" autocomplete="off" /></div>
-          </div>
-          <div class="form-row">
-            <div>
-              <label class="fl" for="wizVisProv">VL Eyes Provider (Vision Critic)</label>
-              <select id="wizVisProv">
-                <option value="antigravity">Antigravity Native CLI (Gemini 4 Neon · Video+Audio QA)</option>
-                <option value="gemini">Gemini — Google AI Studio Direct</option>
-                <option value="anthropic">Claude — Anthropic Direct API</option>
-                <option value="openrouter">OpenRouter (1 Key)</option>
-                <option value="ollama">Ollama (Local Vision Option)</option>
-                <option value="llamacpp">llama.cpp / Custom Local</option>
-              </select>
-            </div>
-            <div><label class="fl" for="wizVisUrl">VL Eyes Base URL</label><input id="wizVisUrl" class="input" required /></div>
-          </div>
-          <div class="form-row">
-            <div><label class="fl" for="wizVisModel">VL Eyes Model (Inspects Video Frames)</label><input id="wizVisModel" class="input" required /></div>
-            <div><label class="fl" for="wizVisKey">VL Eyes API Key (Gemini Key · Optional if same as Editor)</label><input id="wizVisKey" class="input" type="password" placeholder="Leave blank if same key or local" autocomplete="off" /></div>
-          </div>
-          <div class="form-row">
-            <div><label class="fl" for="wizMaxTokens">Max Output Tokens</label><input id="wizMaxTokens" class="input" type="number" min="256" max="65536" value="4096" /></div>
-            <div></div>
+          <div id="wizSimpleStep2Note" class="item" style="margin-bottom:12px;line-height:1.5;">
+            <strong>Almost ready!</strong> Click <strong>Check My AI</strong> below to make sure everything is connected.
           </div>
 
-          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:10px 12px;border-radius:10px;background:rgba(15,23,42,0.7);border:1px solid var(--border);margin-bottom:12px;">
-            <button id="wizTestBtn" class="btn btn-sm btn-primary" type="button">🧪 Test AI Connection</button>
-            <button id="wizPullBtn" class="btn btn-sm" type="button">⬇ Pull Model via Ollama</button>
-            <span id="wizPullStatus" class="sub mono" style="flex:1;min-width:200px;">Click Test AI Connection to verify (you can also finish now and connect Ollama later).</span>
+          <div id="wizSimpleKeyWrap" class="hidden" style="margin-bottom:12px;">
+            <label class="fl" for="wizApiKey">Paste Your API Key (Anthropic Claude, Google Gemini, or OpenRouter)</label>
+            <input id="wizApiKey" class="input" type="password" placeholder="Paste your API key here…" autocomplete="off" />
           </div>
 
-          <div style="display:grid;grid-template-columns:2fr 1fr 1fr;gap:10px;margin-bottom:10px;align-items:end;">
-            <div>
-              <label class="fl" for="wizTeamPreset">Agent Team Size</label>
-              <select id="wizTeamPreset">
-                <option value="solo_creator">Solo Creator (1–2 Agents)</option>
-                <option value="growth_squad">Growth Squad (5 Agents)</option>
-                <option value="media_factory">Media Factory (12–100+ Agents)</option>
-              </select>
-            </div>
-            <div><label class="fl" for="wizAgentCount">Agents</label><input id="wizAgentCount" class="input" type="number" min="1" max="256" value="5" /></div>
-            <div><label class="fl" for="wizTargetChannels">Target Channels</label><input id="wizTargetChannels" class="input" type="number" min="1" max="500" value="5" /></div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;padding:12px 14px;border-radius:12px;background:rgba(15,23,42,0.7);border:1px solid var(--border);margin-bottom:12px;">
+            <button id="wizTestBtn" class="btn btn-primary" type="button">✅ Check My AI</button>
+            <span id="wizPullStatus" class="sub" style="flex:1;min-width:200px;">Click Check My AI to verify (you can also skip and connect later in Settings).</span>
           </div>
-          <div class="form-row">
-            <div>
-              <label class="fl" for="wizPass">Optional Studio Password (Needed for Phone Tunnel · Min 8 chars)</label>
-              <input id="wizPass" class="input" type="password" placeholder="Leave blank for open local desktop" autocomplete="new-password" />
-              <div id="wizPassHint" class="sub" style="margin-top:3px;"></div>
+
+          <details class="adv-drawer" id="wizAdvDrawer">
+            <summary>🔧 Advanced AI, Model URLs &amp; Optional Password</summary>
+            <div class="adv-body">
+              <div class="form-row">
+                <div>
+                  <label class="fl" for="wizProv">Editor Provider</label>
+                  <select id="wizProv">
+                    <option value="antigravity">Antigravity Native CLI (Opus 5.5 + Gemini 4 Neon · Zero Key)</option>
+                    <option value="anthropic">Claude — Anthropic Direct API</option>
+                    <option value="gemini">Gemini — Google AI Studio Direct</option>
+                    <option value="openrouter">OpenRouter (Claude + Gemini via 1 Key)</option>
+                    <option value="ollama">Ollama (Free Built-In Local AI)</option>
+                    <option value="llamacpp">llama.cpp Server (Local GGUF)</option>
+                    <option value="lmstudio">LM Studio (Local)</option>
+                    <option value="vllm">vLLM (Multi-GPU)</option>
+                    <option value="openai">Custom OpenAI-Compatible API</option>
+                  </select>
+                </div>
+                <div><label class="fl" for="wizBaseUrl">Editor Base URL</label><input id="wizBaseUrl" class="input" required /></div>
+              </div>
+              <div class="form-row">
+                <div><label class="fl" for="wizEdModel">Editor Model</label><input id="wizEdModel" class="input" required /></div>
+                <div style="display:flex;align-items:flex-end;">
+                  <button id="wizPullBtn" class="btn btn-sm" type="button">⬇ Pull Model via Ollama</button>
+                </div>
+              </div>
+              <div class="form-row">
+                <div>
+                  <label class="fl" for="wizVisProv">Vision Provider</label>
+                  <select id="wizVisProv">
+                    <option value="antigravity">Antigravity Native CLI (Gemini 4 Neon)</option>
+                    <option value="gemini">Gemini — Google AI Studio Direct</option>
+                    <option value="anthropic">Claude — Anthropic Direct API</option>
+                    <option value="openrouter">OpenRouter (1 Key)</option>
+                    <option value="ollama">Ollama (Local Vision)</option>
+                    <option value="llamacpp">llama.cpp / Custom Local</option>
+                  </select>
+                </div>
+                <div><label class="fl" for="wizVisUrl">Vision Base URL</label><input id="wizVisUrl" class="input" required /></div>
+              </div>
+              <div class="form-row">
+                <div><label class="fl" for="wizVisModel">Vision Model</label><input id="wizVisModel" class="input" required /></div>
+                <div><label class="fl" for="wizVisKey">Vision API Key (Optional if same as Editor)</label><input id="wizVisKey" class="input" type="password" placeholder="Leave blank if same or local" autocomplete="off" /></div>
+              </div>
+              <div style="display:grid;grid-template-columns:2fr 1fr 1fr 1fr;gap:10px;margin-bottom:10px;align-items:end;">
+                <div>
+                  <label class="fl" for="wizTeamPreset">Team Size</label>
+                  <select id="wizTeamPreset">
+                    <option value="solo_creator">Solo Creator</option>
+                    <option value="growth_squad">Growth Squad</option>
+                    <option value="media_factory">Media Factory</option>
+                  </select>
+                </div>
+                <div><label class="fl" for="wizAgentCount">Agents</label><input id="wizAgentCount" class="input" type="number" min="1" max="256" value="5" /></div>
+                <div><label class="fl" for="wizTargetChannels">Channels</label><input id="wizTargetChannels" class="input" type="number" min="1" max="500" value="5" /></div>
+                <div><label class="fl" for="wizMaxTokens">Max Tokens</label><input id="wizMaxTokens" class="input" type="number" min="256" max="65536" value="4096" /></div>
+              </div>
+              <div class="form-row">
+                <div>
+                  <label class="fl" for="wizPass">Optional Studio Password (Only needed for phone remote · Min 8 chars)</label>
+                  <input id="wizPass" class="input" type="password" placeholder="Leave blank for instant desktop open" autocomplete="new-password" />
+                  <div id="wizPassHint" class="sub" style="margin-top:3px;"></div>
+                </div>
+                <div>
+                  <label class="fl" for="wizAutoUpdate">App Updates</label>
+                  <select id="wizAutoUpdate"><option value="false">Ask before updating (Desktop)</option><option value="true">Auto-update when idle (Server)</option></select>
+                </div>
+              </div>
             </div>
-            <div>
-              <label class="fl" for="wizAutoUpdate">Auto-Updates</label>
-              <select id="wizAutoUpdate"><option value="false">Notify Only (Desktop App)</option><option value="true">Auto-Update When Idle (Server)</option></select>
-            </div>
-          </div>
+          </details>
 
           <div class="wiz-actions">
             <button id="wizBack2" class="btn" type="button">← Back</button>
-            <button id="wizNext2" class="btn btn-primary" type="button">Next: Ready to Launch →</button>
+            <button id="wizNext2" class="btn btn-primary" type="button">Continue →</button>
           </div>
         </div>
 
-        <!-- STEP 3: LAUNCH & 30-SECOND DEMO -->
+        <!-- STEP 3: READY TO LAUNCH -->
         <div id="wizPane3" class="wiz-pane hidden">
           <div id="wizFinalSummary" class="item" style="margin-bottom:14px;line-height:1.7;"></div>
-          <div id="wizLaunchMsg" class="sub mono" style="min-height:20px;margin-bottom:10px;color:#7dd3fc;"></div>
+          <div id="wizLaunchMsg" class="sub" style="min-height:20px;margin-bottom:10px;color:#7dd3fc;"></div>
           <div class="wiz-actions" style="justify-content:space-between;">
             <button id="wizBack3" class="btn" type="button">← Back</button>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button id="wizDemoBtn" class="btn btn-purple" type="button">🎬 Save &amp; Render Instant Demo Short</button>
-              <button id="wizSaveBtn" class="btn btn-primary" type="submit">🚀 Save &amp; Enter Studio</button>
+              <button id="wizDemoBtn" class="btn btn-primary" type="button">🎬 Make a 10-Second Sample Short</button>
+              <button id="wizSaveBtn" class="btn" type="submit">🏠 Open Studio</button>
             </div>
           </div>
         </div>

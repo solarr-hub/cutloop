@@ -2,6 +2,16 @@
 
 All notable changes to **CutLoop** are documented in this file.
 
+## [1.7.0] - 2026-12-01
+
+### Added
+- **Beginner-Friendly Simple Mode (Default) + 1-Click Power Mode Toggle (`assets/web/index.html`, `styles.css`, `app.js`, `studio_v1.js`):**
+  - CutLoop now launches in calm, jargon-free **Simple Mode** showing only the 6 everyday tabs (**Home**, **Find & Cut Clips**, **Review & Fix**, **My Channels**, **Post & Schedule**, **Settings**), with a 1-click **⚡ Power Mode** switch in the sidebar to reveal all 13 advanced tools (Taste Vault, Swarm & Agents, Red-Pin Board, ComfyUI AI Gen, Workflows, DPO & LoRA, Phone Remote, Cluster Telemetry).
+  - Added a 3-card **Welcome Home Quick-Start Hero** (*Try a 10-Second Sample*, *Paste a YouTube/Stream Link*, *Review & Fix My Clips*) and friendly human status pills in the top bar (full technical model/encoder names shown on hover).
+- **Zero-Jargon Setup Wizard & Calm 3-Card AI Settings (`src/onboarding.rs`, `assets/web/index.html`, `studio_v1.js`):**
+  - Automatically detects whether Antigravity CLI (`agy`) is installed (`dependencies.agy_installed`) and selects the easiest zero-friction option first (Antigravity Instant or Free Built-In AI 1-click auto-setup).
+  - Hides the local auto-installer box when Antigravity or Cloud AI is chosen so users are never confused by unnecessary downloads, and tucks all advanced technical fields (Base URLs, Model IDs, Whisper paths, OpenPipe, Redis, Webhooks) inside clean collapsible **Advanced Settings** drawers.
+
 ## [1.6.0] - 2026-12-01
 
 ### Added

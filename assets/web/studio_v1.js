@@ -140,22 +140,73 @@
     }
   });
 
+  // ---------------------------------------------------------------- Simple Mode (default) vs Power Mode
+  function applyPowerMode(on) {
+    document.body.classList.toggle("simple-mode", !on);
+    const btn = $("powerModeBtn");
+    const st = $("powerModeState");
+    if (btn) btn.classList.toggle("power-on", on);
+    if (st) {
+      st.textContent = on ? "ON" : "OFF";
+      st.className = `tag ${on ? "tag-purple" : ""}`;
+    }
+    try { localStorage.setItem("cutloop_power_mode", on ? "1" : "0"); } catch {}
+  }
+  applyPowerMode((() => { try { return localStorage.getItem("cutloop_power_mode") === "1"; } catch { return false; } })());
+  $("powerModeBtn")?.addEventListener("click", () => {
+    const isNowPower = document.body.classList.contains("simple-mode");
+    applyPowerMode(isNowPower);
+    showToast(isNowPower ? "Power Mode ON — all 13 studio tools unlocked." : "Simple Mode ON — showing the 6 everyday tools.");
+  });
+
+  // Home quick-start navigation cards & instant 10-second sample Short button
+  document.querySelectorAll("[data-go-tab]").forEach((b) =>
+    b.addEventListener("click", () => document.querySelector(`.nav-btn[data-tab="${b.dataset.goTab}"]`)?.click())
+  );
+  $("homeQuickDemo")?.addEventListener("click", async () => {
+    const btn = $("homeQuickDemo");
+    if (btn) btn.disabled = true;
+    showToast("Creating a 10-second sample Short — just a moment…");
+    try {
+      await api("/api/onboarding/demo", { method: "POST", body: "{}" });
+      showToast("Sample Short ready! Opening Review & Fix…");
+      $("refreshBtn")?.click();
+      document.querySelector('.nav-btn[data-tab="review"]')?.click();
+    } catch (e) {
+      showToast(e.message || "Could not create sample Short");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+  $("btnSettingsAutoInstall")?.addEventListener("click", async () => {
+    await openWizard();
+    pickQuickMode("local");
+  });
+  document.querySelectorAll(".simple-ai-card").forEach((card) =>
+    card.addEventListener("click", () => {
+      document.querySelectorAll(".simple-ai-card").forEach((c) => c.classList.remove("active"));
+      card.classList.add("active");
+    })
+  );
+
   function renderWizFinalSummary() {
     const el = $("wizFinalSummary");
     if (!el) return;
-    const prov = $("wizProv")?.value || "anthropic";
-    const url = $("wizBaseUrl")?.value || "";
-    const ed = $("wizEdModel")?.value || "";
-    const vprov = $("wizVisProv")?.value || prov;
-    const vis = $("wizVisModel")?.value || "";
-    const team = $("wizTeamPreset")?.value || "growth_squad";
-    const ag = $("wizAgentCount")?.value || "5";
+    const prov = $("wizProv")?.value || "ollama";
     const pw = ($("wizPass")?.value || "").trim();
+    const friendlyMode = prov === "antigravity"
+      ? "🚀 Antigravity Account (Opus 5.5 + Gemini 4 Neon — instant, zero downloads)"
+      : prov === "ollama" || prov === "llamacpp" || prov === "lmstudio"
+        ? "💻 Free Built-In AI ($0 — runs privately on your computer)"
+        : "☁️ Cloud AI (Claude / Gemini / OpenRouter)";
+    const enc = /nvenc|videotoolbox|qsv|amf|vaapi/i.test(hwCache?.encoder || "")
+      ? "⚡ Fast GPU Video Rendering"
+      : "🎬 Standard Video Rendering";
     el.innerHTML = `
-      <div><strong>Editor Brain:</strong> <span class="tag tag-sky">${esc(prov)}</span> <code>${esc(ed)}</code> · <span class="mono">${esc(url)}</span></div>
-      <div><strong>VL Eyes (Vision):</strong> <span class="tag tag-purple">${esc(vprov)}</span> <code>${esc(vis)}</code></div>
-      <div><strong>Swarm Team:</strong> <code>${esc(team)}</code> (${esc(ag)} agents · safe KV slots: <code>${esc(hwCache?.kv_slots?.safe_parallel_slots || 4)}</code>)</div>
-      <div><strong>Studio Lock:</strong> ${pw.length >= 8 ? `<span class="tag tag-green">PBKDF2 Password Armed</span>` : `<span class="tag">Open Local Mode</span>`}</div>
+      <div><strong>AI Engine:</strong> ${esc(friendlyMode)}</div>
+      <div><strong>Video Speed:</strong> ${esc(enc)}</div>
+      <div><strong>Studio Password:</strong> ${pw.length >= 8 ? `<span class="tag tag-green">Protected</span>` : `<span class="tag">Instant Open (No Password)</span>`}</div>
+      <div class="sub" style="margin-top:6px;">You can change any of these anytime in <strong>Settings</strong>.</div>
     `;
   }
 
@@ -163,27 +214,28 @@
     document.querySelectorAll("[data-quick-mode]").forEach((c) => {
       c.classList.toggle("selected", c.dataset.quickMode === mode);
     });
-    const wrap = $("wizTiersWrap");
+    const instBox = $("wizInstallBox");
+    const keyWrap = $("wizSimpleKeyWrap");
+    const step2Note = $("wizSimpleStep2Note");
     if (mode === "antigravity") {
       selectedTierId = "antigravity_native";
-      wrap?.classList.add("hidden");
+      instBox?.classList.add("hidden");
+      keyWrap?.classList.add("hidden");
+      if (step2Note) step2Note.innerHTML = `<strong>🚀 Antigravity Account selected!</strong> No API key or downloads needed — click <strong>Check My AI</strong> below to verify your signed-in Antigravity CLI.`;
       applySelectedTierToInputs();
-    } else if (mode === "claude_gemini") {
-      selectedTierId = "claude_gemini_direct";
-      wrap?.classList.add("hidden");
-      applySelectedTierToInputs();
-    } else if (mode === "openrouter") {
-      selectedTierId = "openrouter_cloud";
-      wrap?.classList.add("hidden");
-      applySelectedTierToInputs();
-    } else if (mode === "local") {
-      const rec = hwCache?.recommended_tier || "gpu_8_12gb";
-      selectedTierId = rec.includes("openrouter") || rec.includes("claude") || rec.includes("gemini") || rec.includes("antigravity") ? "cpu_16gb" : rec;
-      wrap?.classList.add("hidden");
+    } else if (mode === "claude_gemini" || mode === "openrouter") {
+      selectedTierId = mode === "openrouter" ? "openrouter_cloud" : "claude_gemini_direct";
+      instBox?.classList.add("hidden");
+      keyWrap?.classList.remove("hidden");
+      if (step2Note) step2Note.innerHTML = `<strong>☁️ Cloud AI selected!</strong> Paste your API key below (you can also switch between Claude, Gemini, or OpenRouter in Advanced Settings).`;
       applySelectedTierToInputs();
     } else {
-      wrap?.classList.remove("hidden");
-      renderWizardHardware();
+      const rec = hwCache?.recommended_tier || "gpu_8_12gb";
+      selectedTierId = rec.includes("openrouter") || rec.includes("claude") || rec.includes("gemini") || rec.includes("antigravity") ? "cpu_16gb" : rec;
+      instBox?.classList.remove("hidden");
+      keyWrap?.classList.add("hidden");
+      if (step2Note) step2Note.innerHTML = `<strong>💻 Free Built-In AI ($0) selected!</strong> Runs privately on your PC with zero bills. Click <strong>Check My AI</strong> below to verify it's ready.`;
+      applySelectedTierToInputs();
     }
     updateStep1Summary();
   }
@@ -195,8 +247,13 @@
   function updateStep1Summary() {
     const s = $("wizStep1Summary");
     if (!s || !hwCache) return;
-    const t = (hwCache.tiers || []).find((x) => x.id === selectedTierId);
-    if (t) s.textContent = `Selected: ${t.name} (${t.editor_model})`;
+    if (selectedTierId.startsWith("antigravity")) s.textContent = "Ready: Antigravity Account (instant, zero downloads)";
+    else if (selectedTierId.includes("claude") || selectedTierId.includes("gemini") || selectedTierId.includes("openrouter")) s.textContent = "Ready: Cloud AI (paste 1 API key on the next step)";
+    else s.textContent = "Ready: Free Built-In AI ($0 — automatic 1-click setup)";
+  }
+
+  function defaultQuickModeForHw(hw) {
+    return hw?.dependencies?.agy_installed ? "antigravity" : "local";
   }
 
   async function openWizard() {
@@ -204,14 +261,14 @@
     if (!modal) return;
     modal.classList.remove("hidden");
     setWizStep(1);
-    $("wizHwBox").innerHTML = `<div class="sub">Scanning CPU, RAM, GPU/VRAM, Encoder, Antigravity CLI, Ollama, FFmpeg…</div>`;
+    if ($("wizHwSimple")) $("wizHwSimple").innerHTML = `<strong>Checking your computer…</strong>`;
     try {
       hwCache = await api("/api/onboarding/hardware");
-      selectedTierId = "antigravity_native";
+      const mode = defaultQuickModeForHw(hwCache);
       renderWizardHardware();
-      pickQuickMode("antigravity");
+      pickQuickMode(mode);
     } catch (e) {
-      $("wizHwBox").innerHTML = `<div class="sub" style="color:#fca5a5;">Hardware scan error: ${esc(e.message)}</div>`;
+      if ($("wizHwSimple")) $("wizHwSimple").innerHTML = `<span style="color:#fca5a5;">Could not scan computer: ${esc(e.message)}</span>`;
     }
   }
 
@@ -219,8 +276,17 @@
     if (!hwCache) return;
     if (!setupReport) loadSetupComponents();
     const d = hwCache.dependencies || {};
-    const gpuNames = (hwCache.gpus || []).map((g) => `${g.name} (${Math.round((g.mem_total_mb || 0) / 1024)} GB)`).join(", ") || "None (CPU + RAM mode)";
+    const gpuNames = (hwCache.gpus || []).map((g) => `${g.name} (${Math.round((g.mem_total_mb || 0) / 1024)} GB)`).join(", ") || "Built-in graphics";
     const safeSlots = hwCache.kv_slots?.safe_parallel_slots || 4;
+    if ($("wizHwSimple")) {
+      const hasGpu = (hwCache.total_vram_gb || 0) >= 6;
+      const agyNote = d.agy_installed
+        ? "✓ Antigravity account detected — you can start immediately with zero downloads!"
+        : hasGpu
+          ? `✓ Fast graphics card detected (${esc(gpuNames.slice(0, 36))}) — great for Free Built-In AI ($0) & fast video rendering.`
+          : `✓ Your computer is ready — pick Free Built-In AI ($0) or Cloud AI below.`;
+      $("wizHwSimple").innerHTML = `<div style="font-weight:700;color:#86efac;">${agyNote}</div>`;
+    }
     $("wizHwBox").innerHTML = `
       <div class="grid-3" style="margin-bottom:8px;gap:8px;">
         <div class="item"><div class="sub">CPU</div><strong>${esc((hwCache.cpu?.brand || "CPU").slice(0, 32))}</strong><div class="sub mono">${esc(hwCache.cpu?.logical_cores || "?")} threads</div></div>
@@ -228,8 +294,8 @@
         <div class="item"><div class="sub">GPU / VRAM</div><strong>${esc(hwCache.total_vram_gb || 0)} GB VRAM</strong><div class="sub mono">${esc(gpuNames.slice(0, 34))}</div></div>
       </div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
-        ${["ffmpeg", "yt_dlp", "ollama_running", "lmstudio_running", "llamacpp_running", "cloudflared"]
-          .map((k) => `<span class="tag ${d[k] ? "tag-green" : ""}">${d[k] ? "✓" : "○"} ${esc(k.replace("_running", ""))}</span>`)
+        ${["agy_installed", "ffmpeg", "yt_dlp", "ollama_running", "lmstudio_running", "llamacpp_running", "cloudflared"]
+          .map((k) => `<span class="tag ${d[k] ? "tag-green" : ""}">${d[k] ? "✓" : "○"} ${esc(k.replace("_running", "").replace("_installed", ""))}</span>`)
           .join("")}
       </div>
     `;
@@ -468,11 +534,10 @@
         }),
       });
       if (r.ok) {
-        const count = (r.models || []).length;
-        st.textContent = `✓ Connected in ${r.latency_ms}ms (${count} model${count === 1 ? "" : "s"} available)!`;
+        st.textContent = "✓ You're all set! Your AI is connected and ready to edit.";
         st.style.color = "#86efac";
       } else {
-        st.textContent = `○ Not reachable (${r.error || "offline"}). Start Ollama/server or pick Free Cloud AI in Step 1.`;
+        st.textContent = "Not connected yet — go back to Step 1 and click 'Set up everything automatically', or paste a Cloud API key.";
         st.style.color = "#fcd34d";
       }
     } catch (e) {
@@ -550,11 +615,11 @@
       const [hw, ch] = await Promise.all([api("/api/onboarding/hardware"), api("/api/channels")]);
       if (!hw.onboarding_completed && (ch.channels || []).length === 0) {
         hwCache = hw;
-        selectedTierId = "antigravity_native";
+        const mode = defaultQuickModeForHw(hw);
         $("onboardingModal")?.classList.remove("hidden");
         setWizStep(1);
         renderWizardHardware();
-        pickQuickMode("antigravity");
+        pickQuickMode(mode);
       }
     } catch {}
   }, 900);
