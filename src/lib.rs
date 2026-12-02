@@ -25,6 +25,7 @@ pub mod learning;
 pub mod motion;
 pub mod nextgen;
 pub mod onboarding;
+pub mod packs;
 pub mod probes;
 pub mod production;
 pub mod providers;

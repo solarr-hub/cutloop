@@ -20,7 +20,18 @@ use tokio::sync::{Semaphore, mpsc, watch};
 pub const REDIS_QUEUE_KEY: &str = "cutloop:jobs";
 pub const REDIS_EVENTS_CHANNEL: &str = "cutloop:events";
 
-pub const KNOWN_KINDS: &[&str] = &["install_deps", "import_render", "critique", "manual_edit", "reference_clone", "vod_harvest", "publish_package"];
+pub const KNOWN_KINDS: &[&str] = &[
+    "install_deps",
+    "import_render",
+    "critique",
+    "manual_edit",
+    "reference_clone",
+    "vod_harvest",
+    "publish_package",
+    "pack_install",
+    "pack_generate",
+    "vod_autopilot",
+];
 
 static LOCAL_TX: OnceLock<mpsc::UnboundedSender<String>> = OnceLock::new();
 static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -230,6 +241,9 @@ async fn run_handler(ctx: &JobCtx, job: &JobRecord) -> Result<Value, String> {
         "vod_harvest" => crate::harvester::job_harvest(ctx, &job.payload).await,
         "install_deps" => crate::installer::job_install(ctx, &job.payload).await,
         "publish_package" => crate::publisher::job_package(ctx, &job.payload).await,
+        "pack_install" => crate::packs::job_pack_install(ctx, &job.payload).await,
+        "pack_generate" => crate::packs::job_pack_generate(ctx, &job.payload).await,
+        "vod_autopilot" => crate::harvester::job_vod_autopilot(ctx, &job.payload).await,
         other => Err(format!("Unknown job kind: {other}")),
     }
 }

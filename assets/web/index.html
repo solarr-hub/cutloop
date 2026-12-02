@@ -38,7 +38,8 @@
       <nav class="nav">
         <div class="nav-group">Create</div>
         <button class="nav-btn active" data-tab="overview">🏠 Home</button>
-        <button class="nav-btn" data-tab="harvester">✂️ Find &amp; Cut Clips</button>
+        <button class="nav-btn" data-tab="styles">🎨 Video Styles</button>
+        <button class="nav-btn" data-tab="harvester">✂️ Clips (Auto-Clipper)</button>
         <button class="nav-btn" data-tab="review">🎬 Review &amp; Fix <span id="bClips" class="badge">0</span></button>
         <button class="nav-btn" data-tab="channels">📺 My Channels <span id="bChannels" class="badge">0</span></button>
         <button class="nav-btn" data-tab="social">📤 Post &amp; Schedule</button>
@@ -85,23 +86,28 @@
         <!-- HOME / OVERVIEW -->
         <section id="tab-overview" class="view">
           <div class="hero-welcome" id="homeQuickStart">
-            <h2>Turn any video into ready-to-post Shorts</h2>
-            <div class="sub">No AI jargon needed — pick a starting point below, and CutLoop edits, captions, and learns your style automatically.</div>
-            <div class="quick-cards">
+            <h2>Your AI Video Shorts Studio — zero complicated setup</h2>
+            <div class="sub">Pick a viral video style, auto-clip streams from start to upload, or set up your channel in under a minute.</div>
+            <div class="quick-cards quick-cards-4">
+              <button class="quick-card" data-go-tab="styles" type="button">
+                <span class="qc-icon">🎨</span>
+                <strong>Pick a Video Style</strong>
+                <span>Stickman, 3D Story, What-If Science, Vox Collage, Blocky 3D &amp; more.</span>
+              </button>
+              <button class="quick-card" data-go-tab="harvester" type="button">
+                <span class="qc-icon">✂️</span>
+                <strong>Auto-Clip a VOD</strong>
+                <span>Auto-download streams, cut viral Shorts, and auto-upload to your channel.</span>
+              </button>
+              <button class="quick-card" data-go-tab="channels" type="button">
+                <span class="qc-icon">📺</span>
+                <strong>Connect Your Channel</strong>
+                <span>Set your channel name, what it does, style preset &amp; link YouTube/TikTok.</span>
+              </button>
               <button class="quick-card" id="homeQuickDemo" type="button">
                 <span class="qc-icon">🎬</span>
                 <strong>Try a 10-Second Sample</strong>
-                <span>Create an instant test Short right now to see how Review &amp; Fix works.</span>
-              </button>
-              <button class="quick-card" data-go-tab="harvester" type="button">
-                <span class="qc-icon">🔗</span>
-                <strong>Paste a YouTube or Stream Link</strong>
-                <span>CutLoop scans long videos and pulls out the most exciting moments for you.</span>
-              </button>
-              <button class="quick-card" data-go-tab="review" type="button">
-                <span class="qc-icon">✨</span>
-                <strong>Review &amp; Fix My Clips</strong>
-                <span>Watch finished Shorts, approve winners, or tell CutLoop what to tweak in plain English.</span>
+                <span>Render an instant test Short right now to see Review &amp; Fix in action.</span>
               </button>
             </div>
           </div>
@@ -193,44 +199,210 @@
           </div>
         </section>
 
+        <!-- VIDEO STYLES / STUDIO PACKS -->
+        <section id="tab-styles" class="view hidden">
+          <div class="section-hero">
+            <div>
+              <h2>🎨 Video Style Presets</h2>
+              <p>Pick a viral video style — from Stickman stories and 3D worlds to "What If" science explainers and stream clipping. Install any open-source style pack in 1 click, or paste any GitHub repo.</p>
+            </div>
+            <div id="stylesToolsBar" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;"></div>
+          </div>
+
+          <div id="stylesCatBar" class="pill-tabs" role="tablist" aria-label="Filter video styles"></div>
+          <div id="stylesGrid" class="styles-grid"></div>
+
+          <div id="styleStudioBox" class="card hidden" style="margin-bottom:18px;border-color:rgba(56,189,248,0.4);">
+            <div class="card-head">
+              <div>
+                <h3 id="stActiveTitle" class="card-title">✨ Create with Selected Style</h3>
+                <div id="stActiveSub" class="sub">Describe your video in one sentence and CutLoop will generate a full scene-by-scene blueprint in this style.</div>
+              </div>
+              <button id="btnCloseStyleStudio" class="btn btn-sm" type="button">✕ Close</button>
+            </div>
+            <form id="styleGenerateForm">
+              <input id="stPackId" type="hidden" value="" />
+              <div class="form-row">
+                <div>
+                  <label class="fl" for="stChannel">Which Channel Is This For?</label>
+                  <select id="stChannel" required></select>
+                </div>
+                <div>
+                  <label class="fl" for="stDuration">Video Length</label>
+                  <select id="stDuration">
+                    <option value="30">Quick Short (~30 seconds)</option>
+                    <option value="45" selected>Standard Viral Short (~45 seconds)</option>
+                    <option value="60">Full Story Short (~60 seconds)</option>
+                  </select>
+                </div>
+              </div>
+              <div style="margin-bottom:10px;">
+                <label class="fl" for="stTopic">What Should This Video Be About?</label>
+                <textarea id="stTopic" rows="3" placeholder="e.g. What if Earth had no gravity for 24 hours?" required></textarea>
+              </div>
+              <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;justify-content:space-between;">
+                <label class="ap-toggle"><input id="stAutoUpload" type="checkbox" /> Auto-schedule to connected channel when finished</label>
+                <button id="btnStyleGenerate" class="btn btn-primary" type="submit">🚀 Generate Video Blueprint</button>
+              </div>
+              <div id="stGenResult" class="sub" style="margin-top:8px;"></div>
+            </form>
+          </div>
+
+          <details class="adv-drawer">
+            <summary>➕ Add Any GitHub Video Template Repo as a Custom Preset</summary>
+            <div class="adv-body">
+              <p class="sub" style="margin:0 0 10px;">Found another cool Remotion, Three.js, Blender, or Claude skill repo on GitHub? Paste its URL here to add it as a 1-click Video Style card.</p>
+              <form id="customPackForm">
+                <div class="form-row form-row-3">
+                  <div><label class="fl" for="cpRepoUrl">GitHub Repo URL</label><input id="cpRepoUrl" class="input" placeholder="https://github.com/owner/repo" required /></div>
+                  <div><label class="fl" for="cpName">Preset Name (optional)</label><input id="cpName" class="input" placeholder="e.g. My 3D Explainer" /></div>
+                  <div><label class="fl" for="cpTagline">Short Description (optional)</label><input id="cpTagline" class="input" placeholder="e.g. Animated science Shorts" /></div>
+                </div>
+                <button class="btn btn-purple btn-sm" type="submit">➕ Add Custom Style Preset</button>
+              </form>
+            </div>
+          </details>
+        </section>
+
         <!-- CHANNELS, REFERENCES & AUDIO LIBRARY -->
         <section id="tab-channels" class="view hidden">
+          <div class="section-hero">
+            <div>
+              <h2>📺 My Channels</h2>
+              <p>Tell CutLoop your channel's name, what it's for, and what kind of videos you make — then connect YouTube, TikTok, Instagram, or Buffer so CutLoop can post for you.</p>
+            </div>
+            <button id="btnResetChannelForm" class="btn btn-sm hidden" type="button">＋ New Channel</button>
+          </div>
+
           <div class="grid-2">
             <div class="card">
-              <div class="card-head"><h3 class="card-title">➕ Create New Channel (Unlimited YT / TT / IG)</h3></div>
+              <div class="card-head">
+                <h3 id="chFormTitle" class="card-title">✨ Set Up Your Channel</h3>
+                <span id="chEditBadge" class="tag tag-sky hidden">Editing</span>
+              </div>
               <form id="createChannelForm">
+                <input id="chEditSlug" type="hidden" value="" />
                 <div class="form-row">
-                  <div><label class="fl" for="chName">Channel Name</label><input id="chName" class="input" placeholder="e.g. How Cars Work" required /></div>
-                  <div><label class="fl" for="chNiche">Niche</label><input id="chNiche" class="input" placeholder="e.g. Car Engineering / Drag / Gaming" required /></div>
+                  <div><label class="fl" for="chName">Channel Name</label><input id="chName" class="input" placeholder="e.g. What-If Science or Dylo Clips" required /></div>
+                  <div><label class="fl" for="chHandle">Channel @Handle (optional)</label><input id="chHandle" class="input" placeholder="e.g. @whatifdaily" /></div>
                 </div>
                 <div class="form-row">
+                  <div><label class="fl" for="chNiche">What Is Your Channel For? (Topic / Audience)</label><input id="chNiche" class="input" placeholder="e.g. Wild science scenarios for curious viewers" required /></div>
                   <div>
-                    <label class="fl" for="chPipeline">Default Pipeline</label>
-                    <select id="chPipeline">
-                      <option value="vod_clip">vod_clip (VOD / Clips)</option>
-                      <option value="faceless_explainer">faceless_explainer (Faceless Docs)</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label class="fl" for="chLayout">Default Layout</label>
-                    <select id="chLayout">
-                      <option value="full_action">full_action</option>
-                      <option value="split_facecam">split_facecam</option>
-                      <option value="full_facecam">full_facecam</option>
+                    <label class="fl" for="chTone">Channel Vibe / Tone</label>
+                    <select id="chTone">
+                      <option value="Funny &amp; Chaotic">Funny &amp; Chaotic</option>
+                      <option value="Fast &amp; Exciting" selected>Fast &amp; Exciting</option>
+                      <option value="Smart &amp; Curious">Smart &amp; Curious</option>
+                      <option value="Dramatic Storytelling">Dramatic Storytelling</option>
+                      <option value="Chill &amp; Helpful">Chill &amp; Helpful</option>
                     </select>
                   </div>
                 </div>
-                <button class="btn btn-primary" type="submit">Create Channel &amp; Taste Vault</button>
+                <div style="margin-bottom:10px;">
+                  <label class="fl" for="chPurpose">What Does Your Channel Do? (How You Make Videos)</label>
+                  <textarea id="chPurpose" rows="2" placeholder="e.g. Clips the funniest moments from 3-hour Minecraft streams into 45-second Shorts with bold captions and quick hooks."></textarea>
+                </div>
+                <div style="margin-bottom:10px;">
+                  <label class="fl" for="chBio">Channel Info / Bio (optional)</label>
+                  <input id="chBio" class="input" placeholder="e.g. Daily bite-sized stories and gaming clips." />
+                </div>
+                <div class="form-row">
+                  <div>
+                    <label class="fl" for="chDefaultPack">Default Video Style Preset</label>
+                    <select id="chDefaultPack">
+                      <option value="builtin-vod-clipper">✂️ Stream &amp; Gaming Clipper (Built-In)</option>
+                      <option value="builtin-faceless-explainer">🎙️ Voiceover Explainer (Built-In)</option>
+                      <option value="stickman-director">🏃 Stickman Story Director</option>
+                      <option value="threejs-3d-story">🌍 3D Animated Story World</option>
+                      <option value="what-if-science">🪐 What-If Science &amp; Scenarios</option>
+                      <option value="faceless-multi-track">📰 Vox Collage &amp; Code Explainers</option>
+                      <option value="roblox-town-3d">🧱 Blocky "In This Town" 3D</option>
+                      <option value="blender-3d-sim">🧊 Blender 3D Simulation</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="fl">Where Do You Post?</label>
+                    <div class="ch-platform-checks">
+                      <label><input type="checkbox" class="ch-plat-cb" value="youtube_shorts" checked /> YouTube</label>
+                      <label><input type="checkbox" class="ch-plat-cb" value="tiktok" checked /> TikTok</label>
+                      <label><input type="checkbox" class="ch-plat-cb" value="instagram_reels" checked /> Instagram</label>
+                    </div>
+                  </div>
+                </div>
+                <details class="adv-drawer" style="margin-top:8px;">
+                  <summary>Advanced Clip Framing &amp; Pipeline Settings (optional)</summary>
+                  <div class="adv-body">
+                    <div class="form-row">
+                      <div>
+                        <label class="fl" for="chPipeline">Default Pipeline</label>
+                        <select id="chPipeline">
+                          <option value="vod_clip">VOD / Stream Clips</option>
+                          <option value="faceless_explainer">Animated / Voiceover Explainer</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label class="fl" for="chLayout">Default Screen Framing</label>
+                        <select id="chLayout">
+                          <option value="full_action">Full-Screen Vertical</option>
+                          <option value="split_facecam">Facecam on Top + Gameplay Below</option>
+                          <option value="full_facecam">Talking Head Vertical</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                </details>
+                <div style="display:flex;gap:8px;margin-top:10px;">
+                  <button id="btnSaveChannel" class="btn btn-primary" type="submit">💾 Save Channel</button>
+                </div>
               </form>
             </div>
 
             <div class="card">
-              <div class="card-head"><h3 class="card-title">🎯 Send Reference Shorts (Learn &amp; Copy Their Style!)</h3></div>
-              <p class="sub" style="margin:0 0 10px;">Paste a YouTube / TikTok / IG Shorts URL or upload an MP4. CutLoop probes its cut cadence, LUFS and visual style with VL Eyes, saves a linked note in the Taste Vault, and updates the channel's DNA.</p>
+              <div class="card-head">
+                <div>
+                  <h3 class="card-title">🔗 Connect Your Channel Accounts</h3>
+                  <div class="sub">Link YouTube, TikTok, Instagram, or Buffer so Auto-Clipper and Post &amp; Schedule can upload automatically.</div>
+                </div>
+              </div>
+              <div style="margin-bottom:10px;">
+                <label class="fl" for="chConnectTarget">Connect Account To Channel</label>
+                <select id="chConnectTarget"></select>
+              </div>
+              <div class="connect-grid" style="margin-bottom:12px;">
+                <button class="connect-btn-card" data-quick-connect="youtube" type="button">
+                  <span class="cb-ico">▶️</span>
+                  <div><strong>Connect YouTube</strong><span>Sign in via browser session</span></div>
+                </button>
+                <button class="connect-btn-card" data-quick-connect="tiktok" type="button">
+                  <span class="cb-ico">🎵</span>
+                  <div><strong>Connect TikTok</strong><span>Sign in via browser session</span></div>
+                </button>
+                <button class="connect-btn-card" data-quick-connect="instagram" type="button">
+                  <span class="cb-ico">📸</span>
+                  <div><strong>Connect Instagram</strong><span>Sign in via browser session</span></div>
+                </button>
+                <button class="connect-btn-card" data-quick-connect="buffer" type="button">
+                  <span class="cb-ico">🗓️</span>
+                  <div><strong>Connect Buffer</strong><span>Import all Buffer channels</span></div>
+                </button>
+              </div>
+              <div class="sub" style="font-weight:700;margin-bottom:6px;">Connected Accounts</div>
+              <div id="chConnectedAccounts" class="list" style="max-height:180px;"></div>
+            </div>
+          </div>
+
+          <h3 style="margin:6px 0 10px;font-size:15px;">Your Saved Channels</h3>
+          <div id="channelsGrid" class="grid-3" style="margin-bottom:18px;"></div>
+
+          <details class="adv-drawer">
+            <summary>🎯 Clone Style From a Reference Short (Optional)</summary>
+            <div class="adv-body">
+              <p class="sub" style="margin:0 0 10px;">Paste a YouTube / TikTok / IG Short you love. CutLoop analyzes its pacing, volume, and look so your channel copies its style.</p>
               <form id="refUrlForm" style="margin-bottom:12px;">
                 <div class="form-row">
                   <div><label class="fl" for="refChannel">Target Channel</label><select id="refChannel" required></select></div>
-                  <div><label class="fl" for="refLabel">Style Label</label><input id="refLabel" class="input" placeholder="e.g. viral-exhaust-hook" /></div>
+                  <div><label class="fl" for="refLabel">Style Label</label><input id="refLabel" class="input" placeholder="e.g. fast-hook-style" /></div>
                 </div>
                 <div style="display:flex;gap:8px;">
                   <input id="refUrl" class="input" placeholder="https://youtube.com/shorts/..." aria-label="Reference Short URL" />
@@ -242,67 +414,182 @@
                 <button class="btn btn-sm btn-primary" type="submit">Clone MP4</button>
               </form>
             </div>
-          </div>
+          </details>
 
-          <div class="card" style="margin-bottom:18px;">
-            <div class="card-head">
-              <div><h3 class="card-title">🎵 BGM &amp; SFX Library (sidechain-ducked under dialogue)</h3><div class="sub">Files live in <code>assets_library/bgm</code> + <code>assets_library/sfx</code> (global) or per channel. Pick tracks in each channel's <code>PROFILE.yaml</code> → <code>audio.bgm.track</code> / <code>audio.sfx.hook_file</code>, or per clip in the editor.</div></div>
-              <select id="assetScope" style="width:auto;" aria-label="Library scope"></select>
+          <details class="adv-drawer">
+            <summary>🎵 Background Music &amp; Sound Effects Library (Optional)</summary>
+            <div class="adv-body">
+              <div class="card-head" style="margin-bottom:10px;">
+                <div class="sub">Upload royalty-free background music (BGM) or punchy sound effects (SFX) for your clips.</div>
+                <select id="assetScope" style="width:auto;" aria-label="Library scope"></select>
+              </div>
+              <form id="assetUploadForm" class="form-inline">
+                <select id="assetKind" style="width:auto;" aria-label="Asset type"><option value="bgm">BGM (music bed)</option><option value="sfx">SFX (hook / transition)</option></select>
+                <input id="assetFile" class="input" type="file" accept="audio/*" required aria-label="Audio file" />
+                <button class="btn btn-sm btn-primary" type="submit">Upload</button>
+              </form>
+              <div id="assetList" class="list" style="margin-top:10px;max-height:260px;"></div>
             </div>
-            <form id="assetUploadForm" class="form-inline">
-              <select id="assetKind" style="width:auto;" aria-label="Asset type"><option value="bgm">BGM (music bed)</option><option value="sfx">SFX (hook / transition)</option></select>
-              <input id="assetFile" class="input" type="file" accept="audio/*" required aria-label="Audio file" />
-              <button class="btn btn-sm btn-primary" type="submit">Upload</button>
-            </form>
-            <div id="assetList" class="list" style="margin-top:10px;max-height:260px;"></div>
-          </div>
-
-          <div id="channelsGrid" class="grid-3"></div>
+          </details>
         </section>
 
-        <!-- VOD HARVESTER -->
+        <!-- CLIPS AUTO-CLIPPER & VOD HARVESTER -->
         <section id="tab-harvester" class="view hidden">
-          <div class="grid-2">
+          <div class="section-hero">
+            <div>
+              <h2>✂️ Clips — Full Auto-Clipper</h2>
+              <p>Paste any YouTube or Twitch VOD (or a streamer's channel link). CutLoop can automatically download the VOD, clip out the most exciting Shorts, and upload or schedule them to your channel.</p>
+            </div>
+            <span id="apToolPill" class="tag tag-sky">Checking yt-dlp…</span>
+          </div>
+
+          <div class="autopilot-steps">
+            <div class="ap-step on" id="apStepDownload">
+              <div class="ap-step-head">
+                <div><span class="ap-step-num">1</span><strong>Auto-Download VODs</strong></div>
+                <label class="ap-toggle"><input id="apAutoDownload" type="checkbox" checked /> ON</label>
+              </div>
+              <div class="sub">Downloads the pasted stream or grabs the newest VOD from your watched creator channels.</div>
+            </div>
+            <div class="ap-step on" id="apStepClip">
+              <div class="ap-step-head">
+                <div><span class="ap-step-num">2</span><strong>Auto-Clip Best Moments</strong></div>
+                <label class="ap-toggle"><input id="apAutoClip" type="checkbox" checked /> ON</label>
+              </div>
+              <div class="sub">Finds hype spikes, hooks, and action peaks, then cuts &amp; captions vertical 9:16 Shorts automatically.</div>
+            </div>
+            <div class="ap-step" id="apStepUpload">
+              <div class="ap-step-head">
+                <div><span class="ap-step-num">3</span><strong>Auto-Upload to Channel</strong></div>
+                <label class="ap-toggle"><input id="apAutoUpload" type="checkbox" /> AUTO</label>
+              </div>
+              <div class="sub">Writes titles &amp; hashtags and automatically schedules/uploads finished Shorts to connected accounts.</div>
+            </div>
+          </div>
+
+          <div class="grid-2" style="margin-bottom:18px;">
             <div class="card">
-              <div class="card-head"><h3 class="card-title">🌾 Harvest a VOD / Stream</h3></div>
-              <p class="sub" style="margin:0 0 10px;">Ingest a YouTube / Twitch VOD (needs <code>yt-dlp</code>) or upload a long-form MP4. CutLoop fuses YouTube Most-Replayed peaks, loudness spikes, transcript hooks and scene bursts into the top Short windows.</p>
-              <form id="vodUrlForm">
+              <div class="card-head">
+                <h3 class="card-title">🚀 Run Auto-Clipper Now</h3>
+                <span id="apUploadStatus" class="tag">Checking channel…</span>
+              </div>
+              <form id="autopilotRunForm">
                 <div class="form-row">
-                  <div><label class="fl" for="vodChannel">Channel</label><select id="vodChannel" required></select></div>
-                  <div><label class="fl" for="vodUrl">VOD URL</label><input id="vodUrl" class="input" placeholder="https://www.youtube.com/watch?v=… or twitch.tv/videos/…" /></div>
+                  <div><label class="fl" for="apChannel">Your Channel</label><select id="apChannel" required></select></div>
+                  <div>
+                    <label class="fl" for="apLayout">Screen Framing</label>
+                    <select id="apLayout">
+                      <option value="full_action">Full-Screen Vertical</option>
+                      <option value="split_facecam">Facecam Top + Gameplay Bottom</option>
+                      <option value="full_facecam">Talking Head / Selfie</option>
+                    </select>
+                  </div>
                 </div>
-                <div class="form-row form-row-3">
-                  <div><label class="fl" for="vodMin">Min window (s)</label><input id="vodMin" class="input" type="number" min="5" max="600" value="30" /></div>
-                  <div><label class="fl" for="vodMax">Max window (s)</label><input id="vodMax" class="input" type="number" min="5" max="900" value="90" /></div>
-                  <div><label class="fl" for="vodTopK">Candidates</label><input id="vodTopK" class="input" type="number" min="1" max="20" value="8" /></div>
+                <div style="margin-bottom:10px;">
+                  <label class="fl" for="apUrl">VOD Link or Creator Channel Link</label>
+                  <input id="apUrl" class="input" placeholder="https://youtube.com/watch?v=... or https://youtube.com/@Streamer/streams or twitch.tv/..." />
                 </div>
-                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-                  <button class="btn btn-purple" type="submit">Harvest URL</button>
-                  <input id="vodFile" class="input" type="file" accept="video/*" style="max-width:280px;" aria-label="Long-form video file" />
-                  <button id="btnVodUpload" class="btn btn-sm btn-primary" type="button">Harvest Upload</button>
+                <div class="form-row">
+                  <div>
+                    <label class="fl" for="apClipCount">How Many Clips to Make?</label>
+                    <select id="apClipCount">
+                      <option value="1">Top 1 best moment</option>
+                      <option value="3" selected>Top 3 best moments</option>
+                      <option value="5">Top 5 best moments</option>
+                      <option value="8">Top 8 moments (batch)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="fl" for="apLengthPreset">Clip Length</label>
+                    <select id="apLengthPreset">
+                      <option value="20,45">Snappy (20–45 sec)</option>
+                      <option value="30,75" selected>Standard Short (30–75 sec)</option>
+                      <option value="45,90">Story Clip (45–90 sec)</option>
+                    </select>
+                  </div>
                 </div>
-                <div id="vodProgress" class="upload-progress hidden"><div class="bar"><span></span></div><div class="sub mono"></div></div>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px;">
+                  <button id="btnRunAutopilot" class="btn btn-primary" type="submit">🚀 Run Auto-Clipper</button>
+                  <button id="btnApConnectLink" class="btn btn-sm" type="button" data-go-tab="channels">🔗 Connect Upload Account</button>
+                </div>
+                <div id="apRunMsg" class="sub" style="margin-top:8px;"></div>
               </form>
             </div>
+
             <div class="card">
-              <div class="card-head"><h3 class="card-title">📼 Harvested VODs</h3></div>
-              <div id="vodList" class="list" style="max-height:280px;"></div>
+              <div class="card-head">
+                <h3 class="card-title">🔁 Hands-Free Creator Watchlist</h3>
+                <label class="ap-toggle"><input id="apEnabled" type="checkbox" /> Watch Automatically</label>
+              </div>
+              <p class="sub" style="margin:0 0 10px;">Add YouTube or Twitch creator links (one per line). CutLoop saves your autopilot defaults for this channel and can watch for new VODs.</p>
+              <form id="autopilotCfgForm">
+                <div style="margin-bottom:10px;">
+                  <label class="fl" for="apWatchUrls">Creator Channel / Streams URLs (1 per line)</label>
+                  <textarea id="apWatchUrls" rows="4" placeholder="https://www.youtube.com/@StreamerName/streams&#10;https://www.twitch.tv/streamername"></textarea>
+                </div>
+                <div style="display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;">
+                  <div style="display:flex;gap:6px;align-items:center;">
+                    <label class="sub" for="apCheckHours">Check every</label>
+                    <select id="apCheckHours" style="width:auto;">
+                      <option value="3">3 hours</option>
+                      <option value="6" selected>6 hours</option>
+                      <option value="12">12 hours</option>
+                      <option value="24">24 hours</option>
+                    </select>
+                  </div>
+                  <button class="btn btn-green btn-sm" type="submit">💾 Save Autopilot Settings</button>
+                </div>
+                <div id="apSaveMsg" class="sub" style="margin-top:8px;"></div>
+              </form>
             </div>
           </div>
-          <div id="vodDetail" class="card hidden">
-            <div class="card-head">
-              <div><h3 id="vodTitle" class="card-title">--</h3><div id="vodMeta" class="sub mono">--</div></div>
-              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                <select id="vodLayout" style="width:auto;" aria-label="Layout for batch render"><option value="full_action">full_action</option><option value="split_facecam">split_facecam</option><option value="full_facecam">full_facecam</option></select>
-                <button id="btnVodRender" class="btn btn-primary btn-sm" type="button">🎬 Render Selected</button>
+
+          <details class="adv-drawer" open>
+            <summary>📼 Downloaded VODs &amp; Manual Clip Picker</summary>
+            <div class="adv-body">
+              <div class="grid-2">
+                <div class="card" style="margin:0;">
+                  <div class="card-head"><h3 class="card-title">📥 Download or Upload a VOD (Manual Pick)</h3></div>
+                  <p class="sub" style="margin:0 0 10px;">Want to hand-pick which moments to cut? Download a URL or upload a local MP4 and preview every highlight timestamp first.</p>
+                  <form id="vodUrlForm">
+                    <div class="form-row">
+                      <div><label class="fl" for="vodChannel">Channel</label><select id="vodChannel" required></select></div>
+                      <div><label class="fl" for="vodUrl">VOD URL</label><input id="vodUrl" class="input" placeholder="https://www.youtube.com/watch?v=… or twitch.tv/videos/…" /></div>
+                    </div>
+                    <div class="form-row form-row-3">
+                      <div><label class="fl" for="vodMin">Min length (s)</label><input id="vodMin" class="input" type="number" min="5" max="600" value="30" /></div>
+                      <div><label class="fl" for="vodMax">Max length (s)</label><input id="vodMax" class="input" type="number" min="5" max="900" value="90" /></div>
+                      <div><label class="fl" for="vodTopK">Moments to find</label><input id="vodTopK" class="input" type="number" min="1" max="20" value="8" /></div>
+                    </div>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                      <button class="btn btn-purple" type="submit">Download &amp; Scan URL</button>
+                      <input id="vodFile" class="input" type="file" accept="video/*" style="max-width:260px;" aria-label="Long-form video file" />
+                      <button id="btnVodUpload" class="btn btn-sm btn-primary" type="button">Scan Local MP4</button>
+                    </div>
+                    <div id="vodProgress" class="upload-progress hidden"><div class="bar"><span></span></div><div class="sub mono"></div></div>
+                  </form>
+                </div>
+                <div class="card" style="margin:0;">
+                  <div class="card-head"><h3 class="card-title">📼 Downloaded VODs</h3></div>
+                  <div id="vodList" class="list" style="max-height:280px;"></div>
+                </div>
+              </div>
+              <div id="vodDetail" class="card hidden" style="margin-top:14px;">
+                <div class="card-head">
+                  <div><h3 id="vodTitle" class="card-title">--</h3><div id="vodMeta" class="sub mono">--</div></div>
+                  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                    <select id="vodLayout" style="width:auto;" aria-label="Layout for batch render"><option value="full_action">Full-Screen Vertical</option><option value="split_facecam">Facecam Top + Gameplay</option><option value="full_facecam">Talking Head Vertical</option></select>
+                    <button id="btnVodRender" class="btn btn-primary btn-sm" type="button">🎬 Cut Selected Clips</button>
+                  </div>
+                </div>
+                <div id="vodCurve" class="chart-box" style="margin-bottom:12px;"></div>
+                <div class="vod-grid">
+                  <div><div class="video-box video-wide"><video id="vodVideo" controls playsinline preload="metadata"></video></div></div>
+                  <div id="vodCandidates" class="list" style="max-height:420px;"></div>
+                </div>
               </div>
             </div>
-            <div id="vodCurve" class="chart-box" style="margin-bottom:12px;"></div>
-            <div class="vod-grid">
-              <div><div class="video-box video-wide"><video id="vodVideo" controls playsinline preload="metadata"></video></div></div>
-              <div id="vodCandidates" class="list" style="max-height:420px;"></div>
-            </div>
-          </div>
+          </details>
         </section>
 
         <!-- CLIP REVIEW + CRITIQUE LOOP -->

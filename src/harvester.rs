@@ -506,6 +506,157 @@ pub fn create_vod(channel: &str, url: &str, path: &str, title: &str) -> Result<V
     Ok(v)
 }
 
+/// If `raw_url` points to a YouTube/Twitch channel or `/streams` or `/videos` tab, resolve its
+/// latest VOD URL via `yt-dlp --flat-playlist --playlist-end 1`. Direct video URLs pass through.
+pub async fn resolve_latest_vod_url(raw_url: &str) -> Result<String, String> {
+    let url = crate::util::validate_remote_media_url(raw_url)?;
+    let lower = url.to_ascii_lowercase();
+    let looks_like_channel = lower.contains("/@")
+        || lower.contains("/channel/")
+        || lower.contains("/streams")
+        || lower.ends_with("/videos")
+        || (lower.contains("twitch.tv/") && !lower.contains("/videos/"));
+    if !looks_like_channel {
+        return Ok(url);
+    }
+    let out = tokio::process::Command::new("yt-dlp")
+        .args(["--flat-playlist", "--playlist-end", "1", "--print", "webpage_url", "--no-warnings", "--", &url])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("yt-dlp not found on PATH: {e}"))?;
+    if !out.status.success() {
+        return Ok(url);
+    }
+    let resolved = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_string();
+    if resolved.starts_with("http://") || resolved.starts_with("https://") {
+        Ok(resolved)
+    } else {
+        Ok(url)
+    }
+}
+
+/// End-to-end Auto-Clipper job:
+/// 1. Auto-Download VOD (supports direct VOD links OR creator channel links)
+/// 2. Auto-Clip top N viral moments into vertical 9:16 captioned Shorts
+/// 3. Auto-Upload / Schedule to connected platforms (when enabled and accounts are connected)
+pub async fn job_vod_autopilot(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
+    let channel_slug = slugify(payload["channel_slug"].as_str().unwrap_or("starter"));
+    let source_url = payload["url"].as_str().unwrap_or("").trim().to_string();
+    let existing_vod_id = payload["vod_id"].as_str().unwrap_or("").trim().to_string();
+    let auto_clip = payload["auto_clip"].as_bool().unwrap_or(true);
+    let auto_upload = payload["auto_upload"].as_bool().unwrap_or(false);
+    let clip_count = payload["clip_count"].as_u64().unwrap_or(3).clamp(1, 10) as usize;
+    let min_sec = payload["min_sec"].as_f64().unwrap_or(30.0).clamp(10.0, 180.0);
+    let max_sec = payload["max_sec"].as_f64().unwrap_or(75.0).clamp(15.0, 300.0);
+    let layout_mode = payload["layout_mode"].as_str().unwrap_or("full_action").to_string();
+
+    // Step 1: Download & analyze VOD
+    let vod_id = if !existing_vod_id.is_empty() {
+        existing_vod_id
+    } else {
+        if source_url.is_empty() {
+            return Err("Paste a VOD or creator channel URL first.".into());
+        }
+        ctx.progress(3.0, "Step 1/3: Finding latest VOD...");
+        let resolved_url = resolve_latest_vod_url(&source_url).await?;
+        let vod = create_vod(&channel_slug, &resolved_url, "", "")?;
+        let harvest_payload = json!({
+            "vod_id": vod.id,
+            "min_sec": min_sec,
+            "max_sec": max_sec,
+            "top_k": (clip_count + 3).clamp(3, 12),
+            "use_transcript": true,
+        });
+        ctx.progress(6.0, "Step 1/3: Auto-downloading & scanning VOD for viral moments...");
+        let _ = job_harvest(ctx, &harvest_payload).await?;
+        vod.id
+    };
+
+    let vod = db::get_vod(&vod_id).ok_or("VOD record missing after download")?;
+    let cands = vod.candidates.as_array().cloned().unwrap_or_default();
+    if !auto_clip || cands.is_empty() {
+        return Ok(json!({
+            "ok": true,
+            "vod": vod,
+            "clips": [],
+            "uploaded": 0,
+            "engine": "autopilot",
+            "summary": format!("Downloaded VOD '{}' ({} candidate moments ready)", vod.title, cands.len()),
+        }));
+    }
+
+    // Step 2: Auto-Clip top N moments
+    let to_render: Vec<Value> = cands.into_iter().take(clip_count).collect();
+    let total = to_render.len().max(1);
+    let mut rendered_clips: Vec<Value> = Vec::new();
+    let mut uploaded_count: usize = 0;
+    let connected_accounts = db::list_social_accounts(Some(&channel_slug));
+
+    for (idx, cand) in to_render.iter().enumerate() {
+        let base_pct = 45.0 + (idx as f64 / total as f64) * 40.0;
+        ctx.progress(base_pct, &format!("Step 2/3: Auto-clipping Short {}/{total}...", idx + 1));
+        let clip_id = crate::learning::new_clip_id(&channel_slug);
+        let start = cand["start"].as_f64().unwrap_or(0.0);
+        let end = cand["end"].as_f64().unwrap_or((start + min_sec).min(vod.duration_sec.max(start + 10.0)));
+        let title = format!(
+            "{} #{}",
+            if vod.title.is_empty() { "Auto Clip".to_string() } else { vod.title.chars().take(52).collect() },
+            idx + 1
+        );
+        let render_payload = json!({
+            "clip_id": clip_id,
+            "channel_slug": channel_slug,
+            "title": title,
+            "pipeline": "vod_clip",
+            "layout_mode": layout_mode,
+            "source_path": vod.source_path,
+            "cuts": [{"start": start, "end": end, "speed": 1.0}],
+            "vod": {"vod_id": vod.id, "candidate": idx, "reasons": cand["reasons"], "autopilot": true}
+        });
+        match crate::learning::job_import_render(ctx, &render_payload).await {
+            Ok(_) => {
+                // Step 3: Auto-Upload / Schedule if enabled
+                let mut upload_note = "Ready in Review & Fix".to_string();
+                if auto_upload {
+                    ctx.progress(86.0 + (idx as f64 / total as f64) * 12.0, &format!("Step 3/3: Packaging & auto-uploading Short {}/{total}...", idx + 1));
+                    let _ = crate::publisher::job_package(ctx, &json!({"clip_id": clip_id})).await;
+                    if !connected_accounts.is_empty() {
+                        match crate::workflows::run_workflow_for_clip("default-shorts-pipeline", &clip_id, false).await {
+                            Ok(_) => {
+                                uploaded_count += 1;
+                                upload_note = "Auto-scheduled / uploaded".into();
+                            }
+                            Err(e) => upload_note = format!("Packaged (upload pending: {e})"),
+                        }
+                    } else {
+                        upload_note = "Packaged (connect YouTube/TikTok in My Channels for auto-upload)".into();
+                    }
+                }
+                rendered_clips.push(json!({"clip_id": clip_id, "title": title, "status": upload_note}));
+            }
+            Err(e) => {
+                rendered_clips.push(json!({"clip_id": clip_id, "title": title, "error": e}));
+            }
+        }
+    }
+
+    ctx.progress(100.0, "Auto-Clipper finished!");
+    Ok(json!({
+        "ok": true,
+        "vod": vod,
+        "clips": rendered_clips,
+        "uploaded": uploaded_count,
+        "engine": "autopilot",
+        "summary": if auto_upload {
+            format!("Auto-Clipper created {} Short(s) and auto-scheduled {} from '{}'", rendered_clips.len(), uploaded_count, vod.title)
+        } else {
+            format!("Auto-Clipper created {} Short(s) from '{}' — ready in Review & Fix", rendered_clips.len(), vod.title)
+        },
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

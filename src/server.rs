@@ -399,8 +399,18 @@ async fn api_list_channels() -> ApiResult {
 #[derive(Deserialize)]
 struct CreateChannelReq {
     display_name: String,
+    #[serde(default)]
+    handle: String,
     #[serde(default = "def_niche")]
     niche: String,
+    #[serde(default)]
+    purpose: String,
+    #[serde(default)]
+    bio: String,
+    #[serde(default)]
+    tone: String,
+    #[serde(default)]
+    default_pack_id: String,
     #[serde(default = "def_pipe")]
     pipeline: String,
     #[serde(default = "def_layout")]
@@ -418,13 +428,66 @@ fn def_layout() -> String {
     "full_action".into()
 }
 
+fn apply_channel_meta(prof: &mut Value, body: &CreateChannelReq) {
+    if !prof.is_object() {
+        *prof = json!({});
+    }
+    if !body.display_name.trim().is_empty() {
+        prof["display_name"] = json!(body.display_name.trim());
+    }
+    if !body.handle.trim().is_empty() {
+        prof["handle"] = json!(body.handle.trim());
+    }
+    if !body.niche.trim().is_empty() {
+        prof["niche"] = json!(body.niche.trim());
+    }
+    if !body.purpose.trim().is_empty() {
+        prof["purpose"] = json!(body.purpose.trim());
+    }
+    if !body.bio.trim().is_empty() {
+        prof["bio"] = json!(body.bio.trim());
+    }
+    if !body.tone.trim().is_empty() {
+        prof["tone"] = json!(body.tone.trim());
+    }
+    if !body.default_pack_id.trim().is_empty() {
+        prof["default_pack_id"] = json!(body.default_pack_id.trim());
+    }
+    if !body.pipeline.trim().is_empty() {
+        prof["pipeline"] = json!(body.pipeline.trim());
+    }
+    if !body.platforms.is_empty() {
+        prof["platforms"] = json!(body.platforms);
+    }
+    if !prof["layout"].is_object() {
+        prof["layout"] = json!({});
+    }
+    if !body.layout_mode.trim().is_empty() {
+        prof["layout"]["default_mode"] = json!(body.layout_mode.trim());
+    }
+}
+
 async fn api_create_channel(Json(body): Json<CreateChannelReq>) -> ApiResult {
     if body.display_name.trim().is_empty() {
         return Err(bad("Channel name is required"));
     }
     let slug = slugify(&body.display_name);
     ensure_channel_vault(&slug, body.display_name.trim(), &body.niche, &body.pipeline, &body.platforms, &body.layout_mode);
+    let mut prof = load_channel_profile(&slug);
+    apply_channel_meta(&mut prof, &body);
+    save_channel_profile(&slug, &prof).map_err(bad)?;
+    let _ = consolidate_channel_rules(&slug);
     ok(json!({"ok": true, "slug": slug, "channels": list_channels()}))
+}
+
+async fn api_update_channel_meta(AxPath(slug): AxPath<String>, Json(body): Json<CreateChannelReq>) -> ApiResult {
+    let cslug = slugify(&slug);
+    ensure_channel_vault(&cslug, body.display_name.trim(), &body.niche, &body.pipeline, &body.platforms, &body.layout_mode);
+    let mut prof = load_channel_profile(&cslug);
+    apply_channel_meta(&mut prof, &body);
+    save_channel_profile(&cslug, &prof).map_err(bad)?;
+    let _ = consolidate_channel_rules(&cslug);
+    ok(json!({"ok": true, "slug": cslug, "profile": prof, "channels": list_channels()}))
 }
 
 #[derive(Deserialize)]
@@ -1390,6 +1453,7 @@ pub fn build_router() -> Router {
         .route("/api/update/check", post(api_update_check))
         .route("/api/update/apply", post(api_update_apply))
         .route("/api/channels", get(api_list_channels).post(api_create_channel))
+        .route("/api/channels/{slug}", put(api_update_channel_meta))
         .route("/api/channels/{slug}/profile", put(api_update_profile))
         .route("/api/references/url", post(api_ref_url))
         .route("/api/references/upload", post(api_ref_upload).layer(upload_body_limit()))

@@ -1774,4 +1774,389 @@
       });
     } catch {}
   }
+
+  // =========================================================================
+  // v1.8 Beginner Studio: Video Style Presets, Channel Quick-Connect & Clips Autopilot
+  // =========================================================================
+  let v18Packs = [];
+  let v18Tools = {};
+  let v18Cat = "All";
+  let v18SelectedPack = null;
+
+  async function loadStyles() {
+    const grid = $("stylesGrid");
+    if (!grid) return;
+    try {
+      const d = await api("/api/studio/packs");
+      v18Packs = d.packs || [];
+      v18Tools = d.tools || {};
+      const tbar = $("stylesToolsBar");
+      if (tbar) {
+        const pill = (label, ok) => `<span class="tag ${ok ? "tag-green" : ""}">${ok ? "✓" : "○"} ${esc(label)}</span>`;
+        tbar.innerHTML = [
+          pill("FFmpeg", v18Tools.ffmpeg),
+          pill("Git", v18Tools.git),
+          pill("Node.js", v18Tools.node),
+          pill("Blender", v18Tools.blender),
+          pill("yt-dlp", v18Tools.yt_dlp),
+        ].join("");
+      }
+      // Keep Default Video Style dropdown in My Channels synced with all curated + custom packs
+      const defSel = $("chDefaultPack");
+      if (defSel && v18Packs.length) {
+        const keep = defSel.value;
+        defSel.innerHTML = v18Packs.map((p) => `<option value="${esc(p.id)}">${esc(p.icon)} ${esc(p.name)}${p.builtin ? " (Built-In)" : ""}</option>`).join("");
+        if (keep && [...defSel.options].some((o) => o.value === keep)) defSel.value = keep;
+      }
+      const cats = ["All", ...new Set(v18Packs.map((p) => p.category))];
+      const cbar = $("stylesCatBar");
+      if (cbar) {
+        cbar.innerHTML = cats.map((c) => `<button type="button" class="pill-tab ${c === v18Cat ? "active" : ""}" data-style-cat="${esc(c)}">${esc(c)}</button>`).join("");
+      }
+      renderStylesGrid();
+    } catch (e) {
+      grid.innerHTML = `<div class="card sub">Could not load video styles: ${esc(e.message)}</div>`;
+    }
+  }
+
+  function renderStylesGrid() {
+    const grid = $("stylesGrid");
+    if (!grid) return;
+    const shown = v18Cat === "All" ? v18Packs : v18Packs.filter((p) => p.category === v18Cat);
+    grid.innerHTML = shown.map((p) => {
+      const statusTag = p.builtin
+        ? `<span class="tag tag-green">✓ Built-In</span>`
+        : p.ready
+        ? `<span class="tag tag-green">✓ Installed</span>`
+        : p.installed
+        ? `<span class="tag tag-sky">Installed · Needs ${esc((p.missing_tools || []).join(", "))}</span>`
+        : `<span class="tag">${esc(p.badge || "1-Click Install")}</span>`;
+      const primaryBtn = p.id === "builtin-vod-clipper"
+        ? `<button type="button" class="btn btn-sm btn-primary" data-go-tab="harvester">✂️ Open Auto-Clipper</button>`
+        : p.installed
+        ? `<button type="button" class="btn btn-sm btn-primary" data-use-pack="${esc(p.id)}">✨ Use This Style</button>`
+        : `<button type="button" class="btn btn-sm btn-primary" data-install-pack="${esc(p.id)}">⬇ Install Style</button>`;
+      const secondaryBtn = !p.builtin && p.installed
+        ? `<button type="button" class="btn btn-sm" data-install-pack="${esc(p.id)}">↻ Update</button>`
+        : !p.builtin
+        ? `<button type="button" class="btn btn-sm" data-use-pack="${esc(p.id)}">✨ Preview</button>`
+        : "";
+      const repoLink = p.repo_url
+        ? `<a class="btn btn-sm" href="${esc(p.repo_url)}" target="_blank" rel="noopener">GitHub ↗</a>`
+        : "";
+      const delBtn = p.custom || (!p.builtin && p.installed)
+        ? `<button type="button" class="btn btn-sm btn-red" data-del-pack="${esc(p.id)}" title="Remove downloaded pack">🗑</button>`
+        : "";
+      return `
+        <div class="style-card ${v18SelectedPack === p.id ? "selected" : ""}">
+          <div class="style-card-top">
+            <div style="display:flex;gap:10px;align-items:center;">
+              <div class="style-icon">${esc(p.icon || "🎬")}</div>
+              <div>
+                <h3 class="style-title">${esc(p.name)}</h3>
+                <div class="style-meta"><span>${esc(p.category)}</span> · <span>by ${esc(p.author)}</span></div>
+              </div>
+            </div>
+            ${statusTag}
+          </div>
+          <div class="style-tagline">${esc(p.tagline)}</div>
+          <div class="style-desc">${esc(p.description)}</div>
+          <div class="style-actions">${primaryBtn}${secondaryBtn}${repoLink}${delBtn}</div>
+        </div>`;
+    }).join("");
+  }
+
+  $("stylesCatBar")?.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-style-cat]");
+    if (!b) return;
+    v18Cat = b.dataset.styleCat;
+    $("stylesCatBar").querySelectorAll(".pill-tab").forEach((x) => x.classList.toggle("active", x.dataset.styleCat === v18Cat));
+    renderStylesGrid();
+  });
+
+  $("stylesGrid")?.addEventListener("click", async (e) => {
+    const go = e.target.closest("[data-go-tab]");
+    if (go) { document.querySelector(`.nav-btn[data-tab="${go.dataset.goTab}"]`)?.click(); return; }
+    const inst = e.target.closest("[data-install-pack]");
+    if (inst) {
+      const id = inst.dataset.installPack;
+      inst.disabled = true;
+      inst.textContent = "⏳ Installing…";
+      try {
+        await api(`/api/studio/packs/${encodeURIComponent(id)}/install`, { method: "POST", body: "{}" });
+        showToast("Installing style preset in background — check progress on Home or wait a moment!");
+        setTimeout(loadStyles, 4000);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        inst.disabled = false;
+      }
+      return;
+    }
+    const use = e.target.closest("[data-use-pack]");
+    if (use) {
+      const p = v18Packs.find((x) => x.id === use.dataset.usePack);
+      if (!p) return;
+      v18SelectedPack = p.id;
+      renderStylesGrid();
+      $("stPackId").value = p.id;
+      $("stActiveTitle").textContent = `${p.icon} Create with "${p.name}"`;
+      $("stActiveSub").textContent = p.tagline;
+      $("stTopic").placeholder = p.example_prompt || "Describe your video in one sentence...";
+      $("stGenResult").textContent = "";
+      $("styleStudioBox")?.classList.remove("hidden");
+      $("styleStudioBox")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      $("stTopic")?.focus();
+      return;
+    }
+    const del = e.target.closest("[data-del-pack]");
+    if (del) {
+      const id = del.dataset.delPack;
+      if (!window.confirm("Remove this downloaded style preset from disk?")) return;
+      try {
+        await api(`/api/studio/packs/${encodeURIComponent(id)}`, { method: "DELETE" });
+        showToast("Style preset removed.");
+        loadStyles();
+      } catch (err) { showToast(err.message); }
+    }
+  });
+
+  $("btnCloseStyleStudio")?.addEventListener("click", () => {
+    v18SelectedPack = null;
+    $("styleStudioBox")?.classList.add("hidden");
+    renderStylesGrid();
+  });
+
+  $("styleGenerateForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const id = $("stPackId")?.value;
+    if (!id) return showToast("Pick a Video Style card first");
+    const btn = $("btnStyleGenerate");
+    const out = $("stGenResult");
+    if (btn) btn.disabled = true;
+    if (out) out.textContent = "⏳ Generating script, scenes & blueprint...";
+    try {
+      const r = await api(`/api/studio/packs/${encodeURIComponent(id)}/generate`, {
+        method: "POST",
+        body: JSON.stringify({
+          channel_slug: $("stChannel")?.value || "starter",
+          topic: $("stTopic")?.value.trim(),
+          duration_sec: Number($("stDuration")?.value) || 45,
+          auto_upload: !!$("stAutoUpload")?.checked,
+        }),
+      });
+      if (out) out.textContent = `✓ Queued job ${r.job?.id || ""}! Your new video blueprint will appear in Review & Fix shortly.`;
+      showToast("Video generation queued — opening progress!");
+      $("stTopic").value = "";
+    } catch (err) {
+      if (out) out.textContent = `Error: ${err.message}`;
+      showToast(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $("customPackForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/studio/packs/custom", {
+        method: "POST",
+        body: JSON.stringify({
+          repo_url: $("cpRepoUrl").value.trim(),
+          name: $("cpName").value.trim(),
+          tagline: $("cpTagline").value.trim(),
+        }),
+      });
+      $("cpRepoUrl").value = "";
+      $("cpName").value = "";
+      $("cpTagline").value = "";
+      showToast("✓ Custom GitHub style preset added! Click Install Style on the new card.");
+      loadStyles();
+    } catch (err) { showToast(err.message); }
+  });
+
+  // --- Channel Quick-Connect (inside My Channels) ---
+  async function loadChannelConnectedAccounts() {
+    const box = $("chConnectedAccounts");
+    if (!box) return;
+    try {
+      const ch = $("chConnectTarget")?.value || "";
+      const d = await api(`/api/social/accounts${ch ? `?channel=${encodeURIComponent(ch)}` : ""}`);
+      const list = d.accounts || [];
+      box.innerHTML = list.length
+        ? list.map((a) => `
+            <div class="item" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <div>
+                <strong>${esc(a.account_name)}</strong>
+                <span class="tag tag-green">${esc(a.platform)}</span>
+                <div class="sub">${esc(a.channel_slug)} · max ${a.rate_limit_per_day}/day</div>
+              </div>
+              <button type="button" class="btn btn-sm btn-red" data-del-quick-acc="${esc(a.id)}">Disconnect</button>
+            </div>`).join("")
+        : `<div class="item sub">No accounts connected for this channel yet. Click YouTube, TikTok, Instagram, or Buffer above to connect in 1 click.</div>`;
+    } catch (e) {
+      box.innerHTML = `<div class="item sub">${esc(e.message)}</div>`;
+    }
+  }
+
+  $("chConnectTarget")?.addEventListener("change", loadChannelConnectedAccounts);
+  $("chConnectedAccounts")?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-del-quick-acc]");
+    if (!b) return;
+    try {
+      await api(`/api/social/accounts/${encodeURIComponent(b.dataset.delQuickAcc)}`, { method: "DELETE" });
+      showToast("Account disconnected");
+      loadChannelConnectedAccounts();
+    } catch (err) { showToast(err.message); }
+  });
+
+  document.querySelectorAll("[data-quick-connect]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const plat = btn.dataset.quickConnect;
+      const ch = $("chConnectTarget")?.value || "";
+      if (!ch) return showToast("Create or select a channel on the left first!");
+      if (plat === "buffer") {
+        document.querySelector('.nav-btn[data-tab="social"]')?.click();
+        showToast("Paste your Buffer API token to import all Buffer channels in 1 click!");
+        return;
+      }
+      try {
+        const r = await api("/api/browser/login", {
+          method: "POST",
+          body: JSON.stringify({ channel_slug: ch, platform: plat }),
+        });
+        showToast(r.message || `Opened ${plat} login — sign in once and CutLoop remembers your session!`);
+        setTimeout(loadChannelConnectedAccounts, 2500);
+      } catch (err) {
+        // Fallback: guide user cleanly to Post & Schedule to save credentials
+        showToast(`${err.message} — you can also link it in Post & Schedule.`);
+        document.querySelector('.nav-btn[data-tab="social"]')?.click();
+      }
+    });
+  });
+
+  // --- Clips Auto-Clipper (inside Clips tab) ---
+  function syncAutopilotStepCards() {
+    $("apStepDownload")?.classList.toggle("on", !!$("apAutoDownload")?.checked);
+    $("apStepClip")?.classList.toggle("on", !!$("apAutoClip")?.checked);
+    $("apStepUpload")?.classList.toggle("on", !!$("apAutoUpload")?.checked);
+  }
+  for (const id of ["apAutoDownload", "apAutoClip", "apAutoUpload"]) {
+    $(id)?.addEventListener("change", syncAutopilotStepCards);
+  }
+
+  async function loadAutopilot() {
+    const ch = $("apChannel")?.value || "";
+    try {
+      const d = await api(`/api/clips/autopilot${ch ? `?channel=${encodeURIComponent(ch)}` : ""}`);
+      const c = d.config || {};
+      if ($("apToolPill")) {
+        $("apToolPill").textContent = d.has_yt_dlp ? "✓ yt-dlp Ready for VOD Downloads" : "⚠ Install yt-dlp in Quick Setup";
+        $("apToolPill").className = `tag ${d.has_yt_dlp ? "tag-green" : "tag-red"}`;
+      }
+      if ($("apAutoDownload")) $("apAutoDownload").checked = c.auto_download !== false;
+      if ($("apAutoClip")) $("apAutoClip").checked = c.auto_clip !== false;
+      if ($("apAutoUpload")) $("apAutoUpload").checked = !!c.auto_upload;
+      if ($("apEnabled")) $("apEnabled").checked = !!c.enabled;
+      if ($("apClipCount") && c.clip_count) $("apClipCount").value = String(c.clip_count);
+      if ($("apLayout") && c.layout_mode) $("apLayout").value = c.layout_mode;
+      if ($("apCheckHours") && c.check_every_hours) $("apCheckHours").value = String(c.check_every_hours);
+      if ($("apWatchUrls")) $("apWatchUrls").value = (c.watch_urls || []).join("\n");
+      const accs = d.connected_accounts || [];
+      if ($("apUploadStatus")) {
+        $("apUploadStatus").textContent = accs.length
+          ? `✓ Auto-Upload Ready (${accs.map((a) => a.platform).join(", ")})`
+          : "No upload account connected yet";
+        $("apUploadStatus").className = `tag ${accs.length ? "tag-green" : ""}`;
+      }
+      syncAutopilotStepCards();
+    } catch (e) { console.warn("autopilot load:", e); }
+  }
+  $("apChannel")?.addEventListener("change", loadAutopilot);
+
+  function parseLengthPreset() {
+    const parts = ($("apLengthPreset")?.value || "30,75").split(",").map(Number);
+    return { min_sec: parts[0] || 30, max_sec: parts[1] || 75 };
+  }
+
+  $("autopilotCfgForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const ch = $("apChannel")?.value || "";
+    if (!ch) return showToast("Create a channel in My Channels first!");
+    const urls = ($("apWatchUrls")?.value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const { min_sec, max_sec } = parseLengthPreset();
+    try {
+      await api("/api/clips/autopilot/config", {
+        method: "POST",
+        body: JSON.stringify({
+          channel_slug: ch,
+          enabled: !!$("apEnabled")?.checked,
+          auto_download: !!$("apAutoDownload")?.checked,
+          auto_clip: !!$("apAutoClip")?.checked,
+          auto_upload: !!$("apAutoUpload")?.checked,
+          watch_urls: urls,
+          clip_count: Number($("apClipCount")?.value) || 3,
+          min_sec,
+          max_sec,
+          layout_mode: $("apLayout")?.value || "full_action",
+          check_every_hours: Number($("apCheckHours")?.value) || 6,
+        }),
+      });
+      if ($("apSaveMsg")) $("apSaveMsg").textContent = `✓ Saved Autopilot & Watchlist (${urls.length} creator link${urls.length === 1 ? "" : "s"}).`;
+      showToast("✓ Autopilot settings saved!");
+    } catch (err) {
+      if ($("apSaveMsg")) $("apSaveMsg").textContent = err.message;
+      showToast(err.message);
+    }
+  });
+
+  $("autopilotRunForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const ch = $("apChannel")?.value || "";
+    if (!ch) return showToast("Create a channel in My Channels first!");
+    const btn = $("btnRunAutopilot");
+    const msg = $("apRunMsg");
+    const { min_sec, max_sec } = parseLengthPreset();
+    if (btn) btn.disabled = true;
+    if (msg) msg.textContent = "⏳ Starting Auto-Clipper pipeline (Download → Clip → Upload)…";
+    try {
+      const r = await api("/api/clips/autopilot/run", {
+        method: "POST",
+        body: JSON.stringify({
+          channel_slug: ch,
+          url: $("apUrl")?.value.trim() || "",
+          auto_clip: !!$("apAutoClip")?.checked,
+          auto_upload: !!$("apAutoUpload")?.checked,
+          clip_count: Number($("apClipCount")?.value) || 3,
+          min_sec,
+          max_sec,
+          layout_mode: $("apLayout")?.value || "full_action",
+        }),
+      });
+      if (msg) msg.textContent = `✓ Auto-Clipper started (Job ${r.job?.id || ""})! Watch live progress on Home — finished Shorts appear in Review & Fix.`;
+      showToast("🚀 Auto-Clipper running! Download → Clip → Upload in progress.");
+      if ($("apUrl")) $("apUrl").value = "";
+    } catch (err) {
+      if (msg) msg.textContent = `Error: ${err.message}`;
+      showToast(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  window.cutloopV18 = {
+    loadStyles,
+    loadAutopilot,
+    loadChannelConnectedAccounts,
+    refreshChannelMeta() {
+      loadChannelConnectedAccounts();
+      loadAutopilot();
+    },
+    onTab(tab) {
+      if (tab === "styles") loadStyles();
+      if (tab === "channels") loadChannelConnectedAccounts();
+      if (tab === "harvester") loadAutopilot();
+    },
+  };
+  setTimeout(() => { loadStyles(); }, 400);
 })();

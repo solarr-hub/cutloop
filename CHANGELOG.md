@@ -2,6 +2,17 @@
 
 All notable changes to **CutLoop** are documented in this file.
 
+## [1.8.0] - 2026-12-02
+
+### Added
+- **Video Style Presets ("Studio Packs") Gallery (`src/packs.rs`, `src/server_v1.rs`, `assets/web/`):**
+  - Added a dedicated beginner-friendly **🎨 Video Styles** tab with 8 curated presets — **Stream & Gaming Clipper** (built-in), **Voiceover Explainer** (built-in), **Stickman Story Director** (`kaomei/stickman-video-director`, MIT), **3D Animated Story World** (`mromidev/claude-animated-shorts`, MIT), **What-If Science & Scenarios** (`iamal38/what-if-animation`, MIT), **Vox Collage & Code Explainers** (`hassancs91/claude-faceless-shorts-creator`, MIT), **Blocky "In This Town" 3D** (`playlikemen/roblox-reels-skill`, MIT), and **Blender 3D Simulation** (`mromidev/claude-blender-skills`, MIT).
+  - Supports **1-Click Install** (`git clone --depth 1` + automatic `npm install` when needed into `<data_dir>/packs/<id>`), live runtime status badges (`FFmpeg`, `Git`, `Node.js`, `Blender`, `yt-dlp`), inline 1-sentence **Generate Video Blueprint** runner, and a **Custom GitHub Style Repo** importer (`POST /api/studio/packs/custom`) with strict HTTPS GitHub URL validation.
+- **Guided Channel Setup & Quick-Connect (`src/vault.rs`, `src/server.rs`, `assets/web/`):**
+  - Upgraded **📺 My Channels** so creators can save their **Channel Name**, **@Handle**, **What it's for (Niche / Audience)**, **What your channel does**, **Channel Info / Bio**, **Vibe / Tone**, **Default Video Style Preset**, and **Target Platforms**, edit any channel inline (`PUT /api/channels/{slug}`), and connect **YouTube**, **TikTok**, **Instagram**, or **Buffer** accounts directly from the Channels page.
+- **Full Clips Auto-Clipper Menu (`src/harvester.rs`, `src/jobs.rs`, `src/server_v1.rs`, `assets/web/`):**
+  - Redesigned **✂️ Clips (Auto-Clipper)** with a visual 3-step pipeline (**1. Auto-Download VODs → 2. Auto-Clip Best Moments → 3. Auto-Upload to Channel**), automatic latest-VOD resolution for YouTube/Twitch creator links, persistent per-channel **Hands-Free Creator Watchlist** (`GET/POST /api/clips/autopilot`), and 1-click end-to-end `vod_autopilot` execution (`POST /api/clips/autopilot/run`), while keeping the manual VOD picker intact below.
+
 ## [1.7.0] - 2026-12-01
 
 ### Added

@@ -136,12 +136,22 @@ pub fn list_channels() -> Vec<Value> {
             let dpo_pairs = fs::read_to_string(d.join("datasets").join("editor_dpo.jsonl"))
                 .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
                 .unwrap_or(0);
+            let connected_accounts = crate::db::list_social_accounts(Some(&slug));
+            let connected_platforms: Vec<String> = connected_accounts.iter().map(|a| a.platform.clone()).collect();
             json!({
                 "slug": slug,
                 "display_name": prof["display_name"].as_str().unwrap_or(&slug),
+                "handle": prof["handle"].as_str().unwrap_or(""),
                 "niche": prof["niche"].as_str().unwrap_or(""),
+                "purpose": prof["purpose"].as_str().unwrap_or(""),
+                "bio": prof["bio"].as_str().unwrap_or(""),
+                "tone": prof["tone"].as_str().unwrap_or(""),
+                "default_pack_id": prof["default_pack_id"].as_str().unwrap_or("builtin-vod-clipper"),
                 "pipeline": prof["pipeline"].as_str().unwrap_or("vod_clip"),
                 "platforms": prof["platforms"],
+                "connected_accounts_count": connected_accounts.len(),
+                "connected_platforms": connected_platforms,
+                "autopilot": prof["autopilot"],
                 "profile": prof,
                 "stats": {
                     "dpo_pairs": dpo_pairs,

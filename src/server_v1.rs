@@ -7,8 +7,8 @@
 //! * Remote Phone Access Outside Wi-Fi (Cloudflare Tunnel + Tailscale + SVG QR Code) & Desktop Controls
 
 use crate::{
-    agents, auth, board, browser_publisher, cluster, collab_timeline, comfy, config, db, nextgen,
-    onboarding, production, providers, publisher, remote, swarm_scheduler, telemetry, updater, workflows,
+    agents, auth, board, browser_publisher, cluster, collab_timeline, comfy, config, db, jobs, nextgen,
+    onboarding, packs, production, providers, publisher, remote, swarm_scheduler, telemetry, updater, vault, workflows,
 };
 use axum::extract::{Multipart, Path as AxPath, Query};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -1424,6 +1424,254 @@ async fn api_buffer_sync(Json(b): Json<BufferSyncReq>) -> Response {
     }
 }
 
+// ---------------------------------------------------------------------------
+// v1.8: Video Style Presets ("Studio Packs") & Full VOD Auto-Clipper
+// ---------------------------------------------------------------------------
+
+async fn api_studio_packs_list() -> Response {
+    ok(packs::list_packs_with_status())
+}
+
+#[derive(Deserialize)]
+struct CustomPackReq {
+    repo_url: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    tagline: String,
+    #[serde(default)]
+    category: String,
+}
+
+async fn api_studio_packs_add_custom(Json(b): Json<CustomPackReq>) -> Response {
+    match packs::add_custom_pack(&b.repo_url, Some(&b.name), Some(&b.tagline), Some(&b.category)) {
+        Ok(pack) => ok(json!({"ok": true, "pack": pack, "catalog": packs::list_packs_with_status()})),
+        Err(e) => bad(e),
+    }
+}
+
+async fn api_studio_packs_delete(AxPath(id): AxPath<String>) -> Response {
+    match packs::remove_pack(&id) {
+        Ok(v) => ok(v),
+        Err(e) => bad(e),
+    }
+}
+
+async fn api_studio_pack_install(AxPath(id): AxPath<String>) -> Response {
+    if packs::find_pack(&id).is_none() {
+        return not_found("Style preset not found");
+    }
+    match jobs::enqueue("pack_install", "", "", json!({"pack_id": id})).await {
+        Ok(job) => (StatusCode::ACCEPTED, Json(json!({"ok": true, "job": job}))).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PackGenerateReq {
+    #[serde(default)]
+    channel_slug: String,
+    topic: String,
+    #[serde(default = "default_dur_45")]
+    duration_sec: u64,
+    #[serde(default)]
+    auto_upload: bool,
+}
+fn default_dur_45() -> u64 {
+    45
+}
+
+async fn api_studio_pack_generate(AxPath(id): AxPath<String>, Json(b): Json<PackGenerateReq>) -> Response {
+    if packs::find_pack(&id).is_none() {
+        return not_found("Style preset not found");
+    }
+    if b.topic.trim().is_empty() {
+        return bad("Enter a topic or story idea first");
+    }
+    let ch = if b.channel_slug.trim().is_empty() { "starter".to_string() } else { vault::slugify(&b.channel_slug) };
+    vault::ensure_channel_vault(&ch, &ch, "General Shorts", "faceless_explainer", &[], "full_action");
+    let payload = json!({
+        "pack_id": id,
+        "channel_slug": ch,
+        "topic": b.topic.trim(),
+        "duration_sec": b.duration_sec.clamp(15, 180),
+        "auto_upload": b.auto_upload,
+    });
+    match jobs::enqueue("pack_generate", &ch, "", payload).await {
+        Ok(job) => (StatusCode::ACCEPTED, Json(json!({"ok": true, "job": job}))).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+fn default_autopilot_cfg() -> Value {
+    json!({
+        "enabled": false,
+        "auto_download": true,
+        "auto_clip": true,
+        "auto_upload": false,
+        "watch_urls": [],
+        "clip_count": 3,
+        "min_sec": 30,
+        "max_sec": 75,
+        "layout_mode": "full_action",
+        "check_every_hours": 6
+    })
+}
+
+async fn api_autopilot_get(Query(q): Query<ChannelFilter>) -> Response {
+    let ch = if q.channel.trim().is_empty() {
+        vault::list_channels()
+            .first()
+            .and_then(|c| c["slug"].as_str())
+            .unwrap_or("starter")
+            .to_string()
+    } else {
+        vault::slugify(&q.channel)
+    };
+    let prof = vault::load_channel_profile(&ch);
+    let mut cfg = default_autopilot_cfg();
+    if let (Some(dst), Some(src)) = (cfg.as_object_mut(), prof["autopilot"].as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    let accounts = db::list_social_accounts(Some(&ch));
+    ok(json!({
+        "channel_slug": ch,
+        "config": cfg,
+        "connected_accounts": accounts,
+        "has_yt_dlp": packs::tool_exists("yt-dlp"),
+    }))
+}
+
+#[derive(Deserialize)]
+struct AutopilotConfigReq {
+    channel_slug: String,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default = "default_true")]
+    auto_download: bool,
+    #[serde(default = "default_true")]
+    auto_clip: bool,
+    #[serde(default)]
+    auto_upload: bool,
+    #[serde(default)]
+    watch_urls: Vec<String>,
+    #[serde(default = "default_clip_count")]
+    clip_count: u64,
+    #[serde(default = "default_min_sec")]
+    min_sec: u64,
+    #[serde(default = "default_max_sec")]
+    max_sec: u64,
+    #[serde(default = "default_layout_full")]
+    layout_mode: String,
+    #[serde(default = "default_check_hours")]
+    check_every_hours: u64,
+}
+fn default_clip_count() -> u64 { 3 }
+fn default_min_sec() -> u64 { 30 }
+fn default_max_sec() -> u64 { 75 }
+fn default_layout_full() -> String { "full_action".into() }
+fn default_check_hours() -> u64 { 6 }
+
+async fn api_autopilot_save(Json(b): Json<AutopilotConfigReq>) -> Response {
+    let ch = vault::slugify(&b.channel_slug);
+    vault::ensure_channel_vault(&ch, &ch, "General Shorts", "vod_clip", &[], &b.layout_mode);
+    let mut clean_urls = Vec::new();
+    for u in &b.watch_urls {
+        let t = u.trim();
+        if t.is_empty() {
+            continue;
+        }
+        match crate::util::validate_remote_media_url(t) {
+            Ok(valid) => clean_urls.push(valid),
+            Err(e) => return bad(format!("Invalid watch URL '{t}': {e}")),
+        }
+    }
+    let mut prof = vault::load_channel_profile(&ch);
+    if !prof.is_object() {
+        prof = json!({});
+    }
+    let cfg = json!({
+        "enabled": b.enabled,
+        "auto_download": b.auto_download,
+        "auto_clip": b.auto_clip,
+        "auto_upload": b.auto_upload,
+        "watch_urls": clean_urls,
+        "clip_count": b.clip_count.clamp(1, 10),
+        "min_sec": b.min_sec.clamp(10, 180),
+        "max_sec": b.max_sec.clamp(15, 300),
+        "layout_mode": b.layout_mode,
+        "check_every_hours": b.check_every_hours.clamp(1, 48),
+    });
+    prof["autopilot"] = cfg.clone();
+    if let Err(e) = vault::save_channel_profile(&ch, &prof) {
+        return bad(e);
+    }
+    for u in &clean_urls {
+        let plat = if u.to_ascii_lowercase().contains("twitch.tv") { "twitch" } else { "youtube" };
+        let _ = db::upsert_stream_monitor(&ch, plat, u, 15, if b.enabled { "monitoring" } else { "paused" });
+    }
+    ok(json!({"ok": true, "channel_slug": ch, "config": cfg}))
+}
+
+#[derive(Deserialize)]
+struct AutopilotRunReq {
+    channel_slug: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    vod_id: String,
+    #[serde(default = "default_true")]
+    auto_clip: bool,
+    #[serde(default)]
+    auto_upload: bool,
+    #[serde(default = "default_clip_count")]
+    clip_count: u64,
+    #[serde(default = "default_min_sec")]
+    min_sec: u64,
+    #[serde(default = "default_max_sec")]
+    max_sec: u64,
+    #[serde(default = "default_layout_full")]
+    layout_mode: String,
+}
+
+async fn api_autopilot_run(Json(b): Json<AutopilotRunReq>) -> Response {
+    let ch = vault::slugify(&b.channel_slug);
+    vault::ensure_channel_vault(&ch, &ch, "General Shorts", "vod_clip", &[], &b.layout_mode);
+    let mut target_url = b.url.trim().to_string();
+    if target_url.is_empty() && b.vod_id.trim().is_empty() {
+        let prof = vault::load_channel_profile(&ch);
+        if let Some(first) = prof["autopilot"]["watch_urls"].as_array().and_then(|a| a.first()).and_then(|v| v.as_str()) {
+            target_url = first.to_string();
+        }
+    }
+    if target_url.is_empty() && b.vod_id.trim().is_empty() {
+        return bad("Paste a YouTube/Twitch VOD or creator channel link (or add one to your Watchlist).");
+    }
+    if !target_url.is_empty() {
+        match crate::util::validate_remote_media_url(&target_url) {
+            Ok(v) => target_url = v,
+            Err(e) => return bad(format!("{e} (full http(s) YouTube or Twitch URL)")),
+        }
+    }
+    let payload = json!({
+        "channel_slug": ch,
+        "url": target_url,
+        "vod_id": b.vod_id.trim(),
+        "auto_clip": b.auto_clip,
+        "auto_upload": b.auto_upload,
+        "clip_count": b.clip_count.clamp(1, 10),
+        "min_sec": b.min_sec.clamp(10, 180),
+        "max_sec": b.max_sec.clamp(15, 300),
+        "layout_mode": b.layout_mode,
+    });
+    match jobs::enqueue("vod_autopilot", &ch, "", payload).await {
+        Ok(job) => (StatusCode::ACCEPTED, Json(json!({"ok": true, "job": job}))).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
 pub fn v1_routes() -> Router {
     Router::new()
         .route("/sw.js", get(service_worker_js))
@@ -1522,4 +1770,13 @@ pub fn v1_routes() -> Router {
         // Buffer First-Class Channel Discovery & 1-Click Account Sync
         .route("/api/social/buffer/channels", get(api_buffer_channels))
         .route("/api/social/buffer/sync", post(api_buffer_sync))
+        // v1.8: Video Style Presets ("Studio Packs") & Full VOD Auto-Clipper
+        .route("/api/studio/packs", get(api_studio_packs_list))
+        .route("/api/studio/packs/custom", post(api_studio_packs_add_custom))
+        .route("/api/studio/packs/{id}", delete(api_studio_packs_delete))
+        .route("/api/studio/packs/{id}/install", post(api_studio_pack_install))
+        .route("/api/studio/packs/{id}/generate", post(api_studio_pack_generate))
+        .route("/api/clips/autopilot", get(api_autopilot_get))
+        .route("/api/clips/autopilot/config", post(api_autopilot_save))
+        .route("/api/clips/autopilot/run", post(api_autopilot_run))
 }

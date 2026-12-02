@@ -99,8 +99,9 @@
   // ---------------------------------------------------------------- tabs
   const TITLES = {
     overview: "Home",
+    styles: "Video Styles",
     channels: "My Channels",
-    harvester: "Find & Cut Clips",
+    harvester: "Clips (Auto-Clipper)",
     review: "Review & Fix Clips",
     social: "Post & Schedule",
     vault: "Style Memory (Taste Vault)",
@@ -116,7 +117,7 @@
     S.tab = tab;
     $("pageTitle").textContent = TITLES[tab] || "CutLoop";
     document.querySelectorAll(".view").forEach((v) => v.classList.add("hidden"));
-    $(`tab-${tab}`).classList.remove("hidden");
+    $(`tab-${tab}`)?.classList.remove("hidden");
     document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
     if (tab === "overview") loadTelemetry();
     if (tab === "channels") loadAssets();
@@ -125,6 +126,7 @@
     if (tab === "training") loadDatasets();
     if (tab === "providers") loadProviders();
     if (tab === "review" && S.selectedClipId) selectClip(S.selectedClipId);
+    if (window.cutloopV18?.onTab) window.cutloopV18.onTab(tab);
   }
   document.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
   $("refreshBtn").addEventListener("click", () => { refreshAll(); toast("Refreshed"); });
@@ -142,6 +144,7 @@
     ES.addEventListener("system", (e) => renderTelemetry(JSON.parse(e.data).data));
     ES.addEventListener("clip", debounce(() => loadClips(), 400));
     ES.addEventListener("vod", () => loadVods());
+    ES.addEventListener("packs", () => window.cutloopV18?.loadStyles?.());
     ES.addEventListener("lagged", () => refreshAll());
     ES.onerror = () => {
       setLive(false, "Live feed: reconnecting…");
@@ -379,8 +382,14 @@
 
   // ---------------------------------------------------------------- channels, references, assets
   function populateChannelSelects() {
-    const opts = S.channels.length ? S.channels.map((c) => `<option value="${esc(c.slug)}">${esc(c.display_name)} (${esc(c.pipeline)})</option>`).join("") : `<option value="">Create a channel first</option>`;
-    for (const id of ["impChannel", "refChannel", "dsChannel", "vodChannel"]) { const keep = $(id).value; $(id).innerHTML = opts; if (keep) $(id).value = keep; }
+    const opts = S.channels.length ? S.channels.map((c) => `<option value="${esc(c.slug)}">${esc(c.display_name)}${c.handle ? ` (${esc(c.handle)})` : ""}</option>`).join("") : `<option value="">Create a channel first</option>`;
+    for (const id of ["impChannel", "refChannel", "dsChannel", "vodChannel", "stChannel", "chConnectTarget", "apChannel"]) {
+      const el = $(id);
+      if (!el) continue;
+      const keep = el.value;
+      el.innerHTML = opts;
+      if (keep && [...el.options].some((o) => o.value === keep)) el.value = keep;
+    }
     const vk = $("vaultChanFilter").value;
     $("vaultChanFilter").innerHTML = `<option value="">All Channels</option>${opts}`;
     $("vaultChanFilter").value = vk;
@@ -389,29 +398,116 @@
     $("assetScope").value = ak;
   }
 
+  function resetChannelForm() {
+    if ($("chEditSlug")) $("chEditSlug").value = "";
+    if ($("chFormTitle")) $("chFormTitle").textContent = "✨ Set Up Your Channel";
+    if ($("chEditBadge")) $("chEditBadge").classList.add("hidden");
+    if ($("btnResetChannelForm")) $("btnResetChannelForm").classList.add("hidden");
+    if ($("btnSaveChannel")) $("btnSaveChannel").textContent = "💾 Save Channel";
+    for (const id of ["chName", "chHandle", "chNiche", "chPurpose", "chBio"]) if ($(id)) $(id).value = "";
+  }
+  $("btnResetChannelForm")?.addEventListener("click", resetChannelForm);
+
+  function loadChannelIntoForm(c) {
+    if (!c) return;
+    if ($("chEditSlug")) $("chEditSlug").value = c.slug;
+    if ($("chFormTitle")) $("chFormTitle").textContent = `✏️ Editing: ${c.display_name}`;
+    if ($("chEditBadge")) $("chEditBadge").classList.remove("hidden");
+    if ($("btnResetChannelForm")) $("btnResetChannelForm").classList.remove("hidden");
+    if ($("btnSaveChannel")) $("btnSaveChannel").textContent = "💾 Update Channel";
+    $("chName").value = c.display_name || "";
+    if ($("chHandle")) $("chHandle").value = c.handle || "";
+    $("chNiche").value = c.niche || "";
+    if ($("chPurpose")) $("chPurpose").value = c.purpose || "";
+    if ($("chBio")) $("chBio").value = c.bio || "";
+    if ($("chTone") && c.tone) $("chTone").value = c.tone;
+    if ($("chDefaultPack") && c.default_pack_id) $("chDefaultPack").value = c.default_pack_id;
+    $("chPipeline").value = c.pipeline || "vod_clip";
+    $("chLayout").value = c.profile?.layout?.default_mode || "full_action";
+    const plats = new Set(c.platforms || []);
+    document.querySelectorAll(".ch-plat-cb").forEach((cb) => { cb.checked = plats.size ? plats.has(cb.value) : true; });
+    $("chName").focus();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
   async function loadChannels() {
     const d = await api("/api/channels");
     S.channels = d.channels || [];
     populateChannelSelects();
+    const packLabel = (id) => ({
+      "builtin-vod-clipper": "✂️ Stream Clipper",
+      "builtin-faceless-explainer": "🎙️ Voiceover Explainer",
+      "stickman-director": "🏃 Stickman Story",
+      "threejs-3d-story": "🌍 3D Story World",
+      "what-if-science": "🪐 What-If Science",
+      "faceless-multi-track": "📰 Vox & Code Explainers",
+      "roblox-town-3d": "🧱 Blocky 3D Town",
+      "blender-3d-sim": "🧊 Blender 3D Sim",
+    }[id] || id || "✂️ Stream Clipper");
     $("channelsGrid").innerHTML = S.channels.length
-      ? S.channels.map((c) => `
-          <div class="card">
-            <div class="card-head">
-              <div><h3 class="card-title">${esc(c.display_name)}</h3><div class="sub">${esc(c.niche)} · <code>${esc(c.pipeline)}</code></div></div>
-              <span class="tag tag-sky">${c.stats.dpo_pairs} DPO</span>
+      ? S.channels.map((c) => {
+          const conn = (c.connected_platforms || []).length
+            ? (c.connected_platforms || []).map((p) => `<span class="tag tag-green">✓ ${esc(p)}</span>`).join("")
+            : `<span class="tag">No upload account yet</span>`;
+          return `
+          <div class="card ch-rich-card">
+            <div class="card-head" style="margin-bottom:0;">
+              <div>
+                <h3 class="card-title">${esc(c.display_name)} ${c.handle ? `<span class="sub" style="font-weight:500;">${esc(c.handle)}</span>` : ""}</h3>
+                <div class="sub">${esc(c.niche || "General Shorts")}${c.tone ? ` · ${esc(c.tone)}` : ""}</div>
+              </div>
+              <span class="tag tag-sky">${esc(packLabel(c.default_pack_id))}</span>
             </div>
-            <div class="sub" style="margin-bottom:8px;">Refs cloned: <strong>${c.stats.reference_shorts}</strong> · Mistakes learned: <strong>${c.stats.learned_mistakes}</strong> · BGM: <strong>${esc(c.profile?.audio?.bgm?.track || "none")}</strong></div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">${(c.platforms || []).map((p) => `<span class="tag">${esc(p)}</span>`).join("")}</div>
-          </div>`).join("")
-      : `<div class="card sub">No channels yet. Create your first channel above (e.g. "How Cars Work" or "Gaming Clips")!</div>`;
+            ${c.purpose ? `<div class="ch-rich-purpose">${esc(c.purpose)}</div>` : ""}
+            ${c.bio ? `<div class="sub">${esc(c.bio)}</div>` : ""}
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">${conn}</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;padding-top:8px;border-top:1px solid rgba(255,255,255,0.06);">
+              <button class="btn btn-sm" data-edit-ch="${esc(c.slug)}" type="button">✏️ Edit Info</button>
+              <button class="btn btn-sm btn-primary" data-clip-ch="${esc(c.slug)}" type="button">✂️ Auto-Clip</button>
+              <button class="btn btn-sm btn-purple" data-style-ch="${esc(c.slug)}" type="button">🎨 Styles</button>
+            </div>
+          </div>`;
+        }).join("")
+      : `<div class="card sub">No channels yet. Fill in your channel name, what it's for, and what it does above to get started!</div>`;
+    if (window.cutloopV18?.refreshChannelMeta) window.cutloopV18.refreshChannelMeta();
   }
+
+  $("channelsGrid").addEventListener("click", (e) => {
+    const ed = e.target.closest("[data-edit-ch]");
+    if (ed) { loadChannelIntoForm(S.channels.find((c) => c.slug === ed.dataset.editCh)); return; }
+    const cl = e.target.closest("[data-clip-ch]");
+    if (cl) { if ($("apChannel")) $("apChannel").value = cl.dataset.clipCh; switchTab("harvester"); return; }
+    const st = e.target.closest("[data-style-ch]");
+    if (st) { if ($("stChannel")) $("stChannel").value = st.dataset.styleCh; switchTab("styles"); }
+  });
 
   $("createChannelForm").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const editSlug = $("chEditSlug")?.value?.trim() || "";
+    const platforms = [...document.querySelectorAll(".ch-plat-cb:checked")].map((cb) => cb.value);
+    const defaultPack = $("chDefaultPack")?.value || "builtin-vod-clipper";
+    const inferredPipe = defaultPack === "builtin-vod-clipper" ? ($("chPipeline")?.value || "vod_clip") : "faceless_explainer";
+    const body = {
+      display_name: $("chName").value.trim(),
+      handle: $("chHandle")?.value.trim() || "",
+      niche: $("chNiche").value.trim(),
+      purpose: $("chPurpose")?.value.trim() || "",
+      bio: $("chBio")?.value.trim() || "",
+      tone: $("chTone")?.value || "",
+      default_pack_id: defaultPack,
+      platforms,
+      pipeline: inferredPipe,
+      layout_mode: $("chLayout").value,
+    };
     try {
-      await api("/api/channels", { method: "POST", body: JSON.stringify({ display_name: $("chName").value, niche: $("chNiche").value, pipeline: $("chPipeline").value, layout_mode: $("chLayout").value }) });
-      $("chName").value = ""; $("chNiche").value = "";
-      toast("Channel & Obsidian-compatible Taste Vault created!");
+      if (editSlug) {
+        await api(`/api/channels/${encodeURIComponent(editSlug)}`, { method: "PUT", body: JSON.stringify(body) });
+        toast(`✓ Updated channel "${body.display_name}"!`);
+      } else {
+        await api("/api/channels", { method: "POST", body: JSON.stringify(body) });
+        toast(`✓ Channel "${body.display_name}" saved!`);
+      }
+      resetChannelForm();
       await refreshAll();
     } catch (err) { toast(err.message); }
   });
