@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Flint Remote</string>
+    <string name="tile_play_pause">TV Play/Pause</string>
+</resources>

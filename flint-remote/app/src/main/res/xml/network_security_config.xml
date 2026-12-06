@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Fire TVs speak plain HTTP for discovery (SSDP/DIAL on your LAN). The HTTPS remote
+     API uses a self-signed certificate, which is trusted only inside LightningClient. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
