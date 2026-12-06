@@ -12,8 +12,8 @@ android {
         applicationId = "dev.flint.remote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
     }
 
     // Optional stable signing: set FLINT_KEYSTORE_PATH (+ _PASSWORD, FLINT_KEY_ALIAS, FLINT_KEY_PASSWORD)
@@ -52,8 +52,25 @@ android {
         buildConfig = true
     }
 
+    // Size: the app's own text is English, so skip the dozens of translations libraries bundle,
+    // and leave out build metadata nothing reads at runtime (no Kotlin reflection, no
+    // coroutine debug agent). Library licence files stay in.
+    androidResources {
+        localeFilters += "en"
+    }
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
     packaging {
-        resources.excludes += setOf("/META-INF/{AL2.0,LGPL2.1}", "/META-INF/versions/9/OSGI-INF/MANIFEST.MF")
+        resources.excludes += setOf(
+            "/META-INF/{AL2.0,LGPL2.1}",
+            "/META-INF/versions/9/OSGI-INF/MANIFEST.MF",
+            "/META-INF/*.version",
+            "/META-INF/*.kotlin_module",
+            "/kotlin/**",
+            "DebugProbesKt.bin",
+        )
     }
 
     testOptions {
