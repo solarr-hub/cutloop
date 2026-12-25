@@ -447,7 +447,7 @@ pub async fn component_report() -> Value {
     let free_gb = free_disk_gb(&home_dir());
     let comps = vec![
         json!({"id": "ffmpeg", "name": "FFmpeg (video engine)", "required": true, "installed": ffmpeg, "approx_mb": 140, "supported": true}),
-        json!({"id": "yt_dlp", "name": "yt-dlp (downloads VODs & reference Shorts)", "required": true, "installed": find_tool("yt-dlp").is_some(), "approx_mb": 18, "supported": true}),
+        json!({"id": "yt_dlp", "name": "yt-dlp (downloads VODs & reference Shorts)", "required": true, "installed": find_tool("yt-dlp").is_some() && find_tool("deno").is_some(), "approx_mb": 62, "supported": true}),
         json!({"id": "ollama", "name": "Ollama (free local AI engine)", "required": true, "installed": ollama_bin || alive, "running": alive, "approx_mb": if cfg!(windows) { 1200 } else { 1600 }, "supported": true}),
         json!({"id": "whisper", "name": "Whisper speech-to-text (word captions)", "required": false, "installed": whisper_ready(), "approx_mb": 160, "supported": whisper_supported,
                "note": if whisper_supported { "" } else { "No prebuilt whisper.cpp for this OS/CPU — point STT_BASE_URL at a faster-whisper server instead." }}),
@@ -529,6 +529,85 @@ async fn install_ffmpeg(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Stri
 }
 
 async fn install_ytdlp(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
+    let mid = from + (to - from) * 0.3;
+    let said = fetch_ytdlp(ctx, from, mid).await?;
+    // Twitch and the rest work without it, so a hiccup here doesn't undo the downloader.
+    if let Err(e) = install_deno(ctx, mid, to).await {
+        tracing::warn!("couldn't install the YouTube helper: {e}");
+    }
+    Ok(said)
+}
+
+/// The official build of Deno for this computer.
+fn deno_asset_name() -> Option<&'static str> {
+    Some(match (std::env::consts::OS, arch_is_arm()) {
+        ("windows", false) => "deno-x86_64-pc-windows-msvc.zip",
+        ("windows", true) => "deno-aarch64-pc-windows-msvc.zip",
+        ("macos", false) => "deno-x86_64-apple-darwin.zip",
+        ("macos", true) => "deno-aarch64-apple-darwin.zip",
+        ("linux", false) => "deno-x86_64-unknown-linux-gnu.zip",
+        ("linux", true) => "deno-aarch64-unknown-linux-gnu.zip",
+        _ => return None,
+    })
+}
+
+/// YouTube makes downloaders run its own script before it hands over a video. yt-dlp uses Deno for
+/// that and finds it by itself once it sits in the tools folder.
+async fn install_deno(ctx: &JobCtx, from: f64, to: f64) -> Result<(), String> {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    if find_tool("deno").is_some() {
+        return Ok(());
+    }
+    let name = deno_asset_name().ok_or("no Deno build for this computer")?;
+    ctx.step("Getting a small helper YouTube links need...");
+    let assets = github_release("denoland/deno", None).await?;
+    let asset = assets.iter().find(|a| a.name == name).ok_or(format!("Deno build {name} not found"))?;
+    let dl = tools_dir().join("downloads").join(name);
+    download(ctx, "the YouTube helper", &asset.url, &dl, asset.sha256.as_deref(), from, to).await?;
+    let ex = tools_dir().join("downloads").join("deno-extract");
+    let _ = tokio::fs::remove_dir_all(&ex).await;
+    extract_any(&dl, &ex).await?;
+    let src = find_file(&ex, &exe_name("deno")).ok_or("deno missing from its archive")?;
+    tokio::fs::create_dir_all(tools_bin()).await.map_err(|e| e.to_string())?;
+    let dst = tools_bin().join(exe_name("deno"));
+    tokio::fs::copy(&src, &dst).await.map_err(|e| e.to_string())?;
+    make_executable(&dst);
+    let _ = tokio::fs::remove_dir_all(&ex).await;
+    let _ = tokio::fs::remove_file(&dl).await;
+    Ok(())
+}
+
+fn is_youtube(url: &str) -> bool {
+    let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).unwrap_or_default();
+    ["youtube.com", "youtu.be", "youtube-nocookie.com"].iter().any(|h| host == *h || host.ends_with(&format!(".{h}")))
+}
+
+/// Make sure this link can be downloaded. People who set CutLoop up before YouTube changed get the
+/// missing piece here, without having to know about it.
+pub async fn ready_for_link(ctx: &JobCtx, url: &str) {
+    if is_youtube(url) && find_tool("yt-dlp").is_some()
+        && let Err(e) = install_deno(ctx, 1.0, 2.0).await {
+            tracing::warn!("couldn't install the YouTube helper: {e}");
+        }
+}
+
+/// Sites change and old downloaders stop working. Bring CutLoop's own copy up to date (never one
+/// the person installed themselves). True when there's a newer one to try again with.
+pub async fn update_ytdlp() -> bool {
+    let Some(bin) = find_tool("yt-dlp").filter(|p| p.starts_with(tools_bin())) else { return false };
+    let version = || async {
+        let out = crate::util::tokio_cmd(&bin).arg("--version").stdin(Stdio::null()).kill_on_drop(true).output().await.ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let before = version().await;
+    let run = crate::util::tokio_cmd(&bin).args(["--ignore-config", "-U"]).stdin(Stdio::null()).kill_on_drop(true).output();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(120), run).await;
+    let after = version().await;
+    after.is_some() && after != before
+}
+
+async fn fetch_ytdlp(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
     if find_tool("yt-dlp").is_some() {
         return Ok("already installed".into());
     }
@@ -945,6 +1024,16 @@ pub async fn job_install(ctx: &JobCtx, payload: &Value) -> Result<Value, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn youtube_links_are_known() {
+        for u in ["https://www.youtube.com/watch?v=a", "https://youtu.be/a", "https://m.YouTube.com/live/a"] {
+            assert!(is_youtube(u), "{u}");
+        }
+        for u in ["https://www.twitch.tv/videos/1", "https://notyoutube.com/a", "https://youtube.com.example.org/a", "nope"] {
+            assert!(!is_youtube(u), "{u}");
+        }
+    }
 
     #[test]
     fn checksum_listing_formats() {

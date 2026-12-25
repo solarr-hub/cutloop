@@ -981,6 +981,7 @@ pub async fn job_reference_clone(ctx: &JobCtx, payload: &Value) -> Result<Value,
             let rdir = uploads_dir().join("references").join(&cslug);
             fs::create_dir_all(&rdir).map_err(|e| e.to_string())?;
             let out = rdir.join(format!("ref_{}.mp4", &Uuid::new_v4().simple().to_string()[..8]));
+            crate::installer::ready_for_link(ctx, &url).await;
             ytdlp_download(ctx, &url, &out, 2.0, 40.0).await?;
             out
         }

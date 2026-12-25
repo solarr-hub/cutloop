@@ -1116,6 +1116,17 @@ pub fn count_active_jobs() -> usize {
 /// Jobs left `running` by a crash / restart can never finish: mark them interrupted.
 pub fn mark_interrupted_jobs_on(conn: &Connection) -> usize {
     let now = now_f64();
+    // Nor can the streams they were scanning. One with picks from an earlier scan keeps them.
+    let streams = conn.execute(
+        "UPDATE vods SET updated_at=?1,
+           signals_json=CASE WHEN candidates_json IN ('[]','null','') THEN json_set(CASE WHEN json_valid(signals_json) THEN signals_json ELSE '{}' END, '$.error', 'CutLoop was closed before this finished.') ELSE signals_json END,
+           status=CASE WHEN candidates_json IN ('[]','null','') THEN 'failed' ELSE 'ready' END
+         WHERE status='analyzing' AND EXISTS (SELECT 1 FROM agent_jobs j WHERE j.status='running' AND instr(j.payload_json, vods.id) > 0)",
+        params![now],
+    );
+    if let Err(e) = streams {
+        tracing::warn!("couldn't tidy up unfinished streams: {e}");
+    }
     conn.execute(
         "UPDATE agent_jobs SET status='interrupted', error='Interrupted by shutdown/restart — click Retry', finished_at=?1, updated_at=?1 WHERE status='running'",
         params![now],
@@ -2900,8 +2911,17 @@ mod tests {
         assert_eq!(vers[0].version, 3);
         let j = get_job_on(&c, "J1").unwrap();
         assert_eq!(j.status, "running");
+        c.execute_batch(
+            "INSERT INTO vods (id, channel_slug, status, candidates_json, created_at, updated_at) VALUES ('VOD-A','ch','analyzing','[]',1,1), ('VOD-B','ch','analyzing','[{}]',1,1), ('VOD-C','ch','analyzing','[]',1,1);
+             UPDATE agent_jobs SET payload_json='{\"vod_id\":\"VOD-A\",\"also\":\"VOD-B\"}';",
+        )
+        .unwrap();
         assert_eq!(mark_interrupted_jobs_on(&c), 1);
         assert_eq!(get_job_on(&c, "J1").unwrap().status, "interrupted");
+        let v = |id: &str| c.query_row("SELECT status, signals_json FROM vods WHERE id=?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap();
+        assert!(v("VOD-A").0 == "failed" && v("VOD-A").1.contains("closed before"));
+        assert_eq!(v("VOD-B").0, "ready", "keeps the picks it had");
+        assert_eq!(v("VOD-C").0, "analyzing", "someone else's scan is left alone");
     }
 
     #[test]

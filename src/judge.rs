@@ -147,6 +147,7 @@ pub async fn job_like(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
         return Err("CutLoop needs the listener for this. Install it on the setup page first.".into());
     }
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    crate::installer::ready_for_link(ctx, &url).await;
     ctx.progress(5.0, "Getting the clip...");
     let bin = crate::installer::find_tool("yt-dlp").ok_or("This needs the free link downloader (yt-dlp). Install it on the setup page first.")?;
     let run = crate::util::tokio_cmd(bin)
