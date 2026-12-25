@@ -29,12 +29,14 @@
     <label class="who">Clipping for <select id="channel"></select></label>
     <span id="live" class="live">Connecting</span>
     <button class="quiet" id="brainBtn" type="button">Writing AI</button>
+    <button class="quiet" id="looksBtn" type="button">Caption look</button>
     <button class="quiet" id="voicesBtn" type="button">Voices</button>
     <a class="quiet" href="/studio">All tools</a>
   </header>
 
   <div id="setup" class="setup" hidden></div>
   <div id="due" class="setup" role="status" hidden></div>
+  <div id="calm" class="setup" role="status" hidden></div>
 
   <section class="hero" aria-labelledby="heroTitle">
     <form id="add" class="add">
@@ -65,7 +67,10 @@
   <main class="desk">
     <div class="left">
       <nav class="tabs" id="tabs" aria-label="Clip piles"></nav>
+      <form id="seek" class="seek" role="search"><label for="seekFor" class="sr">Find something they said</label><input id="seekFor" type="text" autocomplete="off" spellcheck="false" maxlength="80" placeholder="Find something they said"><button class="quiet" id="seekOff" type="button" hidden>Clear</button></form>
+      <div id="found" class="found" aria-live="polite" hidden></div>
       <div class="streams" id="streams"></div>
+      <button class="btn go" id="makeAll" type="button" hidden></button>
       <div id="sortbar" class="sortbar" hidden>
         <span id="sortmsg"></span>
         <button class="btn go" id="resort" type="button">Re-sort my wall</button>
@@ -90,6 +95,11 @@
         <form id="watchAdd" class="addrow"><label for="watchUrl" class="sr">Creator page</label><input id="watchUrl" type="text" autocomplete="off" spellcheck="false" placeholder="twitch.tv/name"><button class="btn">Watch</button></form>
         <button class="quiet" id="watchToggle" type="button"></button>
       </section>
+      <section aria-labelledby="pcT">
+        <h2 id="pcT">This computer</h2>
+        <label class="check" id="calmRow"><input type="checkbox" id="calmOn"> Wait while I'm in a game</label>
+        <button class="quiet" id="spaceBtn" type="button">Free up space</button>
+      </section>
     </aside>
   </main>
 </div>
@@ -107,9 +117,11 @@
       </div>
       <p id="pLen" class="len"></p>
       <fieldset class="layouts"><legend>Shape</legend>
-        <label><input type="radio" name="layout" value="full_action" checked><span>Game only</span></label>
+        <label><input type="radio" name="layout" value="auto" checked><span>Pick for me</span></label>
         <label><input type="radio" name="layout" value="split_facecam"><span>Face + game</span></label>
         <label><input type="radio" name="layout" value="full_facecam"><span>Face only</span></label>
+        <label><input type="radio" name="layout" value="full_action"><span>Game only</span></label>
+        <label><input type="radio" name="layout" value="fit"><span>Whole picture</span></label>
       </fieldset>
       <button class="btn go wide" id="pMake" type="button">Make this clip</button>
       <div class="rate"><button class="btn bad" id="pBad" type="button">Bad</button><button class="btn good" id="pGood" type="button">Good</button></div>
@@ -198,7 +210,80 @@
     <div id="sList" class="slist"></div>
   </div>
 </dialog>
+<dialog id="looks" class="wideish" aria-labelledby="lTitle">
+  <div class="vbox">
+    <div class="phead"><h2 id="lTitle">Caption look</h2><button class="quiet" data-close type="button">Close</button></div>
+    <p id="lNote" class="note"></p>
+    <div id="lGrid" class="lgrid"></div>
+    <div class="row"><button class="btn" id="lNew" type="button">Make my own</button><button class="btn" id="lOpen" type="button">Open a look file</button><input id="lFile" type="file" accept=".json,application/json" hidden></div>
+    <p id="lErr" class="err" role="alert"></p>
+    <div class="vact"><button class="btn go" id="lUse" type="button"></button><label class="check" id="lAlwaysRow"><input type="checkbox" id="lAlways"> Use it for new clips too</label></div>
+  </div>
+</dialog>
+<dialog id="maker" class="wideish" aria-labelledby="mTitle">
+  <form class="vbox" id="mForm">
+    <div class="phead"><h2 id="mTitle">Make my own</h2><button class="quiet" data-close type="button">Close</button></div>
+    <video id="mShow" class="mshow" muted loop playsinline></video>
+    <div id="mSet" class="mset"></div>
+    <input id="mFont" type="file" accept=".ttf,.otf" hidden>
+    <p id="mErr" class="err" role="alert"></p>
+    <div class="vact"><label for="mName" class="sr">Name</label><input id="mName" type="text" maxlength="40" placeholder="Name it" required><button class="btn go">Save it</button></div>
+  </form>
+</dialog>
+<dialog id="script" class="wideish" aria-labelledby="wTitle">
+  <form class="vbox" id="wForm">
+    <div class="phead"><h2 id="wTitle">Edit the words</h2><button class="quiet" data-close type="button">Close</button></div>
+    <p class="note">Tap a word to cut it out of the video. Drag across to cut a bunch. Double tap one to fix its spelling.</p>
+    <div id="wWords" class="wwords"></div>
+    <div id="wFix" class="vrow" hidden><label for="wText">Spell it</label><input id="wText" type="text" maxlength="80"><button class="btn" id="wSet" type="button">OK</button><label class="check"><input type="checkbox" id="wAlways" checked> Always spell it like this</label></div>
+    <p id="wLen" class="note" role="status"></p>
+    <p id="wErr" class="err" role="alert"></p>
+    <div class="vact"><button class="btn go" id="wGo">Save</button><button class="btn" id="wUms" type="button">Cut every um and uh</button><button class="quiet" id="wClear" type="button">Put everything back</button></div>
+  </form>
+</dialog>
+<dialog id="shape" class="small" aria-labelledby="shTitle">
+  <form class="vbox" id="shForm">
+    <div class="phead"><h2 id="shTitle">Shape</h2><button class="quiet" data-close type="button">Close</button></div>
+    <fieldset class="layouts"><legend>What to show</legend>
+      <label><input type="radio" name="shp" value="split_facecam"><span>Face + game</span></label>
+      <label><input type="radio" name="shp" value="full_facecam"><span>Face only</span></label>
+      <label><input type="radio" name="shp" value="full_action"><span>Game only</span></label>
+      <label><input type="radio" name="shp" value="fit"><span>Whole picture</span></label>
+    </fieldset>
+    <div id="shBox"><p id="shNote" class="note"></p><div id="shPic" class="shpic"><img id="shImg" alt="A moment from the stream" draggable="false"><i id="shCam" hidden></i></div></div>
+    <p id="shErr" class="err" role="alert"></p>
+    <div class="vact"><button class="btn go">Save</button></div>
+  </form>
+</dialog>
+<dialog id="extras" class="small" aria-labelledby="xTitle">
+  <form class="vbox" id="xForm">
+    <div class="phead"><h2 id="xTitle">Zoom, bar and name</h2><button class="quiet" data-close type="button">Close</button></div>
+    <label class="check"><input type="checkbox" id="xZoom"> Zoom in on the loud moments</label>
+    <label class="check"><input type="checkbox" id="xBar"> Show a progress bar along the top</label>
+    <div><label for="xName">Name on the clip</label><input id="xName" type="text" maxlength="40" placeholder="@streamer, or leave empty"></div>
+    <label class="check"><input type="checkbox" id="xAlways"> Do this for new clips too</label>
+    <p id="xErr" class="err" role="alert"></p>
+    <div class="vact"><button class="btn go">Save</button></div>
+  </form>
+</dialog>
+<dialog id="older" class="small" aria-labelledby="vsTitle">
+  <div class="vbox">
+    <div class="phead"><h2 id="vsTitle">Older versions</h2><button class="quiet" data-close type="button">Close</button></div>
+    <div id="vsList" class="slist"></div>
+    <p id="vsErr" class="err" role="alert"></p>
+  </div>
+</dialog>
+<dialog id="space" class="small" aria-labelledby="spTitle">
+  <div class="vbox">
+    <div class="phead"><h2 id="spTitle">Free up space</h2><button class="quiet" data-close type="button">Close</button></div>
+    <p id="spFree" class="note"></p>
+    <div id="spLeft" class="svc"></div>
+    <div id="spList" class="slist"></div>
+    <p id="spErr" class="err" role="alert"></p>
+  </div>
+</dialog>
 <div id="toast" class="toast" role="status" hidden></div>
 <script src="/static/wall.js"></script>
+<script src="/static/extras.js"></script>
 </body>
 </html>

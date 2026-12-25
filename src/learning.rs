@@ -564,6 +564,7 @@ pub async fn job_import_render(ctx: &JobCtx, payload: &Value) -> Result<Value, S
     ensure_channel_vault(&cslug, &cslug, "General", &pipeline, &[], &layout);
     let prof = load_channel_profile(&cslug);
     let mut plan = default_plan(&pipeline, &prof, &src, &title, &layout);
+    let from_stream = payload["vod"]["vod_id"].as_str().and_then(db::get_vod);
 
     ctx.progress(3.0, "Probing source media...");
     let s2 = src.clone();
@@ -577,6 +578,14 @@ pub async fn job_import_render(ctx: &JobCtx, payload: &Value) -> Result<Value, S
         }
     } else if src_dur > 0.0 {
         plan["beats"][0]["duration_sec"] = json!(src_dur.clamp(1.0, 180.0));
+    }
+    if pipeline == "vod_clip" && (from_stream.is_some() || matches!(layout.as_str(), "auto" | "fit")) {
+        ctx.progress(5.0, "Looking for the streamer's face...");
+        let cuts = plan["cuts"].as_array().cloned().unwrap_or_default();
+        let start = cuts.iter().filter_map(|c| c["start"].as_f64()).fold(f64::MAX, f64::min);
+        let end = cuts.iter().filter_map(|c| c["end"].as_f64()).fold(0.0, f64::max);
+        let cam = serde_json::from_value(payload["cam"].clone()).ok();
+        plan["composition"] = crate::facecam::shape_clip(Path::new(&src), start.min(end), end, &layout, cam, from_stream.as_ref()).await;
     }
     if let Some(src_info) = payload["vod"].as_object() {
         plan["source_vod"] = Value::Object(src_info.clone());
@@ -849,8 +858,8 @@ pub async fn job_manual_edit(ctx: &JobCtx, payload: &Value) -> Result<Value, Str
     let clip = db::get_clip(clip_id).ok_or_else(|| format!("Clip {clip_id} not found"))?;
     let cslug = clip.channel_slug.clone();
     let prof = load_channel_profile(&cslug);
-    // A voice line or opening words belong to this one clip; there's no editing taste to learn.
-    let extra = ["voice_line", "opener"].into_iter().find_map(|k| payload.get(k).map(|v| (k, v)));
+    // A voice line, opening words or a look belong to this one clip; there's no editing taste to learn.
+    let extra = ["voice_line", "opener", "captions", "composition", "words", "extras"].into_iter().find_map(|k| payload.get(k).map(|v| (k, v)));
     let new_plan = if let Some((k, line)) = extra {
         let mut p = clip.plan.clone();
         p[k] = line.clone();
@@ -864,7 +873,13 @@ pub async fn job_manual_edit(ctx: &JobCtx, payload: &Value) -> Result<Value, Str
     let new_ver = clip.version + 1;
     let out = export_path(&cslug, clip_id, new_ver);
     let rules = get_compiled_context(&cslug, &note_txt);
-    let ins = render_probe_inspect(ctx, &new_plan, &out, &prof, &rules, &note_txt, true).await?;
+    // New words or a new look don't need a second opinion from the vision model, which is slow and fills the graphics card.
+    let mut ins = render_probe_inspect(ctx, &new_plan, &out, &prof, &rules, &note_txt, extra.is_none()).await?;
+    if extra.is_some() {
+        let render = ins.vl["render"].take();
+        ins.vl = clip.vl_report.clone();
+        ins.vl["render"] = render;
+    }
 
     let prompt = format!(
         "TASTE VAULT:\n{}\n\nCURRENT PLAN:\n{}\n\nCRITIQUE:\n{note_txt}",

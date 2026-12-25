@@ -13,6 +13,7 @@
   let asking = new Map();             // cards showing "what was wrong?" -> {reasons, note}
   let fixing = new Map();             // clip id -> half-typed fix, kept across refreshes
   let taught = 0;                     // judgements since the last re-sort
+  const opened = new Set();           // clips with their "Change something" list open
   const live = new Map();             // job id -> progress
   const failed = new Map();           // job id -> message, until dismissed
 
@@ -60,6 +61,7 @@
     $("lock").hidden = true;
     $("app").hidden = false;
     draw();
+    document.dispatchEvent(new Event("wall"));
   }
 
   // ------------------------------------------------------------ drawing
@@ -146,12 +148,17 @@
   const reelSize = new ResizeObserver(() => { if (W && !$("reel").hidden) drawCurve(hero()); });
   reelSize.observe($("plot"));
 
+  $("wall").addEventListener("toggle", (e) => { const id = e.target.closest(".card")?.dataset.clip; if (id) opened[e.target.open ? "add" : "delete"](id); }, true);
+
   function drawTabs() {
     const n = { new: pool("new").length, good: pool("good").length, clips: W.clips.length, posts: P.posts.filter((p) => p.status !== "posted").length, bad: pool("bad").length };
     $("tabs").innerHTML = [["new", "Fresh"], ["good", "Good"], ["clips", "Finished"], ["posts", "Schedule"], ["bad", "Bad"]].map(([id, l]) => `<button type="button" data-tab="${id}" aria-current="${tab === id}">${l}<span>${n[id]}</span></button>`).join("");
     const ready = W.vods.filter((v) => v.status === "ready");
     $("streams").innerHTML = ready.length > 1 && tab !== "clips" && tab !== "posts" ? [{ id: "", title: "All streams" }, ...ready].map((v) => `<button type="button" data-stream="${esc(v.id)}" aria-pressed="${stream === v.id}">${esc(v.title || "Untitled stream")}</button>`).join("") : "";
     $("sortbar").hidden = !taught || tab === "clips" || tab === "posts";
+    const todo = tab === "good" ? pool("good").filter((m) => !m.clip_id) : [];
+    $("makeAll").hidden = !todo.length;
+    $("makeAll").textContent = todo.length === 1 ? "Make this one" : `Make all ${todo.length}`;
     $("sortmsg").textContent = `Learned from ${plural(taught, "tap")}. Ready to re-sort.`;
   }
 
@@ -174,7 +181,7 @@
     const job = [...live.values()].find((j) => j.clip_id === c.id), f = fixing.get(c.id);
     const act = f !== undefined ? `<div class="ask"><b>What should change?</b><div class="chips">${["music too loud", "captions too small", "cut off the ending", "started too late", "too long"].map((t) => `<button type="button" data-say="${t}">${t}</button>`).join("")}</div><input type="text" maxlength="500" aria-label="What should change" placeholder="Say it your way" value="${esc(f)}"><div class="row"><button class="btn" type="button" data-do="nofix">Cancel</button><button class="btn go" type="button" data-do="sendfix">Fix it</button></div></div>`
       : job ? `<p class="why">${esc(kindName[job.kind] || "Working")}, ${Math.round(job.pct || 0)}%</p>`
-      : `<div class="act">${lined(c)}<button class="btn go" type="button" data-do="post">Post it</button><a class="btn" href="${esc(c.url)}" download="${esc(c.title.replace(/[^\w\- ]+/g, "").trim() || c.id)}.mp4">Download</a><button class="btn" type="button" data-do="fix">Fix it</button>${c.status === "approved" ? `<span class="stamp">Perfect</span>` : `<button class="btn good" type="button" data-do="perfect">Perfect</button>`}<button class="btn wide" type="button" data-do="name">Title and first line</button><button class="btn wide" type="button" data-do="voice">${c.voice ? "Change the voice" : "Add a voice"}</button><button class="quiet wide" type="button" data-do="trash">Throw away</button></div>`;
+      : `<div class="act">${lined(c)}<button class="btn go" type="button" data-do="post">Post it</button><a class="btn" href="${esc(c.url)}" download="${esc(c.title.replace(/[^\w\- ]+/g, "").trim() || c.id)}.mp4">Download</a><button class="btn" type="button" data-do="fix">Fix it</button>${c.status === "approved" ? `<span class="stamp">Perfect</span>` : `<button class="btn good" type="button" data-do="perfect">Perfect</button>`}<details class="more wide"${opened.has(c.id) ? " open" : ""}><summary class="btn">Change something</summary><div>${[["words", "Edit the words"], ["look", "Caption look"], ["shape", "Shape"], ["extras", "Zoom, bar and name"], ["name", "Title and first line"], ["voice", c.voice ? "Change the voice" : "Add a voice"], ...(c.version > 1 ? [["older", "Older versions"]] : [])].map(([d, l]) => `<button type="button" data-do="${d}">${l}</button>`).join("")}<button type="button" data-do="trash">Throw away</button></div></details></div>`;
     return `<article class="card clip" data-clip="${esc(c.id)}"><div class="shot">${c.ready ? `<video controls playsinline preload="none" poster="${esc(c.thumb)}" src="${esc(c.url)}"></video>` : ""}</div><div class="body"><h3>${esc(c.title)}</h3>${act}</div></article>`;
   }
 
@@ -261,11 +268,16 @@
       case "bad": await judge(m, "bad"); asking.set(k, { reasons: [], note: "" }); return draw();
       case "undo": await judge(m, "clear"); asking.delete(k); return draw();
       case "done": b.blur(); if (await finishAsk(k, c.querySelector("input").value)) return leave(k); return;
-      case "make": b.disabled = true; await make(m, m.start, m.end, "full_action"); return leave(k);
+      case "make": b.disabled = true; await make(m, m.start, m.end, "auto"); return leave(k);
     }
   }));
   $("wall").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.matches(".ask input")) { e.preventDefault(); const b = e.target.closest(".ask").querySelector('[data-do="done"],[data-do="sendfix"]'); e.target.blur(); b.click(); } });
   $("wall").addEventListener("input", (e) => { const c = e.target.closest(".card"); if (!c) return; if (c.dataset.clip) fixing.set(c.dataset.clip, e.target.value); else if (asking.has(c.dataset.k)) asking.get(c.dataset.k).note = e.target.value; });
+
+  $("makeAll").addEventListener("click", guard(async () => {
+    const b = $("makeAll"), l = pool("good").filter((m) => !m.clip_id); b.disabled = true;
+    try { for (const [i, m] of l.entries()) { b.textContent = `Adding ${i + 1} of ${l.length}`; await make(m, m.start, m.end, "auto"); } toast(l.length === 1 ? "Making it now." : `Making ${l.length} clips, one after another.`); } finally { b.disabled = false; draw(); }
+  }));
 
   async function make(m, s, e, layout) {
     const d = await api("/api/wall/make", { vod_id: m.vod_id, start: s, end: e, from: [m.start, m.end], layout });
@@ -286,6 +298,7 @@
       case "post": return openPost(W.clips.find((x) => x.id === id));
       case "name": return openNamer(W.clips.find((x) => x.id === id));
       case "voice": return openVoices(W.clips.find((x) => x.id === id));
+      case "words": case "look": case "shape": case "extras": case "older": return window.cutloop.change(b.dataset.do, W.clips.find((x) => x.id === id), b);
       case "perfect": await say("APPROVE"); return load();
       case "trash": await say("TRASH"); toast("Thrown away."); return load();
     }
@@ -327,6 +340,7 @@
   D.addEventListener("close", () => { V.pause(); if (cur) draw(); cur = null; });
   $("pClose").addEventListener("click", close);
   function next(dir) {
+    if (cur.found) return close();
     const list = W.moments.filter((m) => (!stream || m.vod_id === stream) && (m === cur || m.state === (tab === "clips" ? "new" : tab))).sort((x, y) => (y.score ?? 0) - (x.score ?? 0) || x.start - y.start);
     const i = list.indexOf(cur), n = list[i + dir] || (dir > 0 && cur.state !== tab ? list.find((m) => m !== cur) : null);
     if (n) open(n); else { close(); toast("That's all of them."); }
@@ -340,6 +354,18 @@
   V.addEventListener("play", playIcon); V.addEventListener("pause", playIcon);
   V.addEventListener("timeupdate", () => { if (cur && !V.seeking && (V.currentTime >= b || V.currentTime < a - 0.6)) V.currentTime = a; });
   V.addEventListener("error", () => { if (cur) toast("This browser can't play that video file. You can still make the clip.", 7000); });
+  // The same keys work on the wall: arrows pick a card, letters rate it.
+  document.addEventListener("keydown", (e) => {
+    if (!W || document.querySelector("dialog[open]") || e.ctrlKey || e.metaKey || e.altKey || e.target.matches("input,textarea,select,video") || !["new", "good", "bad"].includes(tab)) return;
+    const cards = [...$("wall").querySelectorAll(".card[data-k]")]; if (!cards.length) return;
+    const now = document.activeElement?.closest?.(".card[data-k]"), i = cards.indexOf(now), k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    if (k === "ArrowRight" || k === "ArrowLeft") { e.preventDefault(); const c = cards[i < 0 ? 0 : Math.max(0, Math.min(cards.length - 1, i + (k === "ArrowRight" ? 1 : -1)))]; c.querySelector(".shot").focus(); c.scrollIntoView({ block: "nearest" }); return; }
+    const b = now && { g: "good", b: "bad", m: "make", u: "undo" }[k]; if (!b) return;
+    const btn = now.querySelector(`[data-do="${b}"]`); if (!btn) return;
+    e.preventDefault(); btn.click();
+    if (b === "bad") setTimeout(() => [...document.querySelectorAll(".card")].find((c) => c.dataset.k === now.dataset.k)?.querySelector(".chips button")?.focus(), 150);
+    else setTimeout(() => $("wall").querySelectorAll(".card[data-k] .shot")[Math.min(i, cards.length - 2)]?.focus(), 420);
+  });
   document.addEventListener("keydown", (e) => {
     if (!D.open || e.ctrlKey || e.metaKey || e.altKey || e.target.matches("input")) return;
     const f = { g: pGood, b: pBad, m: pMake, ArrowRight: () => next(1), ArrowLeft: () => next(-1), " ": () => $("pPlay").click() }[e.key.length === 1 ? e.key.toLowerCase() : e.key];
@@ -743,7 +769,7 @@
   let ES;
   function listen() {
     ES?.close(); ES = new EventSource("/api/events");
-    const on = (ok) => { $("live").classList.toggle("on", ok); $("live").textContent = ok ? "Running on this computer" : "Lost connection"; };
+    const on = (ok) => { $("live").classList.toggle("on", ok); $("live").textContent = ok ? "Running" : "Lost connection"; };
     ES.addEventListener("hello", () => { on(true); soon(); });
     ES.onerror = () => on(false);
     ES.addEventListener("job", (e) => {
@@ -760,10 +786,13 @@
       if (d.status === "done" && d.kind === "import_render") toast("Clip finished. It's under Finished.");
       soon();
     });
-    for (const k of ["vod", "clip", "watch", "posting", "lagged"]) ES.addEventListener(k, soon);
+    for (const k of ["vod", "clip", "watch", "posting", "calm", "lagged"]) ES.addEventListener(k, soon);
     // Came back from signing in: show the accounts right away.
     ES.addEventListener("posting", guard(async (e) => { if (JSON.parse(e.data).data?.status === "connected" && S.open) { await openServices(); if (O.open) drawWhere(picked().map((x) => x.id)); } }));
   }
+  // For extras.js
+  window.cutloop = { $, api, toast, esc, guard, load, time, plural, store, open, make, state: () => W, busy: () => live.size, change: () => {} };
+
   async function start() {
     const st = await fetch("/api/auth/status").then((r) => r.json()).catch(() => null);
     if (!st) { toast("CutLoop isn't answering. Is it still running?", 10000); return; }

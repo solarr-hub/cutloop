@@ -76,7 +76,7 @@ pub fn gpus() -> Vec<Value> {
     v
 }
 
-fn disk_for(path: &Path) -> Value {
+pub fn disk_for(path: &Path) -> Value {
     let disks = Disks::new_with_refreshed_list();
     let best = disks
         .list()

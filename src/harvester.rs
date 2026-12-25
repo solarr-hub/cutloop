@@ -746,7 +746,8 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
     let mut transcript_note = Value::Null;
     if use_transcript && has_audio && captions::stt_configured() {
         ctx.progress(76.0, "Transcribing VOD for hook phrases...");
-        match captions::transcribe(&src).await {
+        let c2 = ctx.clone();
+        match captions::transcribe_with(&src, move |f| c2.progress(76.0 + 16.0 * f, &format!("Listening to the words, {:.0}% done", f * 100.0))).await {
             Ok(t) => {
                 transcript_note = json!({"engine": t.engine, "words": t.words.len()});
                 words = t.words;
@@ -813,6 +814,16 @@ pub fn delete_vod(vod_id: &str) -> Result<(), String> {
         std::fs::remove_file(&media).map_err(|e| format!("Could not delete the video file: {e}"))?;
     }
     let _ = std::fs::remove_file(scan_path(&vod));
+    // What was heard, and any half-finished listening.
+    let heard = media.file_name().map(|n| format!(".{}.", n.to_string_lossy())).unwrap_or_default();
+    if media.parent() == Some(dir.as_path()) && heard.len() > 2 {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with(&heard) && (n.ends_with(".transcript.json") || n.ends_with(".part.json")) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(dir.join("frames").join(&vod.id));
     db::delete_vod(vod_id)
 }

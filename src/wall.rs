@@ -166,10 +166,11 @@ fn wall_state(ch: &str) -> Value {
         "moments": moments,
         "clips": clips.iter().filter(|c| c.status != "trashed").map(|c| json!({
             "id": c.id, "title": c.title, "status": c.status, "version": c.version, "url": format!("/media/{}?ver={}", c.id, c.version),
-            "thumb": format!("/media/{}/thumb?ver={}", c.id, c.version), "duration": c.probes["video"]["duration_sec"], "ready": !c.export_path.is_empty(), "voice": if c.plan["voice_line"].is_object() { json!({"text": c.plan["voice_line"]["text"], "at": c.plan["voice_line"]["at_sec"], "provider": c.plan["voice_line"]["provider"], "voice": c.plan["voice_line"]["voice"]}) } else { Value::Null }, "opener": c.plan["opener"]["text"], "updated_at": c.updated_at,
+            "thumb": format!("/media/{}/thumb?ver={}", c.id, c.version), "duration": c.probes["video"]["duration_sec"], "ready": !c.export_path.is_empty(), "voice": if c.plan["voice_line"].is_object() { json!({"text": c.plan["voice_line"]["text"], "at": c.plan["voice_line"]["at_sec"], "provider": c.plan["voice_line"]["provider"], "voice": c.plan["voice_line"]["voice"]}) } else { Value::Null }, "opener": c.plan["opener"]["text"], "shape": c.plan["composition"]["mode"], "extras": crate::extras::Extras::of(&c.plan["extras"]), "updated_at": c.updated_at,
         })).collect::<Vec<_>>(),
         "taste": taste_view(ch),
         "watch": {"enabled": prof["autopilot"]["enabled"].as_bool().unwrap_or(false), "every_hours": prof["autopilot"]["check_every_hours"].as_u64().unwrap_or(6), "creators": watch},
+        "calm": crate::calm::status(),
         "jobs": jobs,
         "reasons": taste::REASONS.iter().map(|(id, l)| json!({"id": id, "label": l})).collect::<Vec<_>>(),
         "tools": {"links": installer::find_tool("yt-dlp").is_some(), "video": installer::find_tool("ffmpeg").is_some(), "words": captions::stt_configured()},
@@ -288,6 +289,9 @@ struct MakeReq {
     from: Option<(f64, f64)>,
     #[serde(default)]
     layout: String,
+    /// The camera box, when the person drew or moved it.
+    #[serde(default)]
+    cam: Option<crate::facecam::Area>,
     #[serde(default)]
     title: String,
 }
@@ -302,7 +306,7 @@ async fn api_make(Json(b): Json<MakeReq>) -> Response {
         return fail(StatusCode::BAD_REQUEST, "A clip has to be between 1 second and 10 minutes long.");
     }
     let layout = match b.layout.as_str() {
-        l @ ("split_facecam" | "full_facecam" | "full_action") => l.to_string(),
+        l if crate::facecam::SHAPES.contains(&l) => l.to_string(),
         _ => "full_action".to_string(),
     };
     let (s0, e0) = b.from.unwrap_or((b.start, b.end));
@@ -316,11 +320,14 @@ async fn api_make(Json(b): Json<MakeReq>) -> Response {
     } else {
         b.title.trim().chars().take(100).collect()
     };
+    if let Some(a) = &b.cam {
+        crate::facecam::remember(&vod, a);
+    }
     let clip_id = learning::new_clip_id(&vod.channel_slug);
     let why = judged.map(|j| j.text).unwrap_or_default();
     let payload = json!({
         "clip_id": clip_id, "channel_slug": vod.channel_slug, "title": title, "pipeline": "vod_clip", "layout_mode": layout, "source_path": vod.source_path,
-        "cuts": [{"start": b.start, "end": end, "speed": 1.0}], "eyes": false,
+        "cuts": [{"start": b.start, "end": end, "speed": 1.0}], "eyes": false, "cam": b.cam,
         "vod": {"vod_id": vod.id, "start": s0, "end": e0, "said": why},
     });
     match jobs::enqueue("import_render", &vod.channel_slug, &clip_id, payload).await {

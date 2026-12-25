@@ -69,6 +69,19 @@ pub fn absolute(p: &Path) -> PathBuf {
 /// console child (ffmpeg, ffprobe, nvidia-smi, yt-dlp, ollama…) would otherwise flash a black window.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Video work gives way to whatever the person is doing. Their game comes first.
+#[cfg(windows)]
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+
+#[cfg(unix)]
+fn step_back() -> std::io::Result<()> {
+    unsafe extern "C" {
+        fn nice(by: i32) -> i32;
+    }
+    // SAFETY: `nice` only changes this new process's own priority.
+    unsafe { nice(5) };
+    Ok(())
+}
 
 /// A `std::process::Command` that never pops up a console window on Windows.
 pub fn cmd(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
@@ -77,7 +90,13 @@ pub fn cmd(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        c.creation_flags(CREATE_NO_WINDOW);
+        c.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: the hook makes one system call and touches no memory.
+        unsafe { c.pre_exec(step_back) };
     }
     c
 }
@@ -87,7 +106,12 @@ pub fn tokio_cmd(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Comman
     #[allow(unused_mut)]
     let mut c = tokio::process::Command::new(program);
     #[cfg(windows)]
-    c.creation_flags(CREATE_NO_WINDOW);
+    c.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    #[cfg(unix)]
+    // SAFETY: the hook makes one system call and touches no memory.
+    unsafe {
+        c.pre_exec(step_back)
+    };
     c
 }
 

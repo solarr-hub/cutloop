@@ -149,6 +149,16 @@ fn main() {
             }
             return;
         }
+        Some("face") => {
+            match rt.block_on(cutloop::facecam::command(&args[2..])) {
+                Ok(s) => println!("{s}"),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         Some("check-update") => {
             rt.block_on(async {
                 let st = updater::check_for_updates().await;
@@ -267,7 +277,8 @@ Run `cutloop setup --yes` to install everything missing (add --with-remote for c
                 }
                 tracing::info!(node = %cutloop::config::node_id(), workers = s.max_concurrent_workers, "CutLoop headless worker node starting");
                 if s.queue_backend == "redis" {
-                    jobs::start_workers();
+                    cutloop::calm::watch();
+            jobs::start_workers();
                 }
                 shutdown_signal().await;
                 tracing::info!("worker shutting down");
@@ -348,6 +359,7 @@ Run `cutloop setup --yes` to install everything missing (add --with-remote for c
     let server_args = args.clone();
     let server_handle = std::thread::spawn(move || {
         rt.block_on(async move {
+            cutloop::calm::watch();
             jobs::start_workers();
             tokio::spawn(cutloop::installer::autostart_ollama_if_configured());
             updater::spawn_background_watcher();

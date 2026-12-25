@@ -113,25 +113,8 @@ fn captions_block(channel_profile: &Value) -> Value {
     if c["words_per_chunk"].is_null() && c["one_word_bounce"].as_bool().unwrap_or(false) {
         style.words_per_chunk = 1;
     }
-    json!({
-        "enabled": c["enabled"].as_bool().unwrap_or(true),
-        "style": style.mode,
-        "font": style.font,
-        "font_size": style.font_size,
-        "color": style.color,
-        "highlight_color": style.highlight_color,
-        "outline_color": style.outline_color,
-        "outline": style.outline,
-        "shadow": style.shadow,
-        "words_per_chunk": style.words_per_chunk,
-        "safe_y_px": style.safe_y_px,
-        "uppercase": style.uppercase,
-        "censor": style.censor,
-        "censor_mode": style.censor_mode,
-        "censor_level": style.censor_level,
-        "profanity_extra": style.profanity_extra,
-        "profanity_allow": style.profanity_allow
-    })
+    style.enabled = c["enabled"].as_bool().unwrap_or(true);
+    serde_json::to_value(&style).unwrap_or_default()
 }
 
 pub fn default_plan(pipeline: &str, channel_profile: &Value, source_path: &str, title: &str, layout_mode: &str) -> Value {
@@ -169,6 +152,8 @@ pub fn default_plan(pipeline: &str, channel_profile: &Value, source_path: &str, 
             "sfx": sfx,
             "captions": captions,
             "silence_trim": {"enabled": true, "min_silence_sec": min_sil, "keep_pad_sec": 0.08, "noise_db": -35.0},
+            "words": {"spell": if channel_profile["spelling"].is_object() { channel_profile["spelling"].clone() } else { json!({}) }},
+            "extras": crate::extras::Extras::of(&channel_profile["extras"]),
             "cuts": [{"start": 0.0, "end": 15.0, "speed": 1.0}]
         })
     }
@@ -246,6 +231,8 @@ pub struct SfxSpec {
 /// Where and how the pure argument builders write their output.
 pub struct OutputSpec<'a> {
     pub ass_file: Option<&'a str>,
+    /// Seconds to zoom in at, on the finished clip.
+    pub zooms: &'a [f64],
     pub encoder: &'a [String],
     pub out: &'a str,
 }
@@ -395,6 +382,18 @@ fn layout_filter(i: usize, j: usize, cut: &Value, comp: &Value) -> Vec<String> {
             format!("[vb{i}_{j}]crop=min({gw}\\,iw):min({gh}\\,ih):min({gx}\\,iw-16):min({gy}\\,ih-16),scale=1080:{bot_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{bot_h}[bot{i}_{j}]"),
             format!("[top{i}_{j}][bot{i}_{j}]vstack=inputs=2,fps=60,setsar=1[{dst}]"),
         ]
+    } else if mode == "fit" {
+        // The whole picture (or one part of it) on a soft, darker copy of itself.
+        let part = if cut["fit_crop"].is_object() { &cut["fit_crop"] } else { &comp["fit_crop"] };
+        let g = |k: &str| part[k].as_f64().map(|v| v.round() as i64).unwrap_or(0).max(0);
+        let crop = if part.is_object() && g("w") >= 16 && g("h") >= 16 { format!("crop=min({}\\,iw):min({}\\,ih):min({}\\,iw-16):min({}\\,ih-16),", g("w"), g("h"), g("x"), g("y")) } else { String::new() };
+        vec![
+            format!("[{src}]{crop}split=2[fb{i}_{j}][ff{i}_{j}]"),
+            // Blurring a tiny copy and blowing it up looks the same and costs almost nothing.
+            format!("[fb{i}_{j}]scale=108:192:force_original_aspect_ratio=increase,crop=108:192,boxblur=5:2,scale=1080:1920:flags=bicubic,eq=brightness=-0.10:saturation=0.9[bg{i}_{j}]"),
+            format!("[ff{i}_{j}]scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos[fg{i}_{j}]"),
+            format!("[bg{i}_{j}][fg{i}_{j}]overlay=(W-w)/2:(H-h)/2,fps=60,setsar=1[{dst}]"),
+        ]
     } else if mode == "full_facecam" {
         let fx = cut["focus_x"].as_f64().or_else(|| comp["focus_x"].as_f64()).unwrap_or(0.5).clamp(0.0, 1.0);
         vec![format!("[{src}]scale=-2:1920:flags=lanczos,crop=1080:1920:max(0\\,min(iw-1080\\,(iw-1080)*{fx:.3})):0,fps=60,setsar=1[{dst}]")]
@@ -430,7 +429,9 @@ pub fn build_vod_args(plan: &Value, src: &str, has_audio: bool, cuts: &[CutSpec]
             v_segs.push(format!("[vseg{i}_{j}]"));
             if has_audio {
                 let ain = if m > 1 { format!("as{i}_{j}") } else { format!("{i}:a") };
-                fc.push(format!("[{ain}]atrim=start={ps:.3}:end={pe:.3},asetpts=PTS-STARTPTS,atempo={spd:.3}[aseg{i}_{j}]"));
+                // A hair of fade on every join, or each cut clicks.
+                let soft = if m > 1 && pe - ps > 0.05 { format!("afade=t=in:d=0.008,afade=t=out:st={:.3}:d=0.008,", pe - ps - 0.008) } else { String::new() };
+                fc.push(format!("[{ain}]atrim=start={ps:.3}:end={pe:.3},asetpts=PTS-STARTPTS,{soft}atempo={spd:.3}[aseg{i}_{j}]"));
                 a_segs.push(format!("[aseg{i}_{j}]"));
             }
             total += (pe - ps) / spd;
@@ -439,9 +440,12 @@ pub fn build_vod_args(plan: &Value, src: &str, has_audio: bool, cuts: &[CutSpec]
 
     let n = v_segs.len();
     fc.push(format!("{}concat=n={n}:v=1:a=0[vcat]", v_segs.join("")));
-    match ass_file {
-        Some(f) => fc.push(format!("[vcat]ass={f},format=yuv420p[vout]")),
-        None => fc.push("[vcat]format=yuv420p[vout]".into()),
+    let bar = plan["extras"]["bar"].as_bool().unwrap_or(false);
+    let zoom = crate::extras::zoom_filter(output.zooms);
+    let steps: Vec<String> = [(!zoom.is_empty()).then_some(zoom), ass_file.map(|f| format!("ass={f}")), Some("format=yuv420p".into())].into_iter().flatten().collect();
+    fc.push(format!("[vcat]{}[{}]", steps.join(","), if bar { "vbar" } else { "vout" }));
+    if bar {
+        fc.extend(crate::extras::bar_filters("vbar", "vout", total, &CaptionStyle::from_value(&plan["captions"])));
     }
     if has_audio {
         fc.push(format!(
@@ -736,14 +740,16 @@ async fn prepare_captions(plan: &Value, media: &Path, segments: &[Segment], out_
         return (None, Vec::new(), Vec::new(), json!({"enabled": wants, "skipped": "No speech-to-text backend configured (set STT_BASE_URL or WHISPER_CPP_MODEL)"}));
     }
     ctx.step("Transcribing speech (word-level timestamps)...");
-    match captions::transcribe(media).await {
+    let from = segments.iter().map(|s| s.src_start).fold(f64::MAX, f64::min);
+    let to = segments.iter().map(|s| s.src_end).fold(0.0, f64::max);
+    match captions::transcribe_part(media, from.min(to), to).await {
         Ok(t) => {
-            let words = captions::map_words_to_timeline(&t.words, segments);
+            let words = captions::map_words_to_timeline(&crate::script::Edits::of(plan).respell(&t.words), segments);
             let intervals = captions::censor_intervals(&words, &style);
             let mut ass_path = None;
             if wants && !words.is_empty() {
                 let p = out_mp4.with_extension("ass");
-                if std::fs::write(&p, captions::build_ass(&words, &style)).is_ok() {
+                if std::fs::write(&p, crate::looks::with_own_font(captions::build_ass(&words, &style), &style.font)).is_ok() {
                     ass_path = Some(p);
                 }
             }
@@ -780,6 +786,13 @@ fn add_opener(plan: &Value, ass: Option<PathBuf>, out_mp4: &Path) -> Option<Path
             ass
         }
     }
+}
+
+fn add_name(plan: &Value, name: &str, total: f64, ass: Option<PathBuf>, out_mp4: &Path) -> Option<PathBuf> {
+    let style = CaptionStyle::from_value(&plan["captions"]);
+    let base = ass.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| captions::build_ass(&[], &style));
+    let path = ass.clone().unwrap_or_else(|| out_mp4.with_extension("ass"));
+    std::fs::write(&path, crate::extras::with_name(&base, name, &plan["composition"], total, &style)).ok().map(|()| path).or(ass)
 }
 
 fn post_from_plan(plan: &Value, censor: Vec<(f64, f64)>, sfx: Vec<SfxSpec>) -> AudioPost {
@@ -824,6 +837,7 @@ async fn render_vod_clip(plan: &Value, out_mp4: &Path, ctx: &JobCtx) -> Result<R
     let pad = num(&trim["keep_pad_sec"], 0.08).clamp(0.0, 0.5);
     let noise = num(&trim["noise_db"], -35.0).clamp(-80.0, -10.0);
 
+    let crossed = crate::script::Edits::of(plan).cut;
     ctx.step("Planning cuts & silence trim...");
     let mut cuts: Vec<CutSpec> = Vec::new();
     for cut in raw_cuts {
@@ -844,6 +858,10 @@ async fn render_vod_clip(plan: &Value, out_mp4: &Path, ctx: &JobCtx) -> Result<R
         } else {
             vec![(0.0, len)]
         };
+        let pieces = crate::script::without(pieces, &crossed.iter().map(|(a, b)| (a - start, b - start)).collect::<Vec<_>>());
+        if pieces.is_empty() {
+            continue;
+        }
         cuts.push(CutSpec { start, end, speed, cut, pieces });
     }
     if cuts.is_empty() {
@@ -854,6 +872,9 @@ async fn render_vod_clip(plan: &Value, out_mp4: &Path, ctx: &JobCtx) -> Result<R
 
     let (ass, censor, words, cap_info) = prepare_captions(plan, &src, &segments, out_mp4, ctx).await;
     let ass = add_opener(plan, ass, out_mp4);
+    let extras = crate::extras::Extras::of(&plan["extras"]);
+    let ass = if extras.name.is_empty() { ass } else { add_name(plan, &extras.name, total, ass, out_mp4) };
+    let zooms = if extras.zoom && has_audio { crate::extras::big_moments(&src, &segments).await } else { Vec::new() };
     let mut cut_starts = Vec::new();
     let mut acc = 0.0;
     for c in &cuts {
@@ -864,7 +885,7 @@ async fn render_vod_clip(plan: &Value, out_mp4: &Path, ctx: &JobCtx) -> Result<R
     let post = post_from_plan(plan, censor, sfx_from_plan(plan, &cut_starts));
 
     let ass_name = ass.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
-    let args = build_vod_args(plan, &src.to_string_lossy(), has_audio, &cuts, &post, &OutputSpec { ass_file: ass_name.as_deref(), encoder: &BEST_ENCODER, out: &out_mp4.to_string_lossy() });
+    let args = build_vod_args(plan, &src.to_string_lossy(), has_audio, &cuts, &post, &OutputSpec { ass_file: ass_name.as_deref(), zooms: &zooms, encoder: &BEST_ENCODER, out: &out_mp4.to_string_lossy() });
     let cwd = ass.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
     ctx.step(&format!("Rendering {:.1}s vertical clip with {} ...", total, encoder_name()));
     if let Err(first_err) = run_ffmpeg(&args, cwd.as_deref(), total, ctx, 15.0, 85.0, "Rendering").await {
@@ -872,7 +893,7 @@ async fn render_vod_clip(plan: &Value, out_mp4: &Path, ctx: &JobCtx) -> Result<R
             tracing::warn!(encoder = %encoder_name(), error = %first_err, "hardware encoder failed (session limit or legacy GPU) — falling back cleanly to libx264");
             ctx.step("Hardware encoder failed — falling back to CPU libx264...");
             let x264: Vec<String> = vec!["-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), "20".into()];
-            let fb_args = build_vod_args(plan, &src.to_string_lossy(), has_audio, &cuts, &post, &OutputSpec { ass_file: ass_name.as_deref(), encoder: &x264, out: &out_mp4.to_string_lossy() });
+            let fb_args = build_vod_args(plan, &src.to_string_lossy(), has_audio, &cuts, &post, &OutputSpec { ass_file: ass_name.as_deref(), zooms: &zooms, encoder: &x264, out: &out_mp4.to_string_lossy() });
             run_ffmpeg(&fb_args, cwd.as_deref(), total, ctx, 15.0, 85.0, "Rendering (CPU fallback)").await?;
         } else {
             return Err(first_err);
@@ -976,7 +997,7 @@ async fn render_faceless(plan: &Value, out_mp4: &Path, ctx: &JobCtx) -> Result<R
     let post = post_from_plan(plan, censor, sfx_from_plan(plan, &[0.0]));
     let ass_name = ass.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
     let vo_str = vo.as_ref().map(|(p, _)| p.to_string_lossy().to_string());
-    let args = build_faceless_args(plan, &beats, vo_str.as_deref(), &post, &OutputSpec { ass_file: ass_name.as_deref(), encoder: &BEST_ENCODER, out: &out_mp4.to_string_lossy() });
+    let args = build_faceless_args(plan, &beats, vo_str.as_deref(), &post, &OutputSpec { ass_file: ass_name.as_deref(), zooms: &[], encoder: &BEST_ENCODER, out: &out_mp4.to_string_lossy() });
     let cwd = ass.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
     ctx.step(&format!("Rendering {total:.1}s faceless explainer..."));
     run_ffmpeg(&args, cwd.as_deref(), total, ctx, 15.0, 85.0, "Rendering").await?;
@@ -1018,7 +1039,7 @@ mod tests {
     fn vod_args_seek_per_cut_and_split_pieces() {
         let plan = json!({"composition": {"mode": "split_facecam"}});
         let cuts = vec![cut(100.0, 110.0, vec![(0.0, 4.0), (5.0, 10.0)]), cut(200.0, 205.0, vec![(0.0, 5.0)])];
-        let args = build_vod_args(&plan, "/src.mp4", true, &cuts, &post(), &OutputSpec { ass_file: Some("cap.ass"), encoder: &["-c:v".into(), "libx264".into()], out: "/out.mp4" });
+        let args = build_vod_args(&plan, "/src.mp4", true, &cuts, &post(), &OutputSpec { ass_file: Some("cap.ass"), zooms: &[], encoder: &["-c:v".into(), "libx264".into()], out: "/out.mp4" });
         let joined = args.join(" ");
         assert!(joined.contains("-ss 100.000 -t 10.000 -i /src.mp4"));
         assert!(joined.contains("-ss 200.000 -t 5.000 -i /src.mp4"));
@@ -1043,7 +1064,7 @@ mod tests {
             sfx: vec![SfxSpec { path: "/hit.wav".into(), at_sec: 0.0, gain_db: 4.0 }],
             ..post()
         };
-        let args = build_vod_args(&plan, "/src.mp4", true, &cuts, &p, &OutputSpec { ass_file: None, encoder: &[], out: "/out.mp4" });
+        let args = build_vod_args(&plan, "/src.mp4", true, &cuts, &p, &OutputSpec { ass_file: None, zooms: &[], encoder: &[], out: "/out.mp4" });
         let joined = args.join(" ");
         assert!(joined.contains("-stream_loop -1 -i /bgm.mp3"));
         assert!(joined.contains("-i /hit.wav"));
@@ -1060,7 +1081,7 @@ mod tests {
         let plan = json!({});
         let cuts = vec![cut(0.0, 3.0, vec![(0.0, 3.0)])];
         let p = AudioPost { censor: vec![(1.0, 2.0)], ..post() };
-        let args = build_vod_args(&plan, "/s.mp4", false, &cuts, &p, &OutputSpec { ass_file: None, encoder: &[], out: "/o.mp4" });
+        let args = build_vod_args(&plan, "/s.mp4", false, &cuts, &p, &OutputSpec { ass_file: None, zooms: &[], encoder: &[], out: "/o.mp4" });
         let fc = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
         assert!(fc.contains("anullsrc=r=48000:cl=stereo,atrim=0:3.000"));
         assert!(!fc.contains("sine="));
@@ -1070,7 +1091,7 @@ mod tests {
     #[test]
     fn faceless_args_loop_images_and_mix_voiceover() {
         let beats = vec![(2.0, Some("/a.png".to_string()), "#000".to_string()), (3.0, None, "#112233".to_string())];
-        let args = build_faceless_args(&json!({}), &beats, Some("/vo.wav"), &post(), &OutputSpec { ass_file: None, encoder: &[], out: "/o.mp4" });
+        let args = build_faceless_args(&json!({}), &beats, Some("/vo.wav"), &post(), &OutputSpec { ass_file: None, zooms: &[], encoder: &[], out: "/o.mp4" });
         let joined = args.join(" ");
         assert!(joined.contains("-loop 1 -t 2.000 -i /a.png"));
         assert!(joined.contains("-i /vo.wav"));

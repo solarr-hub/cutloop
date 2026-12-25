@@ -94,6 +94,15 @@ pub fn media_duration(path: &Path) -> f64 {
     duration_from_meta(&ffprobe_json(path))
 }
 
+/// Width and height as shown, with a phone video's rotation applied.
+pub fn picture_size(path: &Path) -> Option<(f64, f64)> {
+    let meta = ffprobe_json(path);
+    let v = meta["streams"].as_array()?.iter().find(|s| s["codec_type"] == "video")?;
+    let (w, h) = (v["width"].as_f64()?, v["height"].as_f64()?);
+    let turned = v["side_data_list"].as_array().into_iter().flatten().filter_map(|d| d["rotation"].as_f64()).any(|r| (r.abs() - 90.0).abs() < 1.0 || (r.abs() - 270.0).abs() < 1.0);
+    (w > 0.0 && h > 0.0).then_some(if turned { (h, w) } else { (w, h) })
+}
+
 pub fn has_audio_stream(path: &Path) -> bool {
     ffprobe_json(path)["streams"]
         .as_array()

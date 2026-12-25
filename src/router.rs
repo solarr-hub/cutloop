@@ -321,6 +321,8 @@ async fn ollama_native_chat(messages: &Value, ep: &Endpoint, temperature: f32, j
         "stream": false,
         // Structured JSON tasks: skip long hidden "thinking" so replies are fast and never truncated.
         "think": false,
+        // Give the graphics memory back soon after the last question instead of holding it for five minutes.
+        "keep_alive": "45s",
         "options": {"temperature": temperature, "num_ctx": num_ctx, "num_predict": max_toks.min(num_ctx / 2)}
     });
     if json_mode {

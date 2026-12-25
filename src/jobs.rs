@@ -275,6 +275,10 @@ pub async fn execute(job: JobRecord) {
 }
 
 async fn run_permitted(sem: Arc<Semaphore>, job: JobRecord) {
+    // Installing something was asked for just now, and posting has a time to keep.
+    if !matches!(job.kind.as_str(), "install_deps" | "publish_package") {
+        crate::calm::wait().await;
+    }
     let Ok(permit) = sem.acquire_owned().await else { return };
     tokio::spawn(async move {
         execute(job).await;
