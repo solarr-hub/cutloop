@@ -1,10 +1,10 @@
 //! VOD Harvester & auto-highlight moment finder.
 //!
 //! Ingests a YouTube / Twitch VOD (via `yt-dlp`, when installed) or an uploaded long-form MP4,
-//! then fuses five signals into a per-second "moment score":
-//! YouTube Most-Replayed heatmap peaks, audio loudness spikes (vs. a rolling median),
-//! live-chat hype, transcript hook phrases, and scene-change bursts. Peak-anchored windows are
-//! ranked, re-ranked by the channel's learned taste (`taste.rs`), trimmed to whole thoughts
+//! then fuses its signals into a per-second "moment score": clips viewers already made
+//! (`crowd.rs`), YouTube Most-Replayed heatmap peaks, stretches livelier than what's around them,
+//! live-chat hype, and scene-change bursts. Peak-anchored windows are ranked, given a second
+//! opinion by an AI that reads what was said (`judge.rs`), re-ranked by the channel's learned taste (`taste.rs`), trimmed to whole thoughts
 //! (`story.rs`), de-duplicated with non-maximum suppression, and offered on the clip wall.
 
 use crate::captions::{self, Word};
@@ -77,12 +77,18 @@ pub struct Signals {
     /// Live-chat excitement above normal, 0..1 (empty when the stream has no chat replay).
     #[serde(default)]
     pub chat: Vec<f64>,
+    /// Moments viewers clipped themselves (empty when nobody did, or nobody could).
+    #[serde(default)]
+    pub crowd: Vec<crate::crowd::Moment>,
+    /// What the AI thought of the likeliest moments, from the words alone.
+    #[serde(default)]
+    pub marks: Vec<crate::judge::Mark>,
 }
 
 impl Signals {
     pub fn new(duration: f64) -> Self {
         let n = duration.ceil().max(1.0) as usize;
-        Signals { duration, loudness_db: vec![-90.0; n], heatmap: vec![0.0; n], hooks: vec![0.0; n], scenes: vec![0.0; n], chat: Vec::new() }
+        Signals { duration, loudness_db: vec![-90.0; n], heatmap: vec![0.0; n], hooks: vec![0.0; n], scenes: vec![0.0; n], chat: Vec::new(), crowd: Vec::new(), marks: Vec::new() }
     }
     fn len(&self) -> usize {
         self.loudness_db.len()
@@ -183,28 +189,57 @@ pub fn loudness_spikes(db: &[f64]) -> Vec<f64> {
     db.iter().zip(medians).map(|(d, m)| if *d <= -80.0 { 0.0 } else { (d - m).max(0.0) }).collect()
 }
 
+/// How lively each part is next to the ten minutes on either side of it, 0..1.
+///
+/// Measured on real streams against the clips viewers made: one loud second (a dropped mic, a
+/// game explosion) says next to nothing, while a stretch that stays louder than usual means people
+/// are laughing, arguing or losing it.
+pub fn liveliness(db: &[f64]) -> Vec<f64> {
+    const AROUND: usize = 600;
+    let x: Vec<f64> = db.iter().map(|d| d.max(-60.0)).collect();
+    let mean = moving_avg(&x, AROUND);
+    let sq = moving_avg(&x.iter().map(|v| v * v).collect::<Vec<_>>(), AROUND);
+    // Silence is not lively, and neither is a recording where nothing ever changes.
+    let z: Vec<f64> = (0..x.len()).map(|i| (x[i] - mean[i]) / (sq[i] - mean[i] * mean[i]).max(0.0).sqrt().max(1.5)).collect();
+    // Mostly the stretch, and a little of the few seconds around each point, to find its middle.
+    let (wide, near) = (moving_avg(&z, 10), moving_avg(&z, 2));
+    let mut s: Vec<f64> = wide.iter().zip(near).map(|(w, n)| 0.85 * w + 0.15 * n).collect();
+    // Long streams open with a waiting screen and its music.
+    if s.len() > 1800 {
+        s[..120].iter_mut().for_each(|v| *v *= 0.4);
+    }
+    let top = s.iter().cloned().fold(0.0, f64::max).max(1e-9);
+    s.iter().map(|v| (v / top).max(0.0)).collect()
+}
+
 /// Fused, smoothed per-second moment score in 0..1.
 pub fn score_timeline(s: &Signals) -> Vec<f64> {
     let n = s.len();
     if n == 0 {
         return Vec::new();
     }
-    let loud = normalize(&loudness_spikes(&s.loudness_db));
+    let loud = liveliness(&s.loudness_db);
     let heat_avail = s.heatmap.iter().any(|v| *v > 0.0);
-    let hook_avail = s.hooks.iter().any(|v| *v > 0.0);
     let scene_avail = s.scenes.iter().any(|v| *v > 0.0);
-    let hooks = normalize(&moving_avg(&s.hooks, 2));
     let scenes = normalize(&moving_avg(&s.scenes, 3));
     let chat_avail = s.chat.iter().any(|v| *v > 0.0);
-    let (mut wh, mut wl, mut wk, mut ws) = (if heat_avail { 0.40 } else { 0.0 }, 0.30, if hook_avail { 0.20 } else { 0.0 }, if scene_avail { 0.10 } else { 0.0 });
+    // Phrases like "oh my god" are not in here: on real streams they made the picks worse, because
+    // streamers say them all day. They still count for taste.
+    let (mut wh, mut wl, mut ws) = (if heat_avail { 0.40 } else { 0.0 }, 0.30, if scene_avail { 0.10 } else { 0.0 });
     let mut wc = if chat_avail { 0.40 } else { 0.0 };
-    let total = wh + wl + wk + ws + wc;
+    let total = wh + wl + ws + wc;
     wc /= total;
     wh /= total;
     wl /= total;
-    wk /= total;
     ws /= total;
-    let raw: Vec<f64> = (0..n).map(|i| wh * s.heatmap[i] + wl * loud[i] + wk * hooks[i] + ws * scenes[i] + wc * s.chat.get(i).copied().unwrap_or(0.0)).collect();
+    let mut raw: Vec<f64> = (0..n).map(|i| wh * s.heatmap[i] + wl * loud[i] + ws * scenes[i] + wc * s.chat.get(i).copied().unwrap_or(0.0)).collect();
+    // What viewers clipped stands above everything measured.
+    let best = s.crowd.iter().map(|m| m.strength()).fold(0.0, f64::max);
+    for m in &s.crowd {
+        for x in raw.iter_mut().take(m.end.ceil() as usize).skip(m.start.max(0.0) as usize) {
+            *x = x.max(0.5 + 0.5 * m.strength() / best) * 1.2;
+        }
+    }
     moving_avg(&raw, 2)
 }
 
@@ -287,6 +322,11 @@ pub fn propose_windows(scores: &[f64], duration: f64, opts: WindowOpts) -> Vec<(
     picked
 }
 
+/// The viewer-clipped moment this window shows, if most of either is inside the other.
+fn clipped(s: &Signals, start: f64, end: f64) -> Option<&crate::crowd::Moment> {
+    s.crowd.iter().find(|m| overlap((start, end), (m.start, m.end)) > 0.5 * (m.end - m.start).min(end - start))
+}
+
 /// Explain why a window was chosen (for the Studio UI).
 pub fn reasons_for(s: &Signals, start: f64, end: f64, words: &[Word]) -> Vec<String> {
     let (si, ei) = (start as usize, (end.ceil() as usize).min(s.len()));
@@ -294,23 +334,19 @@ pub fn reasons_for(s: &Signals, start: f64, end: f64, words: &[Word]) -> Vec<Str
     if si >= ei {
         return r;
     }
+    if let Some(m) = clipped(s, start, end) {
+        r.push(m.why());
+        // Clips nobody named carry the stream's own long title.
+        if (3..=48).contains(&m.title.chars().count()) {
+            r.push(format!("They called it \u{201c}{}\u{201d}", m.title));
+        }
+    }
     let heat = s.heatmap[si..ei].iter().cloned().fold(0.0, f64::max);
     if heat >= 0.6 {
         r.push(format!("Viewers replayed this ({:.0}%)", heat * 100.0));
     }
     if s.chat.get(si..ei.min(s.chat.len())).is_some_and(|c| c.iter().cloned().fold(0.0, f64::max) >= 0.45) {
         r.push("Chat went wild".into());
-    }
-    // Only the ±30 s around the window can affect its rolling median.
-    let (la, lb) = (si.saturating_sub(65), (ei + 65).min(s.len()));
-    let spikes = loudness_spikes(&s.loudness_db[la..lb]);
-    let spike = spikes[si - la..ei - la].iter().cloned().fold(0.0, f64::max);
-    if spike >= 6.0 {
-        r.push(format!("Suddenly loud (+{spike:.0} dB)"));
-    }
-    let scenes: f64 = s.scenes[si..ei].iter().sum();
-    if scenes >= 4.0 {
-        r.push(format!("Lots of scene changes ({scenes:.0})"));
     }
     let lower: Vec<(f64, String)> = words.iter().filter(|w| w.start >= start && w.end <= end).map(|w| (w.start, w.text.to_lowercase())).collect();
     let joined = lower.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" ");
@@ -320,10 +356,21 @@ pub fn reasons_for(s: &Signals, start: f64, end: f64, words: &[Word]) -> Vec<Str
             break;
         }
     }
-    if r.is_empty() {
-        r.push("One of the liveliest parts".into());
+    if clipped(s, start, end).is_none() && heat < 0.6 {
+        // Nobody backed this one up, so say so.
+        r.push(if ai_liked(s, start, end) { "My guess: a lively stretch, and the AI liked what was said" } else { "My guess: a lively stretch" }.into());
     }
     r
+}
+
+/// The AI put this in the top third of what it read.
+fn ai_liked(s: &Signals, start: f64, end: f64) -> bool {
+    let Some(m) = mark_of(s, start, end) else { return false };
+    s.marks.len() >= 6 && s.marks.iter().filter(|o| o.mark > m).count() * 3 < s.marks.len()
+}
+
+fn mark_of(s: &Signals, start: f64, end: f64) -> Option<f64> {
+    s.marks.iter().find(|m| crate::taste::same_moment((m.start, m.end), (start, end))).map(|m| m.mark)
 }
 
 /// Measure one window for the taste model.
@@ -342,6 +389,7 @@ pub fn features_for(s: &Signals, spikes: &[f64], energy: f64, start: f64, end: f
         ("sustained", spikes[si..ei].iter().filter(|x| **x >= 4.0).count() as f64 / secs * 2.0),
         ("chat", max(&s.chat)),
         ("replay", max(&s.heatmap)),
+        ("viewers", clipped(s, start, end).map_or(0.0, |m| m.strength() / 6.0)),
         ("hooks", s.hooks[si..ei].iter().sum::<f64>() / 8.0),
         ("laughs", laughs / 3.0),
         ("talk", said.len() as f64 / secs / 4.0),
@@ -393,6 +441,11 @@ pub fn snap_to_pauses(s: &Signals, words: &[Word], lines: &[story::Line], start:
     if en - st < 0.7 * (end - start) { (start, end) } else { (st, en) }
 }
 
+/// This many moments clipped by viewers, and CutLoop stops adding guesses of its own.
+const ENOUGH_PICKS: usize = 6;
+/// The most a pick can score when nothing viewers did backs up any of them.
+const BEST_GUESS: f64 = 60.0;
+
 /// Build candidates from signals with no learned taste (pure; used by tests and benchmarks).
 pub fn build_candidates(s: &Signals, words: &[Word], opts: WindowOpts) -> (Vec<Candidate>, Vec<f64>) {
     build_candidates_with(s, words, opts, &TasteModel::default(), &[])
@@ -415,7 +468,25 @@ pub fn build_candidates_with(s: &Signals, words: &[Word], opts: WindowOpts, tast
     let wins = propose_windows(&scores, s.duration, pool);
     let max_score = wins.iter().map(|w| w.2).fold(0.0, f64::max).max(1e-9);
     // Drop filler windows that carry almost none of the best window's energy (always keep one).
-    let kept: Vec<_> = wins.iter().enumerate().filter(|(i, w)| *i == 0 || w.2 >= 0.12 * max_score).map(|(_, w)| *w).collect();
+    let mut kept: Vec<_> = wins.iter().enumerate().filter(|(i, w)| *i == 0 || w.2 >= 0.12 * max_score).map(|(_, w)| *w).collect();
+    if !s.crowd.is_empty() {
+        // Viewers already did the picking: start from exactly what they clipped, and let what was
+        // only measured fill in behind it.
+        kept.retain(|w| s.crowd.iter().all(|m| overlap((w.0, w.1), (m.start, m.end)) < 3.0));
+        kept.iter_mut().for_each(|w| w.2 *= 0.3);
+        let best = s.crowd.iter().map(|m| m.strength()).fold(0.0, f64::max);
+        for m in &s.crowd {
+            let (a, b) = (m.start.max(0.0), m.end.min(s.duration));
+            // A long clip keeps its end: that's where the thing happens, and people press the button after.
+            let a = a.max(b - opts.max_len);
+            // A very short one gets a little room, mostly before it, so it makes sense.
+            let short = (opts.min_len.min(15.0) - (b - a)).max(0.0);
+            let (a, b) = ((a - 0.65 * short).max(0.0), (b + 0.35 * short).min(s.duration));
+            if b - a >= 4.0 {
+                kept.push((a, b, max_score * (0.3 + 0.7 * m.strength() / best), a + 0.6 * (b - a)));
+            }
+        }
+    }
     let spikes = loudness_spikes(&s.loudness_db);
     let lines = story::lines(words);
     // Excitement leads and making sense on its own is a nudge, until "Needs context" taps raise it.
@@ -439,7 +510,7 @@ pub fn build_candidates_with(s: &Signals, words: &[Word], opts: WindowOpts, tast
             if let Some(x) = alone {
                 features.insert("clear".into(), (x * 1000.0).round() / 1000.0);
                 if x >= 0.8 {
-                    reasons.insert(1, "Makes sense on its own".into());
+                    reasons.push("Makes sense on its own".into());
                 }
             }
             Candidate {
@@ -459,28 +530,46 @@ pub fn build_candidates_with(s: &Signals, words: &[Word], opts: WindowOpts, tast
         .filter(|c| !avoid.iter().any(|r| crate::taste::same_moment(*r, (c.start, c.end))))
         .collect();
 
+    // The AI reorders what was only measured. What viewers picked is not up for debate.
+    let read: Vec<(usize, f64)> = cands.iter().enumerate().filter(|(_, c)| clipped(s, c.start, c.end).is_none()).filter_map(|(i, c)| Some((i, mark_of(s, c.start, c.end)?))).collect();
+    let scores_then: Vec<f64> = read.iter().map(|(i, _)| cands[*i].score).collect();
+    for ((i, _), new) in read.iter().zip(crate::judge::reorder(&scores_then, &read.iter().map(|x| x.1).collect::<Vec<_>>())) {
+        cands[*i].score = new;
+    }
+
     if !taste.is_neutral() {
         let mean = TasteModel::mean_of(cands.iter().map(|c| &c.features));
         for c in &mut cands {
             c.taste = (taste.preference(&c.features, &mean, &c.snippet) * 100.0).round() / 100.0;
-            c.score *= c.taste.exp();
+            // Your taste reorders what viewers liked, but a few taps don't outvote thousands of them.
+            let sway = if c.features.get("viewers").is_some_and(|v| *v > 0.0) { c.taste.clamp(-1.0, 1.0) * 0.2 } else { c.taste };
+            c.score *= sway.exp();
         }
     }
     cands.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let viewers_picked = cands.iter().filter(|c| clipped(s, c.start, c.end).is_some()).count();
     // Moving edges can make neighbours collide: keep the better one.
     let mut picked: Vec<Candidate> = Vec::new();
     for c in cands {
         if picked.len() >= opts.top_k.max(1) {
             break;
         }
+        // With enough picks made by real people, guesses only water them down.
+        if viewers_picked >= ENOUGH_PICKS && clipped(s, c.start, c.end).is_none() {
+            continue;
+        }
         if picked.iter().all(|p| overlap((c.start, c.end), (p.start, p.end)) < 0.25 * c.duration.min(p.duration)) {
             picked.push(c);
         }
     }
     let best = picked.first().map(|c| c.score).unwrap_or(1.0).max(1e-9);
+    // Next to other streams, a best guess is still a guess: only moments that viewers replayed,
+    // clipped or went wild over in chat fill the bar.
+    let backed = |c: &Candidate| ["viewers", "replay", "chat"].iter().any(|k| c.features.get(*k).is_some_and(|v| *v >= 0.45 || (*k == "viewers" && *v > 0.0)));
+    let full = if picked.iter().any(backed) { 100.0 } else { BEST_GUESS };
     for (i, c) in picked.iter_mut().enumerate() {
         c.index = i;
-        c.score = (c.score / best * 100.0).round();
+        c.score = (c.score / best * full).round();
     }
     (picked, scores)
 }
@@ -594,7 +683,7 @@ pub async fn ytdlp_list(what: &str, most: usize) -> Result<Value, String> {
 
 async fn ytdlp_download_vod(ctx: &JobCtx, url: &str, dest: &Path) -> Result<(), String> {
     let mut child = crate::util::tokio_cmd("yt-dlp")
-        .args(["--newline", "--no-playlist", "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080]/b", "--merge-output-format", "mp4", "-o"])
+        .args(["--newline", "--no-playlist", "-N", "6", "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080]/b", "--merge-output-format", "mp4", "-o"])
         .arg(dest)
         .arg("--")
         .arg(crate::util::validate_remote_media_url(url)?)
@@ -684,13 +773,22 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
     let mut heatmap = Vec::new();
     let mut chat_replay = false;
     let mut creator = vod.signals["creator"].clone();
-    if !vod.source_url.is_empty() && (vod.source_path.is_empty() || !Path::new(&vod.source_path).exists()) {
+    let mut info = Value::Null;
+    let have_file = !vod.source_path.is_empty() && Path::new(&vod.source_path).exists();
+    if !vod.source_url.is_empty() && have_file {
+        // Scanning again: what viewers replayed and clipped since then still counts.
+        ctx.progress(2.0, "Checking what viewers did...");
+        info = ytdlp_info(&vod.source_url).await.unwrap_or_default();
+        heatmap = parse_heatmap(&info);
+        chat_replay = has_chat_replay(&info);
+    }
+    if !vod.source_url.is_empty() && !have_file {
         if looks_like_channel(&vod.source_url) {
             ctx.progress(1.0, "Finding their newest stream...");
             vod.source_url = resolve_latest_vod_url(&vod.source_url).await?;
         }
         ctx.progress(2.0, "Reading VOD metadata (yt-dlp)...");
-        let info = ytdlp_info(&vod.source_url).await?;
+        info = ytdlp_info(&vod.source_url).await?;
         heatmap = parse_heatmap(&info);
         chat_replay = has_chat_replay(&info);
         creator = json!(["uploader", "channel"].iter().find_map(|k| info[*k].as_str()).unwrap_or("").chars().take(60).collect::<String>());
@@ -721,7 +819,7 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
     let src_s = src.to_string_lossy().to_string();
     if has_audio {
         ctx.step("Measuring loudness curve...");
-        sig.add_rms(&scan_loudness(ctx, &src, dur, tmp.path(), 46.0, 62.0).await?);
+        sig.add_rms(&scan_loudness(ctx, &src, dur, tmp.path(), 46.0, 58.0).await?);
     }
     ctx.step("Detecting scene-change bursts (keyframes)...");
     let args: Vec<String> = [
@@ -731,9 +829,27 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    if run_ffmpeg(&args, Some(tmp.path()), dur, ctx, 62.0, 75.0, "Scene scan").await.is_ok() {
+    if run_ffmpeg(&args, Some(tmp.path()), dur, ctx, 58.0, 66.0, "Scene scan").await.is_ok() {
         let txt = std::fs::read_to_string(tmp.path().join("scenes.txt")).unwrap_or_default();
         sig.add_scenes(&parse_pts_times(&txt));
+    }
+    let twitch = crate::vault::load_channel_profile(&vod.channel_slug)["twitch"].as_str().and_then(crate::crowd::login);
+    let on_twitch = info["extractor_key"].as_str().is_some_and(|k| k.starts_with("Twitch"));
+    let who = if on_twitch { info["uploader_id"].as_str().and_then(crate::crowd::login) } else { twitch };
+    let mut clips_note = Value::Null;
+    if has_audio && let Some(who) = who {
+        // A Twitch replay starts when the stream did. Anything else is matched by sound alone.
+        let live_from = if on_twitch { info["timestamp"].as_f64() } else { None };
+        let made = info["timestamp"].as_f64().map(|t| t + dur).or_else(|| std::fs::metadata(&src).and_then(|m| m.modified()).ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64()));
+        let c2 = ctx.clone();
+        match crate::crowd::moments(&who, live_from, made.unwrap_or(0.0), dur, &src, tmp.path(), move |f, m| c2.progress(66.0 + 9.0 * f, m)).await {
+            Ok(m) => {
+                clips_note = json!({"from": who, "moments": m.len(), "clips": m.iter().map(|x| x.clips).sum::<u64>()});
+                sig.crowd = m;
+            }
+            // A bonus, never a reason to stop.
+            Err(e) => clips_note = json!({"from": who, "error": e}),
+        }
     }
     let mut chat_messages = 0;
     if chat_replay {
@@ -759,6 +875,26 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
     ctx.progress(92.0, "Ranking highlight windows...");
     let taste = crate::taste::load(&vod.channel_slug);
     let (avoid, _) = judged(&vod);
+    let mut ai_note = Value::Null;
+    if sig.crowd.len() < ENOUGH_PICKS && !words.is_empty() {
+        ctx.progress(93.0, "Reading the best moments...");
+        let wide = WindowOpts { top_k: crate::judge::MOST, ..opts };
+        let wins: Vec<(f64, f64)> = build_candidates_with(&sig, &words, wide, &taste, &avoid).0.iter().filter(|c| clipped(&sig, c.start, c.end).is_none()).map(|c| (c.start, c.end)).collect();
+        let ep = crate::router::editor_endpoint(Some(&crate::vault::load_channel_profile(&vod.channel_slug)));
+        let (liked, c2) = (crate::judge::go_by(&vod.channel_slug), ctx.clone());
+        // A bonus too: without an AI the measured order stands.
+        let ask = crate::judge::marks(&ep, &words, &wins, &liked, move |f| c2.progress(93.0 + 6.0 * f, "Reading the best moments..."));
+        match tokio::time::timeout(std::time::Duration::from_secs(420), ask).await.map_err(|_| "it took too long".to_string()).and_then(|r| r) {
+            Ok(m) => {
+                ai_note = json!({"read": m.len(), "examples": liked.len()});
+                sig.marks = m;
+            }
+            Err(e) => {
+                tracing::info!(error = %e, "no AI to read the moments");
+                ai_note = json!({"error": e});
+            }
+        }
+    }
     let (cands, curve) = build_candidates_with(&sig, &words, opts, &taste, &avoid);
     vod.candidates = serde_json::to_value(&cands).unwrap_or(json!([]));
     vod.signals = json!({
@@ -767,6 +903,8 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
         "has_audio": has_audio,
         "creator": creator,
         "chat_messages": chat_messages,
+        "viewer_clips": clips_note,
+        "ai": ai_note,
         "transcript": transcript_note,
         "options": {"min_sec": opts.min_len, "max_sec": opts.max_len, "top_k": opts.top_k}
     });
@@ -1161,5 +1299,29 @@ mod tests {
         let d = downsample(&v, 100);
         assert_eq!(d.len(), 100);
         assert_eq!(d.iter().cloned().fold(0.0, f64::max), 1.0);
+    }
+
+    #[test]
+    fn what_viewers_clipped_leads() {
+        let mut s = Signals::new(3600.0);
+        s.loudness_db = vec![-32.0; 3600];
+        // The loudest part of the stream, that nobody cared about.
+        for x in &mut s.loudness_db[2000..2010] {
+            *x = -4.0;
+        }
+        let m = |start: f64, views: u64, clips: u64, title: &str| crate::crowd::Moment { start, end: start + 30.0, views, clips, title: title.into() };
+        s.crowd = vec![m(900.0, 50_000, 6, "the timing is crazy"), m(3000.0, 12, 1, "x")];
+        let (c, curve) = build_candidates(&s, &[], WindowOpts { min_len: 15.0, max_len: 60.0, top_k: 5 });
+        assert!((c[0].start - 900.0).abs() < 5.0 && (c[0].end - 930.0).abs() < 5.0, "{:?}", c[0]);
+        assert_eq!(c[0].reasons[0], "6 viewers clipped this, 50K views");
+        assert_eq!(c[0].reasons[1], "They called it \u{201c}the timing is crazy\u{201d}");
+        assert!((c[1].start - 3000.0).abs() < 5.0, "{:?}", c[1]);
+        assert_eq!(c[1].reasons.iter().filter(|r| r.contains("called it")).count(), 0, "a one letter name says nothing");
+        assert!(c.iter().skip(2).all(|x| x.score < 60.0), "loud parts come after");
+        assert!(c[0].features["viewers"] > c[1].features["viewers"]);
+        assert!(curve[910] > curve[2005]);
+        // Saved scans from before this existed still open.
+        let old: Signals = serde_json::from_value(json!({"duration": 1.0, "loudness_db": [0.0], "heatmap": [0.0], "hooks": [0.0], "scenes": [0.0]})).unwrap();
+        assert!(old.crowd.is_empty());
     }
 }

@@ -53,14 +53,21 @@
       <div class="reelhead">
         <h1 id="heroTitle" class="tape"></h1>
         <p id="heroMeta"></p>
+        <button class="quiet" id="twAsk" type="button" hidden></button>
         <button class="quiet" id="rescan" type="button">Scan again</button>
         <button class="quiet" id="dropStream" type="button">Delete stream</button>
       </div>
+      <form id="twForm" class="seek tw" hidden>
+        <label for="twName">Was this live on Twitch? Then I can use the clips viewers made.</label>
+        <input id="twName" type="text" autocomplete="off" spellcheck="false" maxlength="80" placeholder="Their Twitch name">
+        <button class="btn go" type="submit">Find their clips</button>
+        <button class="quiet" type="button" id="twNo">Cancel</button>
+      </form>
       <div class="plot" id="plot"><svg id="curve" role="img" aria-label="How exciting each part of the stream is"></svg><div id="tip" class="tip" hidden></div></div>
     </div>
     <div id="blank" class="blank" hidden>
       <h1>Drop in a stream. Get a wall of clips.</h1>
-      <p>CutLoop listens for the loud bits, reads the chat, and lays the best moments out here. Tap Good or Bad and the next stream comes back closer to your taste.</p>
+      <p>CutLoop finds what viewers clipped and replayed, listens to what was said, and lays the best moments out here. Tap Good or Bad and the next stream comes back closer to your taste.</p>
     </div>
   </section>
 
@@ -87,6 +94,12 @@
         <h3 id="editsT">Every new clip starts with</h3>
         <ul id="edits"></ul>
         <button class="quiet" id="forgetAll" type="button">Forget what I like</button>
+      </section>
+      <section aria-labelledby="likeT">
+        <h2 id="likeT">Clips I like</h2>
+        <p>Paste a clip you wish you'd made. The AI reads it before judging new moments.</p>
+        <ul id="liked"></ul>
+        <form id="likeAdd" class="addrow"><label for="likeUrl" class="sr">Link to a clip</label><input id="likeUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Link to a clip"><button class="btn">Add</button></form>
       </section>
       <section aria-labelledby="watchT">
         <h2 id="watchT">Watchlist</h2>

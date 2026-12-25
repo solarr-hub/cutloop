@@ -76,6 +76,7 @@ fn vod_card(v: &VodRecord) -> Value {
         "id": v.id, "title": v.title, "status": v.status, "duration": v.duration_sec, "url": v.source_url,
         "curve": v.signals["curve"], "error": v.signals["error"], "created_at": v.created_at,
         "has_chat": v.signals["chat_messages"].as_u64().unwrap_or(0) > 0,
+        "viewer_clips": v.signals["viewer_clips"]["clips"], "viewer_clips_from": v.signals["viewer_clips"]["from"], "viewer_clips_failed": v.signals["viewer_clips"]["error"].is_string(),
         "words_failed": v.signals["transcript"]["error"].is_string(), "has_replay": v.signals["has_heatmap"], "has_words": v.signals["transcript"]["words"].as_u64().unwrap_or(0) > 0,
     })
 }
@@ -169,7 +170,9 @@ fn wall_state(ch: &str) -> Value {
             "thumb": format!("/media/{}/thumb?ver={}", c.id, c.version), "duration": c.probes["video"]["duration_sec"], "ready": !c.export_path.is_empty(), "voice": if c.plan["voice_line"].is_object() { json!({"text": c.plan["voice_line"]["text"], "at": c.plan["voice_line"]["at_sec"], "provider": c.plan["voice_line"]["provider"], "voice": c.plan["voice_line"]["voice"]}) } else { Value::Null }, "opener": c.plan["opener"]["text"], "shape": c.plan["composition"]["mode"], "extras": crate::extras::Extras::of(&c.plan["extras"]), "updated_at": c.updated_at,
         })).collect::<Vec<_>>(),
         "taste": taste_view(ch),
+        "liked": crate::judge::liked(ch).iter().rev().map(|l| json!({"url": l.url, "title": l.title})).collect::<Vec<_>>(),
         "watch": {"enabled": prof["autopilot"]["enabled"].as_bool().unwrap_or(false), "every_hours": prof["autopilot"]["check_every_hours"].as_u64().unwrap_or(6), "creators": watch},
+        "twitch": prof["twitch"],
         "calm": crate::calm::status(),
         "jobs": jobs,
         "reasons": taste::REASONS.iter().map(|(id, l)| json!({"id": id, "label": l})).collect::<Vec<_>>(),
@@ -213,7 +216,7 @@ async fn api_add(Json(b): Json<AddReq>) -> Response {
 }
 
 fn scan_payload(vod_id: &str) -> Value {
-    json!({"vod_id": vod_id, "min_sec": 15.0, "max_sec": 60.0, "top_k": 24, "use_transcript": true})
+    json!({"vod_id": vod_id, "min_sec": 15.0, "max_sec": 60.0, "top_k": 10, "use_transcript": true})
 }
 
 async fn api_rescan(AxPath(id): AxPath<String>) -> Response {
@@ -222,6 +225,65 @@ async fn api_rescan(AxPath(id): AxPath<String>) -> Response {
         Ok(job) => (StatusCode::ACCEPTED, Json(json!({"ok": true, "job_id": job.id}))).into_response(),
         Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
+}
+
+#[derive(Deserialize)]
+struct LikeReq {
+    #[serde(default)]
+    channel: String,
+    url: String,
+    #[serde(default)]
+    remove: bool,
+}
+
+/// "Find me more like this one."
+async fn api_like(Json(b): Json<LikeReq>) -> Response {
+    let ch = pick_channel(&b.channel);
+    if b.remove {
+        let mut l = crate::judge::liked(&ch);
+        l.retain(|x| x.url != b.url);
+        return match crate::judge::save_liked(&ch, &l) {
+            Ok(()) => ok(json!({"ok": true})),
+            Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+    }
+    let url = match crate::util::validate_remote_media_url(&b.url) {
+        Ok(u) => u,
+        Err(e) => return fail(StatusCode::BAD_REQUEST, e),
+    };
+    match jobs::enqueue("like_clip", &ch, "", json!({"channel_slug": ch, "url": url})).await {
+        Ok(job) => (StatusCode::ACCEPTED, Json(json!({"ok": true, "job_id": job.id}))).into_response(),
+        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TwitchReq {
+    #[serde(default)]
+    channel: String,
+    /// Their Twitch name or link. Empty forgets it.
+    name: String,
+    #[serde(default)]
+    vod_id: String,
+}
+
+/// Remember who this channel clips on Twitch, so clips viewers made there count for streams that
+/// came from somewhere else, and look at one stream again with that.
+async fn api_twitch(Json(b): Json<TwitchReq>) -> Response {
+    let ch = pick_channel(&b.channel);
+    let name = crate::crowd::login(&b.name);
+    if name.is_none() && !b.name.trim().is_empty() {
+        return fail(StatusCode::BAD_REQUEST, "That doesn't look like a Twitch name. It's the part after twitch.tv/");
+    }
+    let mut prof = vault::load_channel_profile(&ch);
+    prof["twitch"] = json!(name);
+    if let Err(e) = vault::save_channel_profile(&ch, &prof) {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    if name.is_some() && db::get_vod(&b.vod_id).is_some_and(|v| v.channel_slug == ch) {
+        return api_rescan(AxPath(b.vod_id)).await;
+    }
+    ok(json!({"ok": true, "twitch": name}))
 }
 
 #[derive(Deserialize)]
@@ -457,6 +519,8 @@ pub fn routes() -> Router {
         .route("/api/wall/make", post(api_make))
         .route("/api/wall/forget", post(api_forget))
         .route("/api/wall/watch", post(api_watch))
+        .route("/api/wall/twitch", post(api_twitch))
+        .route("/api/wall/like", post(api_like))
         .route("/api/wall/streams/{id}", delete(api_delete_vod))
         .route("/api/wall/streams/{id}/rescan", post(api_rescan))
         .route("/media/vod/{id}/frame", get(vod_frame))

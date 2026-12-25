@@ -250,7 +250,9 @@ pub fn already_open(port: u16) -> bool {
     let wait = std::time::Duration::from_millis(700);
     let Ok(mut s) = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), wait) else { return false };
     let _ = s.set_read_timeout(Some(wait));
-    if write!(s, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").is_err() {
+    // In one piece: a quick answer between two halves would look like a dropped line.
+    let ask = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if s.write_all(ask.as_bytes()).is_err() {
         return false;
     }
     let mut said = Vec::new();

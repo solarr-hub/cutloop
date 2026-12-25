@@ -346,6 +346,41 @@ async fn ollama_native_chat(messages: &Value, ep: &Endpoint, temperature: f32, j
     Ok(data["message"]["content"].as_str().unwrap_or("").trim().to_string())
 }
 
+/// One digit, read finer than a digit: a model torn between 6 and 7 counts as 6.5. That's what
+/// makes the marks of a small model worth sorting by.
+pub async fn rate(messages: Value, ep: &Endpoint) -> Result<f64, String> {
+    let root = ep.base_url.trim_end_matches('/').trim_end_matches("/v1");
+    let mut body = json!({
+        "model": ep.model, "messages": to_ollama_messages(&messages), "stream": false, "think": false, "keep_alive": "45s",
+        "logprobs": true, "top_logprobs": 20,
+        "options": {"temperature": 0, "num_ctx": 4096, "num_predict": 1}
+    });
+    let c = client(120)?;
+    let mut r = c.post(format!("{root}/api/chat")).json(&body).send().await.map_err(|e| e.to_string())?;
+    if r.status().as_u16() == 400 {
+        // Models that never think refuse to be told not to.
+        body.as_object_mut().map(|o| o.remove("think"));
+        r = c.post(format!("{root}/api/chat")).json(&body).send().await.map_err(|e| e.to_string())?;
+    }
+    if !r.status().is_success() {
+        return Err(format!("HTTP {}", r.status().as_u16()));
+    }
+    expected_digit(&r.json().await.map_err(|e| e.to_string())?).ok_or("it didn't give a mark".into())
+}
+
+fn expected_digit(v: &Value) -> Option<f64> {
+    let digit = |t: &str| t.trim().parse::<u32>().ok().filter(|d| *d < 10 && t.trim().len() == 1).map(f64::from);
+    let (mut sum, mut all) = (0.0, 0.0);
+    for t in v["logprobs"][0]["top_logprobs"].as_array().into_iter().flatten() {
+        if let (Some(d), Some(p)) = (t["token"].as_str().and_then(digit), t["logprob"].as_f64()) {
+            sum += d * p.exp();
+            all += p.exp();
+        }
+    }
+    // Older versions of Ollama don't say how sure it was.
+    if all > 0.0 { Some(sum / all) } else { v["message"]["content"].as_str().and_then(digit) }
+}
+
 /// Convert OpenAI-style chat messages (including base64 `image_url` parts) into Anthropic's
 /// native `/v1/messages` format: returns `(system_prompt, messages_array)`.
 pub fn to_anthropic_messages(messages: &Value) -> (String, Value) {

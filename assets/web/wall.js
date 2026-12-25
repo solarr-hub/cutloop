@@ -83,7 +83,7 @@
     $("setup").innerHTML = need.map(([id, name, why]) => `<span>${esc(why)}</span><button class="btn" data-install="${id}">Install ${esc(name)}</button>`).join("");
   }
 
-  const kindName = { vod_harvest: "Finding clips", vod_autopilot: "Finding clips", import_render: "Making a clip", critique: "Fixing a clip", manual_edit: "Updating a clip", install_deps: "Installing" };
+  const kindName = { vod_harvest: "Finding clips", vod_autopilot: "Finding clips", import_render: "Making a clip", critique: "Fixing a clip", manual_edit: "Updating a clip", install_deps: "Installing", like_clip: "Listening to a clip you like" };
   function drawJobs() {
     const rows = [...live.values()].filter((j) => j.kind !== "publish_package").map((j) => {
       const vod = W.vods.find((v) => v.id === j.vod_id);
@@ -100,9 +100,14 @@
     $("reel").hidden = !ready;
     $("blank").hidden = !!W.vods.length;
     if (!ready) return;
-    const from = ["loud moments", v.has_chat && "chat", v.has_replay && "most-replayed parts", v.has_words && "what was said"].filter(Boolean);
+    const from = [v.viewer_clips && (v.viewer_clips === 1 ? "a clip a viewer made" : `${v.viewer_clips} clips viewers made`), v.has_replay && "most-replayed parts", v.has_chat && "chat", v.has_words && "what was said", "how lively it got"].filter(Boolean);
     $("heroTitle").textContent = v.title || "Untitled stream";
     $("heroMeta").textContent = `${time(v.duration)} long. Picked from ${from.length > 1 ? `${from.slice(0, -1).join(", ")} and ${from.at(-1)}` : from[0]}.${v.words_failed ? " Listening to the words failed this time, so try Scan again." : ""}`;
+    const guess = !v.viewer_clips && !v.has_replay && !v.has_chat;
+    if (guess) $("heroMeta").textContent += " Nobody clipped or replayed this one yet, so these are guesses. Tap Good or Bad on a few and they get better.";
+    const twitch = /twitch\.tv\//i.test(v.url || "");
+    $("twAsk").hidden = twitch || !$("twForm").hidden;
+    $("twAsk").textContent = W.twitch ? `Twitch: ${W.twitch}` : "Was this on Twitch?";
     drawCurve(v);
   }
 
@@ -206,6 +211,7 @@
     $("editsT").hidden = !t.edits.length;
     $("edits").innerHTML = t.edits.map((e) => `<li class="two"><span>${esc(e.label)}: ${esc(e.value)}</span><button type="button" data-forget="${esc(e.key)}">Forget</button></li>`).join("");
     $("forgetAll").hidden = !n;
+    $("liked").innerHTML = W.liked.map((l) => `<li class="two"><span><a href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${esc(l.title || l.url)}</a></span><button type="button" data-unlike="${esc(l.url)}">Remove</button></li>`).join("");
     const w = W.watch;
     $("watchNote").textContent = !w.creators.length ? "Add a creator and their new streams get scanned for you while CutLoop is open." : w.enabled ? `Checking every ${plural(w.every_hours, "hour")} while CutLoop is open.` : "Paused.";
     $("watch").innerHTML = w.creators.map((c) => `<li class="two"><span>${esc(c.url.replace(/^https?:\/\/(www\.)?/, ""))}<small class="${c.ok ? "" : "warn"}">${esc(c.last_checked ? `${c.note}, ${new Date(c.last_checked * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}` : "Not checked yet")}</small></span><button type="button" data-unwatch="${esc(c.url)}">Remove</button></li>`).join("");
@@ -722,7 +728,7 @@
   $("file").addEventListener("change", () => { if ($("file").files[0]) send($("file").files[0]); $("file").value = ""; });
   function send(f) {
     const fd = new FormData();
-    for (const [k, v] of Object.entries({ channel_slug: W.channel, title: f.name.replace(/\.[^.]+$/, ""), min_sec: 15, max_sec: 60, top_k: 24 })) fd.append(k, v);
+    for (const [k, v] of Object.entries({ channel_slug: W.channel, title: f.name.replace(/\.[^.]+$/, ""), min_sec: 15, max_sec: 60, top_k: 10 })) fd.append(k, v);
     fd.append("file", f);
     const x = new XMLHttpRequest(), id = `up-${Date.now()}`, j = { id, kind: "vod_harvest", status: "running", pct: 0, text: `Copying ${f.name}` };
     const tick = () => { live.set(id, j); drawJobs(); };
@@ -755,11 +761,17 @@
     stopHover(); await api(`/api/wall/streams/${encodeURIComponent(id)}`, null, "DELETE"); load();
   });
   const rescan = guard(async (id) => { await api(`/api/wall/streams/${encodeURIComponent(id)}/rescan`, {}); load(); });
+  const twOpen = (on) => { $("twForm").hidden = !on; $("twAsk").hidden = on; if (on) { $("twName").value = W.twitch || ""; $("twName").focus(); } };
+  $("twAsk").addEventListener("click", () => twOpen(true));
+  $("twNo").addEventListener("click", () => twOpen(false));
+  $("twForm").addEventListener("submit", guard(async (e) => { e.preventDefault(); const name = $("twName").value.trim(); await api("/api/wall/twitch", { channel: W.channel, name, vod_id: name ? hero().id : "" }); twOpen(false); toast(name ? "Looking for the clips viewers made." : "Forgot it."); load(); }));
   $("dropStream").addEventListener("click", () => dropVod(hero().id));
   $("rescan").addEventListener("click", () => rescan(hero().id));
   $("work").addEventListener("click", (e) => { const d = e.target.dataset; if (d.dismiss) { failed.delete(d.dismiss); drawJobs(); } else if (d.retry) rescan(d.retry); else if (d.dropvod) dropVod(d.dropvod); });
   $("edits").addEventListener("click", guard(async (e) => { const k = e.target.dataset.forget; if (k) { W.taste = (await api("/api/wall/forget", { channel: W.channel, what: k })).taste; drawRail(); } }));
   $("forgetAll").addEventListener("click", guard(async () => { if (!confirm("Forget every Good and Bad on this channel? This can't be undone.")) return; await api("/api/wall/forget", { channel: W.channel, what: "moments" }); taught = 0; asking.clear(); load(); }));
+  $("likeAdd").addEventListener("submit", guard(async (e) => { e.preventDefault(); let u = $("likeUrl").value.trim(); if (!u) return; if (!/^https?:\/\//i.test(u)) u = `https://${u}`; await api("/api/wall/like", { channel: W.channel, url: u }); $("likeUrl").value = ""; load(); }));
+  $("liked").addEventListener("click", guard(async (e) => { const u = e.target.dataset.unlike; if (u) { await api("/api/wall/like", { channel: W.channel, url: u, remove: true }); load(); } }));
   const watch = async (body) => show((await api("/api/wall/watch", { channel: W.channel, ...body })).wall);
   $("watchAdd").addEventListener("submit", guard(async (e) => { e.preventDefault(); let u = $("watchUrl").value.trim(); if (!u) return; if (!/^https?:\/\//i.test(u)) u = `https://${u}`; await watch({ add: u }); $("watchUrl").value = ""; }));
   $("watch").addEventListener("click", guard(async (e) => { const u = e.target.dataset.unwatch; if (u) await watch({ remove: u }); }));

@@ -5,8 +5,10 @@ mod common;
 
 use axum::http::StatusCode;
 use common::{app, body_json, ffmpeg, ffmpeg_available, get, json_req, send, setup};
+use cutloop::captions::Word;
 use cutloop::jobs::JobCtx;
-use cutloop::{db, harvester, learning, taste, vault};
+use cutloop::router::Endpoint;
+use cutloop::{db, harvester, judge, learning, taste, vault};
 use serde_json::{Value, json};
 
 /// 4 minutes of quiet noise with loud bursts at 40, 100, 160 and 210 s.
@@ -151,4 +153,53 @@ async fn watchlist_keeps_settings_and_never_duplicates() {
     let r = body_json(send(&app, json_req("POST", "/api/wall/watch", &json!({"channel": "wl", "remove": url}))).await).await;
     assert_eq!(r["wall"]["watch"]["creators"], json!([]));
     assert_eq!(vault::load_channel_profile("wl")["autopilot"]["clip_count"], 7, "other settings survive");
+}
+
+#[tokio::test]
+async fn clips_to_go_by_and_a_twitch_name() {
+    let _home = setup("goby", "");
+    let app = app();
+    let ch = "goby";
+    vault::ensure_channel_vault(ch, ch, "General", "vod_clip", &[], "full_action");
+    let post = |path: &str, b: Value| json_req("POST", path, &b);
+    assert_eq!(send(&app, post("/api/wall/twitch", json!({"channel": ch, "name": "not a name!"}))).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(send(&app, post("/api/wall/twitch", json!({"channel": ch, "name": "https://www.twitch.tv/Some_One"}))).await).await["twitch"], "some_one");
+    assert_eq!(wall(&app, ch).await["twitch"], "some_one");
+    send(&app, post("/api/wall/twitch", json!({"channel": ch, "name": ""}))).await;
+    assert!(wall(&app, ch).await["twitch"].is_null(), "an empty name forgets it");
+
+    // A link is never passed on as an option.
+    assert_eq!(send(&app, post("/api/wall/like", json!({"channel": ch, "url": "--exec=calc"}))).await.status(), StatusCode::BAD_REQUEST);
+    let l = |n: usize| judge::Liked { url: format!("https://x/{n}"), title: format!("clip {n}"), sec: 20.0, text: format!("clip number {n} where he says a lot of words and then falls over") };
+    judge::save_liked(ch, &(0..8).map(l).collect::<Vec<_>>()).unwrap();
+    let by = judge::go_by(ch);
+    assert_eq!(by.len(), 6);
+    assert!(by[0].contains("number 7"), "newest first");
+    assert_eq!(wall(&app, ch).await["liked"][0]["title"], "clip 7");
+    send(&app, post("/api/wall/like", json!({"channel": ch, "url": "https://x/7", "remove": true}))).await;
+    assert_eq!(wall(&app, ch).await["liked"].as_array().unwrap().len(), 7);
+}
+
+#[tokio::test]
+async fn the_ai_marks_what_was_said() {
+    use axum::{Json, Router, routing::post};
+    // Stands in for Ollama: unsure between two marks, and fonder of cactuses.
+    let fake = Router::new().route("/api/chat", post(|Json(b): Json<Value>| async move {
+        assert!(b["messages"][0]["content"].as_str().unwrap().contains("fell off the chair"), "goes by the clips they like");
+        let good = b["messages"][1]["content"].as_str().unwrap().contains("cactus");
+        let (a, z) = if good { ("8", "7") } else { ("1", "2") };
+        Json(json!({"message": {"content": a}, "logprobs": [{"token": a, "top_logprobs": [{"token": a, "logprob": 0.5f64.ln()}, {"token": z, "logprob": 0.5f64.ln()}, {"token": "The", "logprob": -9.0}]}]}))
+    }));
+    let on = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ep = Endpoint { name: "ollama".into(), base_url: format!("http://{}", on.local_addr().unwrap()), api_key: String::new(), model: "m".into() };
+    tokio::spawn(async move { axum::serve(on, fake).await.unwrap() });
+    let say = |at: f64, t: &str| t.split(' ').enumerate().map(|(i, x)| Word { start: at + i as f64 * 0.4, end: at + i as f64 * 0.4 + 0.3, text: x.into() }).collect::<Vec<_>>();
+    let mut words = say(100.0, "so we need forty more wood and then we go home again");
+    words.extend(say(200.0, "watch this jump oh no who put a cactus there my inventory"));
+    words.extend(say(300.0, "thanks for the sub let me get some water real quick guys"));
+    words.extend(say(400.0, "hm"));
+    let wins = [(98.0, 110.0), (198.0, 210.0), (298.0, 310.0), (398.0, 410.0)];
+    let m = judge::marks(&ep, &words, &wins, &["he fell off the chair".into()], |_| ()).await.unwrap();
+    assert_eq!(m.len(), 3, "a moment with no talking gets no mark");
+    assert!((m[1].mark - 7.5).abs() < 0.01 && (m[0].mark - 1.5).abs() < 0.01, "{m:?}");
 }

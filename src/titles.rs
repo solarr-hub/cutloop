@@ -455,7 +455,7 @@ mod tests {
 
     #[test]
     fn nothing_said_means_nothing_claimed() {
-        let m = Material { words: vec![], why: vec!["Suddenly loud (+12 dB)".into()], ..said("") };
+        let m = Material { words: vec![], why: vec!["My guess: a lively stretch".into()], ..said("") };
         assert_eq!(from_clip(&m), Ideas::default());
         assert_eq!(best(&said("yeah. okay. um. nice.")), None);
     }

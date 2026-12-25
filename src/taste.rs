@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// Measured signals of a moment, each roughly 0..1.
-pub const FEATURES: &[&str] = &["energy", "loud", "sustained", "chat", "replay", "hooks", "laughs", "talk", "cuts", "late_peak", "clear"];
+pub const FEATURES: &[&str] = &["energy", "loud", "sustained", "chat", "replay", "viewers", "hooks", "laughs", "talk", "cuts", "late_peak", "clear"];
 const N: usize = FEATURES.len();
 
 pub type Features = BTreeMap<String, f64>;
@@ -337,6 +337,7 @@ impl TasteModel {
                 "loud" => ("You like sudden loud reactions", "Loud on its own isn't enough for you"),
                 "sustained" => ("You like moments that stay loud", "You skip long stretches of noise"),
                 "chat" => ("You like it when chat goes wild", "Chat going wild doesn't sell you"),
+                "viewers" => ("You like what viewers clip", "What viewers clip isn't your thing"),
                 "replay" => ("You like the parts viewers replay", "Most-replayed parts aren't your thing"),
                 "hooks" => ("You like big lines like \u{201c}no way\u{201d}", "Hype lines don't win you over"),
                 "laughs" => ("You like moments with laughing", "Laughing alone isn't enough for you"),
