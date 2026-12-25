@@ -129,24 +129,29 @@ pub fn normalize_model(name: &str) -> String {
     if n.contains(':') { n } else { format!("{n}:latest") }
 }
 
-/// Rough Q4 download size in GB for well-known models (for disk checks & the UI).
+/// Download size in GB, from Ollama's own registry (for disk checks and the setup page).
 pub fn approx_model_gb(name: &str) -> f64 {
     let n = normalize_model(name);
     let table: &[(&str, f64)] = &[
-        ("qwen3:4b", 2.6),
-        ("qwen3:8b", 5.2),
-        ("qwen3:14b", 9.3),
-        ("qwen3:30b-a3b", 19.0),
-        ("qwen3:32b", 20.0),
-        ("qwen3-coder:30b-a3b", 19.0),
+        ("qwen3-vl:2b-instruct", 1.93),
+        ("qwen3-vl:4b-instruct", 3.34),
+        ("qwen3-vl:8b-instruct", 6.19),
+        ("qwen3.5:2b", 2.68),
+        ("qwen3.5:4b", 3.32),
+        ("qwen3.5:9b", 6.55),
+        ("qwen3.6:27b", 17.77),
+        ("qwen3.6:35b-a3b", 22.62),
+        ("gemma4:12b-it-qat", 7.15),
+        ("gemma4:26b-a4b-it-qat", 15.63),
+        ("ministral-3:3b", 2.95),
+        ("ministral-3:8b", 6.02),
         ("qwen2.5vl:3b", 3.2),
         ("qwen2.5vl:7b", 6.0),
-        ("qwen2.5vl:32b", 21.0),
-        ("gemma3:4b", 3.3),
-        ("gemma3:12b", 8.1),
-        ("gemma3:27b", 17.0),
-        ("llama3.3:70b", 43.0),
-        ("minicpm-v:latest", 5.5),
+        ("qwen3:4b", 2.5),
+        ("qwen3:8b", 5.2),
+        ("qwen3:14b", 9.3),
+        ("qwen3:30b-a3b", 18.56),
+        ("qwen3:32b", 20.0),
     ];
     table.iter().find(|(k, _)| *k == n).map(|(_, v)| *v).unwrap_or(8.0)
 }
@@ -157,18 +162,19 @@ pub fn recommended_models(tier_id: &str) -> (String, String) {
     let tier = tiers.iter().find(|t| t["id"] == tier_id);
     match tier {
         Some(t) if t["provider"] == "ollama" => (
-            t["editor_model"].as_str().unwrap_or("qwen3:8b").to_string(),
-            t["vision_model"].as_str().unwrap_or("qwen2.5vl:7b").to_string(),
+            t["editor_model"].as_str().unwrap_or("qwen3.5:4b").to_string(),
+            t["vision_model"].as_str().unwrap_or("qwen3.5:4b").to_string(),
         ),
         // Non-Ollama tiers (llama.cpp / vLLM / cloud) still get a solid local Ollama fallback.
-        _ => ("qwen3:14b".into(), "qwen2.5vl:7b".into()),
+        _ if tier_id.starts_with("cluster") => ("qwen3.6:27b".into(), "qwen3.6:27b".into()),
+        _ => ("qwen3-vl:2b-instruct".into(), "qwen3-vl:2b-instruct".into()),
     }
 }
 
 /// Fallback chain if a model name is not in the Ollama library (e.g. renamed upstream).
 fn model_fallbacks(primary: &str, vision: bool) -> Vec<String> {
     let mut v = vec![primary.to_string()];
-    let extra: &[&str] = if vision { &["qwen2.5vl:7b", "qwen2.5vl:3b", "gemma3:4b"] } else { &["qwen3:14b", "qwen3:8b", "qwen3:4b"] };
+    let extra: &[&str] = if vision { &["qwen3-vl:4b-instruct", "qwen2.5vl:3b", "qwen3-vl:2b-instruct"] } else { &["qwen3-vl:4b-instruct", "qwen3:4b", "qwen3-vl:2b-instruct"] };
     for e in extra {
         if !v.iter().any(|x| normalize_model(x) == normalize_model(e)) {
             v.push((*e).to_string());
@@ -428,7 +434,7 @@ async fn brew_install(formula: &str) -> Result<(), String> {
 /// Status of every component (fast; no network except Ollama on localhost).
 pub async fn component_report() -> Value {
     let hw = crate::onboarding::scan_hardware_and_deps().await;
-    let tier = hw["recommended_tier"].as_str().unwrap_or("gpu_8_12gb").to_string();
+    let tier = hw["recommended_tier"].as_str().unwrap_or("cpu_16gb").to_string();
     let (editor, vision) = recommended_models(&tier);
     let alive = ollama_alive().await;
     let installed_models = if alive { ollama_models().await } else { Vec::new() };
@@ -437,7 +443,7 @@ pub async fn component_report() -> Value {
     let ollama_bin = find_tool("ollama").is_some();
     let os = std::env::consts::OS;
     let whisper_supported = whisper_asset_name().is_some() || (cfg!(target_os = "macos") && brew_available());
-    let models_gb = (if has(&editor) { 0.0 } else { approx_model_gb(&editor) }) + (if has(&vision) { 0.0 } else { approx_model_gb(&vision) });
+    let models_gb = (if has(&editor) { 0.0 } else { approx_model_gb(&editor) }) + (if vision == editor || has(&vision) { 0.0 } else { approx_model_gb(&vision) });
     let free_gb = free_disk_gb(&home_dir());
     let comps = vec![
         json!({"id": "ffmpeg", "name": "FFmpeg (video engine)", "required": true, "installed": ffmpeg, "approx_mb": 140, "supported": true}),
@@ -445,7 +451,7 @@ pub async fn component_report() -> Value {
         json!({"id": "ollama", "name": "Ollama (free local AI engine)", "required": true, "installed": ollama_bin || alive, "running": alive, "approx_mb": if cfg!(windows) { 1200 } else { 1600 }, "supported": true}),
         json!({"id": "whisper", "name": "Whisper speech-to-text (word captions)", "required": false, "installed": whisper_ready(), "approx_mb": 160, "supported": whisper_supported,
                "note": if whisper_supported { "" } else { "No prebuilt whisper.cpp for this OS/CPU — point STT_BASE_URL at a faster-whisper server instead." }}),
-        json!({"id": "models", "name": format!("AI models: {editor} (editor) + {vision} (VL Eyes)"), "required": true, "installed": has(&editor) && has(&vision),
+        json!({"id": "models", "name": if editor == vision { format!("Local AI ({editor}), writes and looks") } else { format!("Local AI ({editor} writes, {vision} looks)") }, "required": true, "installed": has(&editor) && has(&vision),
                "editor_model": editor, "vision_model": vision, "approx_mb": (models_gb * 1000.0) as u64, "supported": true}),
         json!({"id": "cloudflared", "name": "Cloudflare Tunnel (optional — phone access outside Wi-Fi)", "required": false, "optional": true, "installed": find_tool("cloudflared").is_some(), "approx_mb": 40, "supported": true}),
         json!({"id": "obsidian", "name": "Obsidian (optional — a nice way to read CutLoop's notes)", "required": false, "optional": true, "installed": crate::library::obsidian_app().is_some(), "approx_mb": 340,
@@ -760,7 +766,7 @@ async fn pull_model(ctx: &JobCtx, model: &str, from: f64, to: f64) -> Result<(),
 async fn install_models(ctx: &JobCtx, editor: &str, vision: &str, from: f64, to: f64) -> Result<(String, String), String> {
     ensure_ollama_running().await?;
     let have = ollama_models().await;
-    let need_gb: f64 = [editor, vision].iter().filter(|m| !have.contains(&normalize_model(m))).map(|m| approx_model_gb(m)).sum();
+    let need_gb: f64 = [editor, vision][..if editor == vision { 1 } else { 2 }].iter().filter(|m| !have.contains(&normalize_model(m))).map(|m| approx_model_gb(m)).sum();
     let free = free_disk_gb(&home_dir());
     if need_gb > 0.0 && free < need_gb + 3.0 {
         return Err(format!("Not enough disk space for the AI models: need ~{need_gb:.0} GB + 3 GB headroom, only {free:.0} GB free"));
@@ -997,14 +1003,14 @@ mod tests {
         assert_eq!(normalize_model("qwen3:14b"), "qwen3:14b");
         assert_eq!(approx_model_gb("qwen3:14b"), 9.3);
         assert_eq!(approx_model_gb("unknown-model:1b"), 8.0);
-        let f = model_fallbacks("qwen2.5-omni:7b", true);
-        assert_eq!(f[0], "qwen2.5-omni:7b");
-        assert!(f.contains(&"qwen2.5vl:7b".to_string()));
-        assert_eq!(model_fallbacks("qwen3:14b", false).iter().filter(|m| *m == "qwen3:14b").count(), 1, "no duplicate fallback");
-        let (e, v) = recommended_models("gpu_8_12gb");
-        assert_eq!((e.as_str(), v.as_str()), ("qwen3:14b", "qwen2.5vl:7b"));
-        let (e2, _) = recommended_models("cluster_48_500gb");
-        assert_eq!(e2, "qwen3:14b", "non-Ollama tiers get a local Ollama fallback");
+        let f = model_fallbacks("qwen3.5:9b", true);
+        assert_eq!(f[0], "qwen3.5:9b");
+        assert!(f.contains(&"qwen2.5vl:3b".to_string()));
+        assert_eq!(model_fallbacks("qwen3:4b", false).iter().filter(|m| *m == "qwen3:4b").count(), 1, "no duplicate fallback");
+        let (e, v) = recommended_models("gpu_8gb");
+        assert_eq!((e.as_str(), v.as_str()), ("qwen3.5:4b", "qwen3.5:4b"));
+        assert_eq!(recommended_models("cluster_48_500gb").0, "qwen3.6:27b", "non-Ollama tiers get a local Ollama fallback");
+        assert_eq!(recommended_models("openrouter_cloud").0, "qwen3-vl:2b-instruct");
     }
 
     #[test]

@@ -362,14 +362,14 @@ fn push_audio_post(fc: &mut Vec<String>, extra_inputs: &mut Vec<String>, mut nex
     fc.push(format!("[{cur}]alimiter=limit=0.89:level=0,aformat=sample_fmts=fltp:channel_layouts=stereo[aout]"));
 }
 
-fn layout_filter(i: usize, j: usize, cut: &Value, comp: &Value) -> Vec<String> {
+fn layout_filter(i: usize, cut: &Value, comp: &Value) -> Vec<String> {
     let default_mode = comp["mode"].as_str().unwrap_or("full_action");
     let mode = cut["layout_mode"].as_str().unwrap_or(default_mode);
     let top_ratio = comp["split_ratio_top"].as_f64().unwrap_or(0.44).clamp(0.2, 0.8);
     let top_h = (((1920.0 * top_ratio) / 2.0).round() as i64) * 2;
     let bot_h = 1920 - top_h;
-    let src = format!("vr{i}_{j}");
-    let dst = format!("vseg{i}_{j}");
+    let src = format!("vr{i}");
+    let dst = format!("vseg{i}");
     if mode == "split_facecam" {
         let fcb = if cut["facecam_crop"].is_object() { &cut["facecam_crop"] } else { &comp["facecam_crop"] };
         let gpb = if cut["gameplay_crop"].is_object() { &cut["gameplay_crop"] } else { &comp["gameplay_crop"] };
@@ -377,10 +377,10 @@ fn layout_filter(i: usize, j: usize, cut: &Value, comp: &Value) -> Vec<String> {
         let (fx, fy, fw, fh) = (g(fcb, "x", 0), g(fcb, "y", 0), g(fcb, "w", 480).max(16), g(fcb, "h", 270).max(16));
         let (gx, gy, gw, gh) = (g(gpb, "x", 420), g(gpb, "y", 0), g(gpb, "w", 1080).max(16), g(gpb, "h", 1080).max(16));
         vec![
-            format!("[{src}]split=2[vt{i}_{j}][vb{i}_{j}]"),
-            format!("[vt{i}_{j}]crop=min({fw}\\,iw):min({fh}\\,ih):min({fx}\\,iw-16):min({fy}\\,ih-16),scale=1080:{top_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{top_h}[top{i}_{j}]"),
-            format!("[vb{i}_{j}]crop=min({gw}\\,iw):min({gh}\\,ih):min({gx}\\,iw-16):min({gy}\\,ih-16),scale=1080:{bot_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{bot_h}[bot{i}_{j}]"),
-            format!("[top{i}_{j}][bot{i}_{j}]vstack=inputs=2,fps=60,setsar=1[{dst}]"),
+            format!("[{src}]split=2[vt{i}][vb{i}]"),
+            format!("[vt{i}]crop=min({fw}\\,iw):min({fh}\\,ih):min({fx}\\,iw-16):min({fy}\\,ih-16),scale=1080:{top_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{top_h}[top{i}]"),
+            format!("[vb{i}]crop=min({gw}\\,iw):min({gh}\\,ih):min({gx}\\,iw-16):min({gy}\\,ih-16),scale=1080:{bot_h}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:{bot_h}[bot{i}]"),
+            format!("[top{i}][bot{i}]vstack=inputs=2,fps=60,setsar=1[{dst}]"),
         ]
     } else if mode == "fit" {
         // The whole picture (or one part of it) on a soft, darker copy of itself.
@@ -388,11 +388,11 @@ fn layout_filter(i: usize, j: usize, cut: &Value, comp: &Value) -> Vec<String> {
         let g = |k: &str| part[k].as_f64().map(|v| v.round() as i64).unwrap_or(0).max(0);
         let crop = if part.is_object() && g("w") >= 16 && g("h") >= 16 { format!("crop=min({}\\,iw):min({}\\,ih):min({}\\,iw-16):min({}\\,ih-16),", g("w"), g("h"), g("x"), g("y")) } else { String::new() };
         vec![
-            format!("[{src}]{crop}split=2[fb{i}_{j}][ff{i}_{j}]"),
+            format!("[{src}]{crop}split=2[fb{i}][ff{i}]"),
             // Blurring a tiny copy and blowing it up looks the same and costs almost nothing.
-            format!("[fb{i}_{j}]scale=108:192:force_original_aspect_ratio=increase,crop=108:192,boxblur=5:2,scale=1080:1920:flags=bicubic,eq=brightness=-0.10:saturation=0.9[bg{i}_{j}]"),
-            format!("[ff{i}_{j}]scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos[fg{i}_{j}]"),
-            format!("[bg{i}_{j}][fg{i}_{j}]overlay=(W-w)/2:(H-h)/2,fps=60,setsar=1[{dst}]"),
+            format!("[fb{i}]scale=108:192:force_original_aspect_ratio=increase,crop=108:192,boxblur=5:2,scale=1080:1920:flags=bicubic,eq=brightness=-0.10:saturation=0.9[bg{i}]"),
+            format!("[ff{i}]scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos[fg{i}]"),
+            format!("[bg{i}][fg{i}]overlay=(W-w)/2:(H-h)/2,fps=60,setsar=1[{dst}]"),
         ]
     } else if mode == "full_facecam" {
         let fx = cut["focus_x"].as_f64().or_else(|| comp["focus_x"].as_f64()).unwrap_or(0.5).clamp(0.0, 1.0);
@@ -416,17 +416,21 @@ pub fn build_vod_args(plan: &Value, src: &str, has_audio: bool, cuts: &[CutSpec]
         args.extend(["-ss".into(), format!("{:.3}", c.start), "-t".into(), format!("{:.3}", (c.end - c.start).max(0.05)), "-i".into(), src.to_string()]);
         let m = c.pieces.len().max(1);
         let spd = c.speed;
-        if m > 1 {
-            fc.push(format!("[{i}:v]split={m}{}", (0..m).map(|j| format!("[vs{i}_{j}]")).collect::<String>()));
-            if has_audio {
-                fc.push(format!("[{i}:a]asplit={m}{}", (0..m).map(|j| format!("[as{i}_{j}]")).collect::<String>()));
-            }
+        if m > 1 && has_audio {
+            fc.push(format!("[{i}:a]asplit={m}{}", (0..m).map(|j| format!("[as{i}_{j}]")).collect::<String>()));
         }
+        // The picture goes through once: drop what was cut out and close the gaps. A chain of its own for
+        // every piece would keep whole seconds of full-size frames waiting in memory (2.5 GB became 0.8).
+        let keep: Vec<String> = c.pieces.iter().map(|(ps, pe)| format!("gte(t,{ps:.3})*lt(t,{pe:.3})")).collect();
+        let mut before = 0.0;
+        let gaps: String = c.pieces.iter().map(|(ps, pe)| {
+            let gap = ps - std::mem::replace(&mut before, *pe);
+            format!("-{gap:.3}*gte(T,{ps:.3})")
+        }).collect();
+        fc.push(format!("[{i}:v]select='{}',setpts='(T{gaps})/{spd:.3}/TB'[vr{i}]", keep.join("+")));
+        fc.extend(layout_filter(i, &c.cut, comp));
+        v_segs.push(format!("[vseg{i}]"));
         for (j, (ps, pe)) in c.pieces.iter().enumerate() {
-            let vin = if m > 1 { format!("vs{i}_{j}") } else { format!("{i}:v") };
-            fc.push(format!("[{vin}]trim=start={ps:.3}:end={pe:.3},setpts=(PTS-STARTPTS)/{spd:.3}[vr{i}_{j}]"));
-            fc.extend(layout_filter(i, j, &c.cut, comp));
-            v_segs.push(format!("[vseg{i}_{j}]"));
             if has_audio {
                 let ain = if m > 1 { format!("as{i}_{j}") } else { format!("{i}:a") };
                 // A hair of fade on every join, or each cut clicks.
@@ -438,8 +442,7 @@ pub fn build_vod_args(plan: &Value, src: &str, has_audio: bool, cuts: &[CutSpec]
         }
     }
 
-    let n = v_segs.len();
-    fc.push(format!("{}concat=n={n}:v=1:a=0[vcat]", v_segs.join("")));
+    fc.push(format!("{}concat=n={}:v=1:a=0[vcat]", v_segs.join(""), v_segs.len()));
     let bar = plan["extras"]["bar"].as_bool().unwrap_or(false);
     let zoom = crate::extras::zoom_filter(output.zooms);
     let steps: Vec<String> = [(!zoom.is_empty()).then_some(zoom), ass_file.map(|f| format!("ass={f}")), Some("format=yuv420p".into())].into_iter().flatten().collect();
@@ -449,8 +452,9 @@ pub fn build_vod_args(plan: &Value, src: &str, has_audio: bool, cuts: &[CutSpec]
     }
     if has_audio {
         fc.push(format!(
-            "{}concat=n={n}:v=0:a=1,loudnorm=I={:.1}:TP={:.1}:LRA=11,aresample=48000[adialog]",
+            "{}concat=n={}:v=0:a=1,loudnorm=I={:.1}:TP={:.1}:LRA=11,aresample=48000[adialog]",
             a_segs.join(""),
+            a_segs.len(),
             post.target_lufs,
             post.true_peak
         ));
@@ -1044,9 +1048,10 @@ mod tests {
         assert!(joined.contains("-ss 100.000 -t 10.000 -i /src.mp4"));
         assert!(joined.contains("-ss 200.000 -t 5.000 -i /src.mp4"));
         let fc = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
-        assert!(fc.contains("[0:v]split=2[vs0_0][vs0_1]"));
+        assert!(fc.contains("[0:v]select='gte(t,0.000)*lt(t,4.000)+gte(t,5.000)*lt(t,10.000)',setpts='(T-0.000*gte(T,0.000)-1.000*gte(T,5.000))/1.000/TB'[vr0]"), "{fc}");
         assert!(fc.contains("[0:a]asplit=2"));
-        assert!(fc.contains("concat=n=3:v=1:a=0[vcat]"));
+        assert!(fc.contains("[vseg0][vseg1]concat=n=2:v=1:a=0[vcat]"));
+        assert!(fc.contains("[aseg0_0][aseg0_1][aseg1_0]concat=n=3:v=0:a=1"));
         assert!(fc.contains("[vcat]ass=cap.ass,format=yuv420p[vout]"));
         assert!(fc.contains("vstack=inputs=2"));
         assert!(fc.contains("loudnorm=I=-14.0:TP=-1.5"));

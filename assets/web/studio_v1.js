@@ -230,7 +230,7 @@
       if (step2Note) step2Note.innerHTML = `<strong>☁️ Cloud AI selected!</strong> Paste your API key below (you can also switch between Claude, Gemini, or OpenRouter in Advanced Settings).`;
       applySelectedTierToInputs();
     } else {
-      const rec = hwCache?.recommended_tier || "gpu_8_12gb";
+      const rec = hwCache?.recommended_tier || "cpu_16gb";
       selectedTierId = rec.includes("openrouter") || rec.includes("claude") || rec.includes("gemini") || rec.includes("antigravity") ? "cpu_16gb" : rec;
       instBox?.classList.remove("hidden");
       keyWrap?.classList.add("hidden");

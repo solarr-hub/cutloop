@@ -12,11 +12,18 @@ All notable changes to **CutLoop** are documented in this file.
 - **Study a niche** reads YouTube's public search and says how it looks.
 - **Go online** puts the dashboard on your own domain through Cloudflare. It needs a CutLoop password first.
 - **Terminal version**: `cutloop start`, `status`, `track`, `study`, `tell`, `notes`, `address` and `ui`.
+- **Caption looks**: 16 to pick from, each playing on your own stream. Make your own, use your own fonts, share one as a small file.
+- **Change a clip** without starting over: cross out words, fix spelling, another shape, zoom, progress bar, a name, or go back to an older version.
+- **The face finder** frames the camera and the game by itself. Draw the box yourself if it's wrong. On Windows it uses the one built into Windows.
+- **Search** everything that was said and clip it. **Make all** turns every Good into a clip in one tap.
+- **Game mode** waits while a game is full screen. **Free up space** shows what's using the disk.
 - **Posting calendar**, **voices**, **titles and first lines**, and a choice of **writing AI**.
 - One-line installers for Windows, Windows Server, Mac, Linux, Linux servers and Proxmox. Each checks the download against its checksum.
 - Builds for Linux on ARM and Macs with Intel.
 
 ### Changed
+- **New AI picks.** One model now writes and looks, so there's one download, and each pick fits its computer. The old list had two names Ollama doesn't have, and a 9.3 GB model for 8 GB cards.
+- **Lighter.** On one real clip with four cuts, making the video went from 2.5 GB of memory to 0.8 GB. Checking a finished 19 second clip takes about a third of the processor time it did. Long streams are listened to ten minutes at a time, helper programs run at low priority, and the AI leaves the graphics card 45 seconds after it's done.
 - New installs keep everything in one folder (`%LOCALAPPDATA%\CutLoop`, `~/Library/Application Support/CutLoop` or `~/.local/share/cutloop`). If you already have CutLoop data next to the program or in the folder you start it from, it stays there.
 - The Linux server installer sets a password. It used to put CutLoop on your network with no lock.
 - CutLoop warns you when it's open to your network without a password.

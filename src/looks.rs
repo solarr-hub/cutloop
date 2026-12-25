@@ -6,7 +6,7 @@
 use crate::captions::{self, CaptionStyle, LOOK_KEYS, Word};
 use crate::{config, db, jobs, vault};
 use axum::extract::{Multipart, Path as AxPath, Query};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -416,7 +416,7 @@ fn backdrop(channel: &str) -> Option<PathBuf> {
     newest(&newest(&dir, true)?, false)
 }
 
-pub async fn preview(style: &CaptionStyle, back: Option<PathBuf>) -> Result<Vec<u8>, String> {
+pub async fn preview(style: &CaptionStyle, back: Option<PathBuf>) -> Result<PathBuf, String> {
     use sha2::{Digest, Sha256};
     let mut st = style.clone();
     st.safe_y_px = 300;
@@ -427,8 +427,8 @@ pub async fn preview(style: &CaptionStyle, back: Option<PathBuf>) -> Result<Vec<
     let key: String = h.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect();
     let dir = config::data_dir().join("cache").join("looks");
     let file = dir.join(format!("{key}.mp4"));
-    if let Ok(b) = tokio::fs::read(&file).await {
-        return Ok(b);
+    if file.is_file() {
+        return Ok(file);
     }
     let _permit = PREVIEW_SLOTS.acquire().await.map_err(|e| e.to_string())?;
     tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
@@ -460,8 +460,14 @@ pub async fn preview(style: &CaptionStyle, back: Option<PathBuf>) -> Result<Vec<
         return Err(String::from_utf8_lossy(&out.stderr).chars().take(300).collect());
     }
     tidy_cache(&dir);
-    tokio::fs::rename(dir.join(&tmp), &file).await.map_err(|e| e.to_string())?;
-    tokio::fs::read(&file).await.map_err(|e| e.to_string())
+    // Two of the same at once: whichever finished first is fine.
+    if let Err(e) = tokio::fs::rename(dir.join(&tmp), &file).await {
+        let _ = tokio::fs::remove_file(dir.join(&tmp)).await;
+        if !file.is_file() {
+            return Err(e.to_string());
+        }
+    }
+    Ok(file)
 }
 
 /// Dragging a slider makes many previews; keep the newest couple of hundred.
@@ -475,7 +481,7 @@ fn tidy_cache(dir: &Path) {
     }
 }
 
-async fn api_preview(Query(q): Query<PreviewQuery>) -> Response {
+async fn api_preview(headers: HeaderMap, Query(q): Query<PreviewQuery>) -> Response {
     let style = if q.style.is_empty() {
         match all().into_iter().find(|l| l.id == q.look) {
             Some(l) => Value::Object(l.style),
@@ -488,7 +494,12 @@ async fn api_preview(Query(q): Query<PreviewQuery>) -> Response {
         }
     };
     match preview(&CaptionStyle::from_value(&style), backdrop(&q.channel)).await {
-        Ok(b) => ([(header::CONTENT_TYPE, "video/mp4"), (header::CACHE_CONTROL, "private, max-age=600")], b).into_response(),
+        Ok(file) => {
+            // In parts when asked for: Safari won't play a video any other way.
+            let mut r = crate::server::stream_file(&file, &headers, "video/mp4").await;
+            r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=600"));
+            r
+        }
         Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }

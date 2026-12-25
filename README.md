@@ -63,6 +63,23 @@ docker compose exec cutloop cutloop set-password
 
 It looks at how loud it got, how fast chat was moving, what was said, and the parts viewers replayed. Each card says why it was picked. Tap **Good** or **Bad**, press **Make clip**, and you get an upright video with captions.
 
+## Make it look like yours
+
+<img src="docs/img/looks.jpg" alt="Sixteen caption looks, each one playing on the stream you're clipping" width="100%">
+
+There are 16 caption looks, and you see each one move on your own stream before you pick. Change the font, colours, motion and boxes to make your own, use your own font files, and share a look as one small file.
+
+Then change anything about a clip:
+
+- **Edit the words.** Tap a word to cut it out of the video. Fix a wrong one, and it can remember the spelling.
+- **Shape.** It finds the streamer's camera and puts the face on top with the game below. If it's wrong, drag a box once and it remembers for that streamer.
+- **Zoom, bar and name.** Zoom in on the loud moments, add a progress bar, put a name on it.
+- **Older versions.** Every change is kept, so you can go back.
+
+Looking for one thing they said? Type it, and clip it right there.
+
+If you play on the same computer, CutLoop waits while a game fills the screen and carries on when you're done.
+
 ## See what's working
 
 <img src="docs/img/numbers.jpg" alt="The Numbers page: total views, what to do next, and how each video did" width="100%">

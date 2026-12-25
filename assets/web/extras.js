@@ -27,7 +27,9 @@
   }
   async function openLooks(c) { clip = c || null; await loadLooks(); pick = L.current || ""; $("lErr").textContent = ""; $("lAlways").checked = false; drawLooks(); if (!$("looks").open) $("looks").showModal(); $("lGrid").querySelector(".on")?.scrollIntoView({ block: "center" }); }
   $("looks").addEventListener("close", () => { for (const v of $("lGrid").querySelectorAll("video")) v.pause(); });
-  $("looksBtn").addEventListener("click", guard(() => openLooks(null)));
+  // The page may still be loading when somebody is quick.
+  const ready = async () => { if (!state()) await load(); if (!state()) throw new Error("CutLoop isn't answering. Is it still open?"); };
+  $("looksBtn").addEventListener("click", guard(async () => { await ready(); return openLooks(null); }));
   $("lGrid").addEventListener("click", inside("lErr", async (e) => {
     const box = e.target.closest("[data-look]"); if (!box) return;
     const l = L.looks.find((x) => x.id === box.dataset.look), what = e.target.dataset.l;
@@ -76,7 +78,7 @@
   }
   function showMine(wait = 350) {
     clearTimeout(showT);
-    showT = setTimeout(() => { const v = $("mShow"); v.src = show({ style: S }); if (calm.matches) v.controls = true; else v.play().catch(() => {}); }, wait);
+    showT = setTimeout(() => { const v = $("mShow"); v.src = show({ style: S }) + (calm.matches ? "#t=0.9" : ""); if (calm.matches) v.controls = true; else v.play().catch(() => {}); }, wait);
   }
   function openMaker(l) {
     editing = l?.mine ? l.id : ""; S = { ...(l || L.looks.find((x) => x.id === pick) || L.looks[0]).style };
@@ -196,7 +198,7 @@
   // ------------------------------------------------------------ find something they said
   let hits = [], seekT, asked = 0;
   const seek = async () => {
-    const q = $("seekFor").value.trim(), n = ++asked; $("seekOff").hidden = !q;
+    const q = $("seekFor").value.trim(), n = ++asked; $("seekOff").hidden = !q; await ready();
     if (q.length < 2) { $("found").hidden = true; $("found").innerHTML = ""; return; }
     const d = await api(`/api/wall/search?channel=${id(state().channel)}&q=${id(q)}`); if (n !== asked) return;
     hits = d.hits; $("found").hidden = false;

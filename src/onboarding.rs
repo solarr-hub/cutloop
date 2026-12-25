@@ -159,56 +159,76 @@ pub fn model_tiers() -> Vec<Value> {
             "recommended_channels": 3,
             "notes": "Runs on ANY laptop or weak PC using $0 free-tier OpenRouter models with zero GPU required."
         }),
+        // One model does both jobs, writing and looking, so there is one download and nothing to swap.
+        // Each pick leaves about 2 GB of the card free for the desktop, the pictures and the conversation.
+        // Sizes come from Ollama's own registry (checked December 2026).
+        json!({
+            "id": "small_8gb",
+            "name": "Small computer, 8 GB of memory",
+            "min_ram_gb": 6,
+            "min_vram_gb": 0,
+            "provider": "ollama",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "editor_model": "qwen3-vl:2b-instruct",
+            "alt_editor_models": ["qwen3.5:2b"],
+            "vision_model": "qwen3-vl:2b-instruct",
+            "alt_vision_models": ["qwen3.5:2b"],
+            "packaging_model": "qwen3-vl:2b-instruct",
+            "recommended_preset": "solo_creator",
+            "recommended_agents": 2,
+            "recommended_channels": 2,
+            "notes": "1.9 GB. Slow but it works, and nothing leaves your computer."
+        }),
         json!({
             "id": "cpu_16gb",
-            "name": "CPU + 16 GB RAM (No GPU)",
+            "name": "No graphics card, 16 GB of memory",
             "min_ram_gb": 12,
             "min_vram_gb": 0,
             "provider": "ollama",
             "base_url": "http://127.0.0.1:11434/v1",
-            "editor_model": "qwen3:8b",
-            "alt_editor_models": ["qwen3:4b", "gemma3:4b", "phi4-mini", "llama3.2:3b"],
-            "vision_model": "qwen2.5vl:3b",
-            "alt_vision_models": ["gemma3:4b"],
-            "packaging_model": "qwen3:4b",
+            "editor_model": "qwen3.5:4b",
+            "alt_editor_models": ["qwen3-vl:4b-instruct", "ministral-3:3b"],
+            "vision_model": "qwen3.5:4b",
+            "alt_vision_models": ["qwen3-vl:4b-instruct", "ministral-3:3b"],
+            "packaging_model": "qwen3.5:4b",
             "recommended_preset": "solo_creator",
             "recommended_agents": 2,
             "recommended_channels": 2,
-            "notes": "100% free local CPU+RAM mode using Q4_K_M GGUF + CPU libx264 rendering."
+            "notes": "3.3 GB. Runs on the processor."
         }),
         json!({
             "id": "cpu_32_64gb",
-            "name": "CPU + 32-64 GB RAM (No GPU)",
+            "name": "No graphics card, 32 GB of memory or more",
             "min_ram_gb": 28,
             "min_vram_gb": 0,
             "provider": "ollama",
             "base_url": "http://127.0.0.1:11434/v1",
-            "editor_model": "qwen3:30b-a3b",
-            "alt_editor_models": ["qwen3:14b", "gemma3:27b", "deepseek-r1:14b"],
-            "vision_model": "qwen2.5vl:7b",
-            "alt_vision_models": ["minicpm-v"],
-            "packaging_model": "qwen3:8b",
+            "editor_model": "gemma4:26b-a4b-it-qat",
+            "alt_editor_models": ["qwen3.5:9b", "qwen3.5:4b"],
+            "vision_model": "gemma4:26b-a4b-it-qat",
+            "alt_vision_models": ["qwen3.5:9b", "qwen3.5:4b"],
+            "packaging_model": "gemma4:26b-a4b-it-qat",
             "recommended_preset": "growth_squad",
             "recommended_agents": 4,
             "recommended_channels": 5,
-            "notes": "Qwen3-30B-A3B MoE only activates 3B params per token — super fast even on pure CPU!"
+            "notes": "15.6 GB. A big model that only uses a small part of itself for each word, so a processor can keep up."
         }),
         json!({
             "id": "cpu_128gb_server",
-            "name": "CPU + 128 GB+ RAM Headless Server (No GPU)",
+            "name": "Big server, 128 GB of memory, no graphics card",
             "min_ram_gb": 96,
             "min_vram_gb": 0,
             "provider": "ollama",
             "base_url": "http://127.0.0.1:11434/v1",
-            "editor_model": "qwen3:30b-a3b",
-            "alt_editor_models": ["qwen3:32b", "llama3.3:70b", "qwen2.5:72b", "deepseek-r1:70b"],
-            "vision_model": "qwen2.5vl:7b",
-            "alt_vision_models": ["qwen2.5vl:32b"],
-            "packaging_model": "qwen3:14b",
+            "editor_model": "qwen3.6:35b-a3b",
+            "alt_editor_models": ["gemma4:26b-a4b-it-qat", "qwen3.5:122b"],
+            "vision_model": "qwen3.6:35b-a3b",
+            "alt_vision_models": ["gemma4:26b-a4b-it-qat", "qwen3.5:122b"],
+            "packaging_model": "qwen3.6:35b-a3b",
             "recommended_preset": "growth_squad",
             "recommended_agents": 8,
             "recommended_channels": 12,
-            "notes": "Keeps Editor + VL Eyes loaded simultaneously in RAM with zero model swapping. Pair with AUTO_UPDATE=true!"
+            "notes": "22.6 GB. Same trick, larger model."
         }),
         json!({
             "id": "gpu_budget_p40",
@@ -229,38 +249,72 @@ pub fn model_tiers() -> Vec<Value> {
             "notes": "Tesla P40 (24GB Pascal) shines with llama.cpp GGUF Q4_K_M (--ngl 99) & supports NVENC H.264! Use llama.cpp/Ollama instead of FP16 vLLM."
         }),
         json!({
-            "id": "gpu_8_12gb",
-            "name": "8-12 GB VRAM Consumer GPU (e.g. RTX 4070 / 3060 12GB)",
-            "min_ram_gb": 16,
-            "min_vram_gb": 8,
+            "id": "gpu_4gb",
+            "name": "Graphics card with 4 GB",
+            "min_ram_gb": 8,
+            "min_vram_gb": 3.5,
             "provider": "ollama",
             "base_url": "http://127.0.0.1:11434/v1",
-            "editor_model": "qwen3:14b",
-            "alt_editor_models": ["qwen3:8b", "gemma3:12b", "deepseek-r1:8b"],
-            "vision_model": "qwen2.5vl:7b",
-            "alt_vision_models": ["qwen3-vl:8b"],
-            "packaging_model": "qwen3:8b",
+            "editor_model": "qwen3-vl:2b-instruct",
+            "alt_editor_models": ["qwen3.5:2b"],
+            "vision_model": "qwen3-vl:2b-instruct",
+            "alt_vision_models": ["qwen3.5:2b"],
+            "packaging_model": "qwen3-vl:2b-instruct",
+            "recommended_preset": "solo_creator",
+            "recommended_agents": 3,
+            "recommended_channels": 3,
+            "notes": "1.9 GB. Fits next to everything else on a small card."
+        }),
+        json!({
+            "id": "gpu_8gb",
+            "name": "Graphics card with 6 to 8 GB",
+            "min_ram_gb": 8,
+            "min_vram_gb": 5.5,
+            "provider": "ollama",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "editor_model": "qwen3.5:4b",
+            "alt_editor_models": ["qwen3-vl:4b-instruct", "qwen3.5:9b"],
+            "vision_model": "qwen3.5:4b",
+            "alt_vision_models": ["qwen3-vl:4b-instruct", "qwen3.5:9b"],
+            "packaging_model": "qwen3.5:4b",
             "recommended_preset": "growth_squad",
             "recommended_agents": 5,
             "recommended_channels": 6,
-            "notes": "Fast NVENC 60fps rendering + crisp 14B Q4 editing + 7B VL Eyes locally at $0 API cost."
+            "notes": "3.3 GB. A 9B model does not quite fit an 8 GB card once Windows has taken its share, and half on the card is much slower."
         }),
         json!({
-            "id": "gpu_16_24gb",
-            "name": "16-24 GB VRAM GPU (RTX 3090 / 4090 / 5090)",
-            "min_ram_gb": 32,
-            "min_vram_gb": 16,
+            "id": "gpu_12_16gb",
+            "name": "Graphics card with 10 to 16 GB",
+            "min_ram_gb": 16,
+            "min_vram_gb": 9.5,
             "provider": "ollama",
             "base_url": "http://127.0.0.1:11434/v1",
-            "editor_model": "qwen3-coder:30b-a3b",
-            "alt_editor_models": ["qwen3:32b", "gemma3:27b", "mistral-small-3.1"],
-            "vision_model": "qwen2.5-omni:7b",
-            "alt_vision_models": ["qwen3-vl:8b", "minicpm-o-2.6"],
-            "packaging_model": "qwen3:14b",
+            "editor_model": "qwen3.5:9b",
+            "alt_editor_models": ["qwen3-vl:8b-instruct", "gemma4:12b-it-qat"],
+            "vision_model": "qwen3.5:9b",
+            "alt_vision_models": ["qwen3-vl:8b-instruct", "gemma4:12b-it-qat"],
+            "packaging_model": "qwen3.5:9b",
+            "recommended_preset": "growth_squad",
+            "recommended_agents": 5,
+            "recommended_channels": 6,
+            "notes": "6.6 GB. Fits whole, with room for the listener."
+        }),
+        json!({
+            "id": "gpu_24gb",
+            "name": "Graphics card with 20 GB or more",
+            "min_ram_gb": 16,
+            "min_vram_gb": 19,
+            "provider": "ollama",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "editor_model": "qwen3.6:27b",
+            "alt_editor_models": ["gemma4:26b-a4b-it-qat", "qwen3.5:9b"],
+            "vision_model": "qwen3.6:27b",
+            "alt_vision_models": ["gemma4:26b-a4b-it-qat", "qwen3.5:9b"],
+            "packaging_model": "qwen3.6:27b",
             "recommended_preset": "growth_squad",
             "recommended_agents": 8,
             "recommended_channels": 12,
-            "notes": "Runs 30B MoE / 32B dense + Omni audio-video eyes + fast Unsloth LoRA fine-tuning."
+            "notes": "17.8 GB. The strongest pick that fits one card."
         }),
         json!({
             "id": "cluster_48_500gb",
@@ -282,27 +336,20 @@ pub fn model_tiers() -> Vec<Value> {
     ]
 }
 
-pub fn recommend_tier_id(total_ram_gb: f64, total_vram_gb: f64, gpu_names: &[String]) -> &'static str {
-    let has_legacy_p40 = gpu_names.iter().any(|g| {
-        let l = g.to_lowercase();
-        l.contains("p40") || l.contains("p100") || l.contains("m40") || l.contains("1080") || l.contains("1070") || l.contains("1060")
-    });
-    if total_vram_gb >= 44.0 {
-        "cluster_48_500gb"
-    } else if has_legacy_p40 && total_vram_gb >= 7.0 {
-        "gpu_budget_p40"
-    } else if total_vram_gb >= 15.0 {
-        "gpu_16_24gb"
-    } else if total_vram_gb >= 7.5 {
-        "gpu_8_12gb"
-    } else if total_ram_gb >= 96.0 {
-        "cpu_128gb_server"
-    } else if total_ram_gb >= 28.0 {
-        "cpu_32_64gb"
-    } else if total_ram_gb >= 12.0 {
-        "cpu_16gb"
-    } else {
-        "openrouter_cloud"
+/// What fits this computer. Anything local comes first: CutLoop is free and runs at home.
+pub fn recommend_tier_id(total_ram_gb: f64, total_vram_gb: f64) -> &'static str {
+    match (total_vram_gb, total_ram_gb) {
+        (v, _) if v >= 44.0 => "cluster_48_500gb",
+        (v, _) if v >= 19.0 => "gpu_24gb",
+        (v, _) if v >= 9.5 => "gpu_12_16gb",
+        (_, r) if r >= 96.0 => "cpu_128gb_server",
+        (v, _) if v >= 5.5 => "gpu_8gb",
+        (_, r) if r >= 28.0 => "cpu_32_64gb",
+        (v, _) if v >= 3.5 => "gpu_4gb",
+        (_, r) if r >= 12.0 => "cpu_16gb",
+        (_, r) if r >= 6.0 => "small_8gb",
+        // Under 6 GB nothing local is any good.
+        _ => "openrouter_cloud",
     }
 }
 
@@ -312,7 +359,7 @@ pub async fn scan_hardware_and_deps() -> Value {
     let gpus = snap["gpus"].as_array().cloned().unwrap_or_default();
     let total_vram_gb: f64 = gpus.iter().map(|g| g["mem_total_mb"].as_f64().unwrap_or(0.0) / 1024.0).sum();
     let gpu_names: Vec<String> = gpus.iter().filter_map(|g| g["name"].as_str().map(String::from)).collect();
-    let recommended_id = recommend_tier_id(total_ram_gb, total_vram_gb, &gpu_names);
+    let recommended_id = recommend_tier_id(total_ram_gb, total_vram_gb);
     let legacy_pascal_gpu = gpu_names.iter().any(|g| {
         let l = g.to_lowercase();
         l.contains("p40") || l.contains("p100") || l.contains("m40") || l.contains("1080") || l.contains("1070") || l.contains("1060")
@@ -465,11 +512,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tier_recommender_handles_p40_128gb_and_potato() {
-        assert_eq!(recommend_tier_id(64.0, 24.0, &["Tesla P40".into()]), "gpu_budget_p40");
-        assert_eq!(recommend_tier_id(128.0, 0.0, &[]), "cpu_128gb_server");
-        assert_eq!(recommend_tier_id(64.0, 12.0, &["NVIDIA GeForce RTX 4070".into()]), "gpu_8_12gb");
-        assert_eq!(recommend_tier_id(256.0, 500.0, &["H200".into()]), "cluster_48_500gb");
-        assert_eq!(recommend_tier_id(8.0, 0.0, &[]), "openrouter_cloud");
+    fn every_computer_gets_a_model_that_fits_it() {
+        for (ram, vram, want) in [
+            (4.0, 0.0, "openrouter_cloud"),
+            (7.8, 0.0, "small_8gb"),
+            (15.8, 0.0, "cpu_16gb"),
+            (31.7, 0.0, "cpu_32_64gb"),
+            (128.0, 0.0, "cpu_128gb_server"),
+            (15.8, 4.0, "gpu_4gb"),
+            (15.3, 7.96, "gpu_8gb"),
+            (64.0, 8.0, "gpu_8gb"),
+            (32.0, 12.0, "gpu_12_16gb"),
+            (32.0, 15.99, "gpu_12_16gb"),
+            (64.0, 24.0, "gpu_24gb"),
+            (256.0, 500.0, "cluster_48_500gb"),
+        ] {
+            assert_eq!(recommend_tier_id(ram, vram), want, "{ram} GB, {vram} GB card");
+            let tier = model_tiers().into_iter().find(|t| t["id"] == want).unwrap();
+            if tier["provider"] != "ollama" {
+                continue;
+            }
+            // One model for both jobs, of a known size, that leaves room to breathe.
+            let (write, look) = crate::installer::recommended_models(want);
+            assert_eq!(write, look);
+            let gb = crate::installer::approx_model_gb(&write);
+            assert_ne!(gb, crate::installer::approx_model_gb("never heard of it"), "{write} has no size");
+            let room = if want.starts_with("gpu") { vram - 1.9 } else { ram * 0.55 };
+            assert!(gb <= room, "{write} ({gb} GB) on {ram} GB, {vram} GB card");
+        }
     }
 }

@@ -1442,8 +1442,8 @@
     try { await saveEnv(u, "Saved publishing & scaling settings"); Object.keys(secrets).forEach((id) => { $(id).value = ""; }); loadProviders(); } catch (err) { toast(err.message); }
   });
   const PRESETS = {
-    ollama: { prov: "ollama", url: "http://127.0.0.1:11434/v1", model: "qwen3:14b", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen2.5vl:7b" },
-    cpu128: { prov: "ollama", url: "http://127.0.0.1:11434/v1", model: "qwen3:30b-a3b", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen2.5vl:7b" },
+    ollama: { prov: "ollama", url: "http://127.0.0.1:11434/v1", model: "qwen3.5:4b", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen3.5:4b" },
+    cpu128: { prov: "ollama", url: "http://127.0.0.1:11434/v1", model: "qwen3.6:35b-a3b", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen3.6:35b-a3b" },
     lmstudio: { prov: "lmstudio", url: "http://127.0.0.1:1234/v1", model: "qwen3-coder-30b-a3b", vurl: "http://127.0.0.1:1234/v1", vmodel: "qwen2.5-vl-7b" },
     vllm_glm: { prov: "vllm", url: "http://127.0.0.1:8000/v1", model: "glm-5.2", vurl: "http://127.0.0.1:8001/v1", vmodel: "Qwen/Qwen2.5-Omni-7B" },
     openpipe: { prov: "openpipe", url: "https://app.openpipe.ai/api/v1", model: "openpipe:your-model", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen2.5vl:7b" },

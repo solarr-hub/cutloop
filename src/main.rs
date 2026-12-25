@@ -51,6 +51,7 @@ MORE:
   cutloop setup [--yes] [--with-remote] Auto-install FFmpeg, yt-dlp, Ollama, Whisper + AI models
   cutloop bench <links.txt> <folder> [--words] [--hours <n>]
                                        Score the picks on real streams against YouTube's most-replayed data
+  cutloop face <video> <start> <end>   Show where it sees the streamer's face
   cutloop help                         Show this help
 
 ENV:
