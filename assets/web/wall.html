@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CutLoop</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#24101d">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="manifest" href="/static/manifest.json">
+<link rel="stylesheet" href="/static/wall.css">
+</head>
+<body>
+<form id="lock" class="lock" hidden>
+  <h1>CutLoop is locked</h1>
+  <label for="lockPass">Password</label>
+  <input id="lockPass" type="password" autocomplete="current-password" required>
+  <button class="btn go">Unlock</button>
+  <p id="lockErr" role="alert"></p>
+</form>
+
+<div id="app" hidden>
+  <header class="top">
+    <a class="logo" href="/" aria-label="CutLoop home">
+      <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M35 13.5A15.5 15.5 0 1 0 39.5 24" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="butt"/><path class="cut" d="M29 5l15 13" stroke-width="4"/></svg>
+      CutLoop
+    </a>
+    <label class="who">Clipping for <select id="channel"></select></label>
+    <span id="live" class="live">Connecting</span>
+    <button class="quiet" id="voicesBtn" type="button">Voices</button>
+    <a class="quiet" href="/studio">All tools</a>
+  </header>
+
+  <div id="setup" class="setup" hidden></div>
+
+  <section class="hero" aria-labelledby="heroTitle">
+    <form id="add" class="add">
+      <label for="link">Stream link</label>
+      <div class="addrow">
+        <input id="link" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Paste a YouTube or Twitch link">
+        <button class="btn go" id="addBtn">Find clips</button>
+        <button class="btn" type="button" id="pick">Use a video file</button>
+        <input id="file" type="file" accept="video/*,.mkv" hidden>
+      </div>
+    </form>
+    <div id="work" class="work" aria-live="polite"></div>
+    <div id="reel" class="reel" hidden>
+      <div class="reelhead">
+        <h1 id="heroTitle" class="tape"></h1>
+        <p id="heroMeta"></p>
+        <button class="quiet" id="rescan" type="button">Scan again</button>
+        <button class="quiet" id="dropStream" type="button">Delete stream</button>
+      </div>
+      <div class="plot" id="plot"><svg id="curve" role="img" aria-label="How exciting each part of the stream is"></svg><div id="tip" class="tip" hidden></div></div>
+    </div>
+    <div id="blank" class="blank" hidden>
+      <h1>Drop in a stream. Get a wall of clips.</h1>
+      <p>CutLoop listens for the loud bits, reads the chat, and lays the best moments out here. Tap Good or Bad and the next stream comes back closer to your taste.</p>
+    </div>
+  </section>
+
+  <main class="desk">
+    <div class="left">
+      <nav class="tabs" id="tabs" aria-label="Clip piles"></nav>
+      <div class="streams" id="streams"></div>
+      <div id="sortbar" class="sortbar" hidden>
+        <span id="sortmsg"></span>
+        <button class="btn go" id="resort" type="button">Re-sort my wall</button>
+      </div>
+      <div id="wall" class="wall"></div>
+      <p id="empty" class="empty" hidden></p>
+    </div>
+    <aside class="rail">
+      <section aria-labelledby="brainT">
+        <h2 id="brainT">Your taste</h2>
+        <p id="tally" class="tally"></p>
+        <ul id="learned"></ul>
+        <h3 id="editsT">Every new clip starts with</h3>
+        <ul id="edits"></ul>
+        <button class="quiet" id="forgetAll" type="button">Forget what I like</button>
+      </section>
+      <section aria-labelledby="watchT">
+        <h2 id="watchT">Watchlist</h2>
+        <p id="watchNote"></p>
+        <ul id="watch"></ul>
+        <form id="watchAdd" class="addrow"><label for="watchUrl" class="sr">Creator page</label><input id="watchUrl" type="text" autocomplete="off" spellcheck="false" placeholder="twitch.tv/name"><button class="btn">Watch</button></form>
+        <button class="quiet" id="watchToggle" type="button"></button>
+      </section>
+    </aside>
+  </main>
+</div>
+
+<dialog id="player" aria-labelledby="pTitle">
+  <div class="pwrap">
+    <div class="screen"><video id="pv" playsinline preload="metadata"></video><button id="pPlay" class="bigplay" type="button" aria-label="Play or pause"></button></div>
+    <div class="pside">
+      <div class="phead"><h2 id="pTitle"></h2><button class="quiet" id="pClose" type="button">Close</button></div>
+      <p id="pText" class="said"></p>
+      <ul id="pWhy" class="why"></ul>
+      <div class="trim">
+        <label for="tA">Start</label><button type="button" class="step" data-t="a-1" aria-label="Start one second earlier">&minus;</button><input id="tA" type="range" step="0.1"><button type="button" class="step" data-t="a+1" aria-label="Start one second later">+</button><output id="oA"></output>
+        <label for="tB">End</label><button type="button" class="step" data-t="b-1" aria-label="End one second earlier">&minus;</button><input id="tB" type="range" step="0.1"><button type="button" class="step" data-t="b+1" aria-label="End one second later">+</button><output id="oB"></output>
+      </div>
+      <p id="pLen" class="len"></p>
+      <fieldset class="layouts"><legend>Shape</legend>
+        <label><input type="radio" name="layout" value="full_action" checked><span>Game only</span></label>
+        <label><input type="radio" name="layout" value="split_facecam"><span>Face + game</span></label>
+        <label><input type="radio" name="layout" value="full_facecam"><span>Face only</span></label>
+      </fieldset>
+      <button class="btn go wide" id="pMake" type="button">Make this clip</button>
+      <div class="rate"><button class="btn bad" id="pBad" type="button">Bad</button><button class="btn good" id="pGood" type="button">Good</button></div>
+      <div id="pReasons"></div>
+      <p class="keys">Keys: <kbd>G</kbd> good, <kbd>B</kbd> bad, <kbd>M</kbd> make, <kbd>&larr;</kbd> <kbd>&rarr;</kbd> browse, <kbd>Space</kbd> play</p>
+    </div>
+  </div>
+</dialog>
+<dialog id="voices" aria-labelledby="vTitle">
+  <form class="vbox" id="vForm">
+    <div class="phead"><h2 id="vTitle"></h2><button class="quiet" id="vClose" type="button">Close</button></div>
+    <div id="vSay">
+      <label for="vText">What should it say?</label>
+      <textarea id="vText" rows="3"></textarea>
+      <div class="vrow"><label for="vAt">Starts at</label><input id="vAt" type="number" min="0" step="0.5" value="0"><span>seconds in. The game gets quieter while it talks.</span></div>
+    </div>
+    <fieldset class="vlist"><legend>Who's talking</legend><div id="vProviders"></div></fieldset>
+    <div id="vSetup"></div>
+    <div id="vPick" hidden><label for="vVoice">Voice</label><select id="vVoice"></select></div>
+    <p id="vErr" role="alert"></p>
+    <div class="vact"><button class="btn" id="vHear" type="button">Hear it</button><button class="btn go" id="vGo">Save</button><button class="quiet" id="vOff" type="button">Take the voice off</button></div>
+    <audio id="vAudio"></audio>
+  </form>
+</dialog>
+<div id="toast" class="toast" role="status" hidden></div>
+<script src="/static/wall.js"></script>
+</body>
+</html>

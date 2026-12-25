@@ -61,6 +61,7 @@ const MIGRATIONS: &[Migration] = &[
     m5_workflows_browser_v11,
     m6_board_comfy_advisor,
     m7_swarm_scheduler_kv,
+    m8_taste_and_watchlist,
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -556,6 +557,31 @@ fn m7_swarm_scheduler_kv(c: &Connection) -> rusqlite::Result<()> {
              updated_at REAL NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_swarm_slices_run ON swarm_slices(run_id, slice_index);",
+    )
+}
+
+fn m8_taste_and_watchlist(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS moment_judgements (
+             vod_id TEXT NOT NULL,
+             start_ds INTEGER NOT NULL,
+             end_ds INTEGER NOT NULL,
+             channel_slug TEXT NOT NULL,
+             data_json TEXT NOT NULL,
+             created_at REAL NOT NULL,
+             PRIMARY KEY (vod_id, start_ds, end_ds)
+         );
+         CREATE INDEX IF NOT EXISTS idx_judgements_channel ON moment_judgements(channel_slug, created_at);
+
+         CREATE TABLE IF NOT EXISTS watch_state (
+             channel_slug TEXT NOT NULL,
+             url TEXT NOT NULL,
+             last_checked REAL NOT NULL DEFAULT 0,
+             last_note TEXT NOT NULL DEFAULT '',
+             ok INTEGER NOT NULL DEFAULT 1,
+             seen_json TEXT NOT NULL DEFAULT '[]',
+             PRIMARY KEY (channel_slug, url)
+         );",
     )
 }
 
@@ -1161,6 +1187,10 @@ pub fn get_vod(id: &str) -> Option<VodRecord> {
         .flatten()
 }
 
+pub fn delete_vod(id: &str) -> Result<(), String> {
+    conn().execute("DELETE FROM vods WHERE id=?1", params![id]).map(|_| ()).map_err(|e| e.to_string())
+}
+
 pub fn list_vods(channel: Option<&str>) -> Vec<VodRecord> {
     let c = conn();
     let Ok(mut stmt) = c.prepare(&format!("SELECT {VOD_COLS} FROM vods ORDER BY created_at DESC LIMIT 200")) else {
@@ -1171,6 +1201,87 @@ pub fn list_vods(channel: Option<&str>) -> Vec<VodRecord> {
         Some(ch) => all.into_iter().filter(|v| v.channel_slug == ch).collect(),
         None => all,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Taste judgements & watchlist state
+// ---------------------------------------------------------------------------
+
+fn deciseconds(t: f64) -> i64 {
+    (t * 10.0).round() as i64
+}
+
+pub fn save_judgement(j: &crate::taste::Judgement) -> Result<(), String> {
+    let data = serde_json::to_string(j).map_err(|e| e.to_string())?;
+    conn()
+        .execute(
+            "INSERT INTO moment_judgements (vod_id,start_ds,end_ds,channel_slug,data_json,created_at) VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(vod_id,start_ds,end_ds) DO UPDATE SET data_json=excluded.data_json, channel_slug=excluded.channel_slug",
+            params![j.vod_id, deciseconds(j.start), deciseconds(j.end), j.channel_slug, data, now_f64()],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+pub fn delete_judgement(vod_id: &str, start: f64, end: f64) -> Result<bool, String> {
+    conn()
+        .execute("DELETE FROM moment_judgements WHERE vod_id=?1 AND start_ds=?2 AND end_ds=?3", params![vod_id, deciseconds(start), deciseconds(end)])
+        .map(|n| n > 0)
+        .map_err(|e| e.to_string())
+}
+
+pub fn clear_judgements(channel: &str) -> Result<usize, String> {
+    conn().execute("DELETE FROM moment_judgements WHERE channel_slug=?1", params![channel]).map_err(|e| e.to_string())
+}
+
+/// Every judgement of a channel, oldest first.
+pub fn list_judgements(channel: &str) -> Vec<crate::taste::Judgement> {
+    conn()
+        .prepare("SELECT data_json,created_at FROM moment_judgements WHERE channel_slug=?1 ORDER BY created_at")
+        .and_then(|mut s| s.query_map(params![channel], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))).map(|rows| rows.flatten().collect::<Vec<_>>()))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(d, t)| serde_json::from_str::<crate::taste::Judgement>(&d).ok().map(|j| crate::taste::Judgement { created_at: t, ..j }))
+        .collect()
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct WatchState {
+    pub channel_slug: String,
+    pub url: String,
+    pub last_checked: f64,
+    pub last_note: String,
+    pub ok: bool,
+    /// Video URLs already picked up from this creator.
+    pub seen: Vec<String>,
+}
+
+pub fn get_watch_state(channel: &str, url: &str) -> Option<WatchState> {
+    conn()
+        .query_row("SELECT last_checked,last_note,ok,seen_json FROM watch_state WHERE channel_slug=?1 AND url=?2", params![channel, url], |r| {
+            Ok(WatchState {
+                channel_slug: channel.into(),
+                url: url.into(),
+                last_checked: r.get(0)?,
+                last_note: r.get(1)?,
+                ok: r.get::<_, i64>(2)? != 0,
+                seen: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+            })
+        })
+        .optional()
+        .ok()
+        .flatten()
+}
+
+pub fn save_watch_state(w: &WatchState) -> Result<(), String> {
+    conn()
+        .execute(
+            "INSERT INTO watch_state (channel_slug,url,last_checked,last_note,ok,seen_json) VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(channel_slug,url) DO UPDATE SET last_checked=excluded.last_checked, last_note=excluded.last_note, ok=excluded.ok, seen_json=excluded.seen_json",
+            params![w.channel_slug, w.url, w.last_checked, w.last_note, w.ok as i64, serde_json::to_string(&w.seen).unwrap_or_else(|_| "[]".into())],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -2134,7 +2245,10 @@ pub fn list_model_benchmarks() -> Vec<Value> {
 pub fn upsert_stream_monitor(channel_slug: &str, platform: &str, stream_url: &str, chat_threshold: i64, status: &str) -> Result<Value, String> {
     let id = short_id();
     let now = now_f64();
-    conn()
+    let c = conn();
+    // One row per creator: saving the watchlist again must not pile up copies.
+    let _ = c.execute("DELETE FROM stream_monitors WHERE channel_slug=?1 AND stream_url=?2", params![channel_slug, stream_url]);
+    c
         .execute(
             "INSERT INTO stream_monitors (id,channel_slug,platform,stream_url,chat_threshold,status,last_clip_at,created_at) VALUES (?1,?2,?3,?4,?5,?6,0,?7)",
             params![id, channel_slug, platform, stream_url, chat_threshold.max(3), status, now],

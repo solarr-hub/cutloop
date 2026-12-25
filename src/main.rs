@@ -37,6 +37,8 @@ USAGE:
   cutloop set-password <password>      Lock the Studio (PBKDF2-SHA256, min 8 chars)
   cutloop backup                       Write a SQLite backup to data/backups/ now
   cutloop setup [--yes] [--with-remote] Auto-install FFmpeg, yt-dlp, Ollama, Whisper + AI models
+  cutloop bench <links.txt> <folder> [--words] [--hours <n>]
+                                       Score the picks on real streams against YouTube's most-replayed data
   cutloop help                         Show this help
 
 ENV:
@@ -104,6 +106,22 @@ fn main() {
         }
         Some("version") | Some("--version") | Some("-V") => {
             println!("CutLoop v{} ({}/{}, encoder: {}, schema v{})", updater::CURRENT_VERSION, std::env::consts::OS, std::env::consts::ARCH, renderer::encoder_name(), db::schema_version());
+            return;
+        }
+        Some("bench") => {
+            let (Some(list), Some(dir)) = (args.get(2), args.get(3)) else {
+                eprintln!("[ERROR] Usage: cutloop bench <links.txt> <folder> [--words] [--hours <n>]");
+                std::process::exit(1);
+            };
+            let hours = args.iter().position(|a| a == "--hours").and_then(|i| args.get(i + 1)).and_then(|h| h.parse().ok()).unwrap_or(f64::MAX);
+            let words = args.iter().any(|a| a == "--words");
+            match rt.block_on(cutloop::bench::run(list.as_ref(), dir.as_ref(), words, hours)) {
+                Ok(r) => println!("\n{r}"),
+                Err(e) => {
+                    eprintln!("[ERROR] {e}");
+                    std::process::exit(1);
+                }
+            }
             return;
         }
         Some("check-update") => {

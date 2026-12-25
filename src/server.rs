@@ -90,6 +90,7 @@ fn accepted(v: Value) -> ApiResult {
 /// Routes reachable without a session.
 pub fn is_public_path(path: &str) -> bool {
     path == "/"
+        || path == "/studio"
         || path == "/sw.js"
         || path == "/health"
         || path == "/api/auth/status"
@@ -159,7 +160,7 @@ async fn guard(mut req: Request, next: Next) -> Response {
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
     h.insert("referrer-policy", HeaderValue::from_static("same-origin"));
-    if path == "/" {
+    if path == "/" || path == "/studio" {
         h.insert(
             "content-security-policy",
             HeaderValue::from_static(
@@ -174,10 +175,20 @@ async fn guard(mut req: Request, next: Next) -> Response {
 // Static, health, auth
 // ---------------------------------------------------------------------------
 
-async fn index_html() -> impl IntoResponse {
-    match WebAssets::get("index.html") {
+/// The clip wall: the default, simple dashboard.
+async fn index_html() -> Response {
+    embedded_page("wall.html")
+}
+
+/// The full Studio with every advanced tool.
+async fn studio_html() -> Response {
+    embedded_page("index.html")
+}
+
+fn embedded_page(name: &str) -> Response {
+    match WebAssets::get(name) {
         Some(f) => ([(header::CACHE_CONTROL, "no-cache")], Html(String::from_utf8_lossy(&f.data).to_string())).into_response(),
-        None => (StatusCode::NOT_FOUND, "index.html missing").into_response(),
+        None => (StatusCode::NOT_FOUND, "page missing").into_response(),
     }
 }
 
@@ -800,7 +811,7 @@ pub fn parse_range(spec: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
     Some(Ok(r))
 }
 
-async fn stream_file(path: &Path, headers: &HeaderMap, content_type: &str) -> Response {
+pub async fn stream_file(path: &Path, headers: &HeaderMap, content_type: &str) -> Response {
     let Ok(mut file) = tokio::fs::File::open(path).await else {
         return (StatusCode::NOT_FOUND, "File missing").into_response();
     };
@@ -896,7 +907,16 @@ async fn clip_thumb(AxPath(clip_id): AxPath<String>) -> Response {
     let Some(clip) = db::get_clip(&clip_id) else {
         return (StatusCode::NOT_FOUND, "Clip not found").into_response();
     };
-    match tokio::fs::read(publisher::thumbnail_path(&clip)).await {
+    let path = publisher::thumbnail_path(&clip);
+    if !path.is_file() {
+        // Made the first time someone looks; a wall of clips asks for many at once, so take turns.
+        static BUSY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let _turn = BUSY.acquire().await;
+        if !path.is_file() {
+            let _ = publisher::pick_thumbnail(&clip).await;
+        }
+    }
+    match tokio::fs::read(&path).await {
         Ok(b) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-cache")], b).into_response(),
         Err(_) => (StatusCode::NOT_FOUND, "No thumbnail yet").into_response(),
     }
@@ -1032,6 +1052,7 @@ pub const PROVIDER_KEYS: &[&str] = &[
     "TEACHER_ENABLED", "TEACHER_BASE_URL", "TEACHER_API_KEY", "TEACHER_MODEL",
     "OPENPIPE_ENABLED", "OPENPIPE_BASE_URL", "OPENPIPE_API_KEY",
     "TTS_PROVIDER", "ELEVENLABS_API_KEY", "ELEVENLABS_VOICE_ID",
+    "FISH_API_KEY", "FISH_VOICE_ID", "FISH_PAID", "AZURE_SPEECH_KEY", "AZURE_SPEECH_REGION", "AZURE_SPEECH_VOICE", "SYSTEM_VOICE",
     "STT_PROVIDER", "STT_BASE_URL", "STT_API_KEY", "STT_MODEL", "WHISPER_CPP_BIN", "WHISPER_CPP_MODEL",
     "QUEUE_BACKEND", "REDIS_URL", "MAX_CONCURRENT_WORKERS", "WORKER_NODE_ID", "VIDEO_ENCODER", "MAX_UPLOAD_MB",
     "UPDATE_CHECK_ENABLED", "AUTO_UPDATE", "UPDATE_CHECK_INTERVAL_MIN", "UPDATE_REPO",
@@ -1242,7 +1263,7 @@ struct VodUrlReq {
 }
 
 fn harvest_payload(vod_id: &str, min: Option<f64>, max: Option<f64>, top_k: Option<u64>, use_transcript: bool) -> Value {
-    json!({"vod_id": vod_id, "min_sec": min.unwrap_or(30.0).clamp(5.0, 600.0), "max_sec": max.unwrap_or(90.0).clamp(5.0, 900.0), "top_k": top_k.unwrap_or(8).clamp(1, 20), "use_transcript": use_transcript})
+    json!({"vod_id": vod_id, "min_sec": min.unwrap_or(30.0).clamp(5.0, 600.0), "max_sec": max.unwrap_or(90.0).clamp(5.0, 900.0), "top_k": top_k.unwrap_or(8).clamp(1, 60), "use_transcript": use_transcript})
 }
 
 async fn api_vod_url(Json(b): Json<VodUrlReq>) -> ApiResult {
@@ -1308,7 +1329,7 @@ async fn api_vod_render(AxPath(id): AxPath<String>, Json(b): Json<VodRenderReq>)
             "layout_mode": b.layout_mode,
             "source_path": vod.source_path,
             "cuts": [{"start": c["start"], "end": c["end"], "speed": 1.0}],
-            "vod": {"vod_id": vod.id, "candidate": idx, "reasons": c["reasons"]}
+            "vod": {"vod_id": vod.id, "candidate": idx, "start": c["start"], "end": c["end"], "reasons": c["reasons"]}
         });
         let job = jobs::enqueue("import_render", &vod.channel_slug, &clip_id, payload).await.map_err(bad)?;
         out.push(json!({"clip_id": clip_id, "job_id": job.id}));
@@ -1316,7 +1337,7 @@ async fn api_vod_render(AxPath(id): AxPath<String>, Json(b): Json<VodRenderReq>)
     accepted(json!({"ok": true, "queued": out}))
 }
 
-fn fmt_ts(t: f64) -> String {
+pub fn fmt_ts(t: f64) -> String {
     let s = t.max(0.0) as u64;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
@@ -1438,6 +1459,7 @@ pub fn build_router() -> Router {
 
     Router::new()
         .route("/", get(index_html))
+        .route("/studio", get(studio_html))
         .route("/static/{*path}", get(static_asset))
         .route("/health", get(health))
         .route("/api/auth/status", get(auth_status))
@@ -1496,6 +1518,8 @@ pub fn build_router() -> Router {
         .route("/api/publish/{id}/bundle.zip", get(api_publish_bundle_zip))
         .route("/api/publish/{id}/push", post(api_publish_push))
         .merge(crate::server_v1::v1_routes())
+        .merge(crate::wall::routes())
+        .merge(crate::voices::routes())
         .layer(middleware::from_fn(guard))
         .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT))
 }

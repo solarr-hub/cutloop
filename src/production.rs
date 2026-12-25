@@ -507,48 +507,16 @@ pub async fn search_stock_broll(query: &str, limit: usize) -> Value {
 // ---------------------------------------------------------------------------
 
 pub async fn synthesize_tts(text: &str, voice_override: Option<&str>, out_path: &Path) -> Result<Value, String> {
+    synthesize_with(&load_settings().tts_provider, voice_override.unwrap_or(""), text, out_path).await
+}
+
+/// Speak `text` with a chosen service (empty voice = the saved one) into a clean, evenly loud file.
+pub async fn synthesize_with(provider: &str, voice: &str, text: &str, out_path: &Path) -> Result<Value, String> {
     if text.trim().is_empty() {
         return Err("TTS text cannot be empty".into());
     }
-    let s = load_settings();
-    let voice = voice_override.filter(|v| !v.is_empty()).unwrap_or(&s.tts_voice);
-    let client = Client::builder().timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
-    let raw_out = out_path.with_extension("raw.mp3");
-
-    let bytes = if s.tts_provider == "elevenlabs" {
-        if s.elevenlabs_api_key.is_empty() {
-            return Err("ELEVENLABS_API_KEY is empty (switch TTS_PROVIDER to kokoro/piper for 100% free local TTS)".into());
-        }
-        let vid = if !s.elevenlabs_voice_id.is_empty() { s.elevenlabs_voice_id.as_str() } else { voice };
-        let resp = client
-            .post(format!("https://api.elevenlabs.io/v1/text-to-speech/{vid}"))
-            .header("xi-api-key", &s.elevenlabs_api_key)
-            .json(&json!({"text": text, "model_id": "eleven_turbo_v2_5"}))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("ElevenLabs HTTP {}", resp.status()));
-        }
-        resp.bytes().await.map_err(|e| e.to_string())?
-    } else {
-        // Universal OpenAI-compatible local TTS endpoint (Kokoro-FastAPI, Piper-OpenAI, F5-TTS, Chatterbox)
-        let url = format!("{}/audio/speech", s.tts_base_url.trim_end_matches('/'));
-        let mut req = client.post(&url).json(&json!({
-            "model": s.tts_provider,
-            "voice": voice,
-            "input": text,
-            "response_format": "mp3"
-        }));
-        if !s.tts_api_key.is_empty() {
-            req = req.bearer_auth(&s.tts_api_key);
-        }
-        let resp = req.send().await.map_err(|e| format!("Local TTS unreachable at {url}: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("TTS HTTP {}", resp.status()));
-        }
-        resp.bytes().await.map_err(|e| e.to_string())?
-    };
+    let bytes = crate::voices::speak(&load_settings(), provider, voice, text).await?;
+    let raw_out = out_path.with_extension("raw");
 
     if let Some(p) = out_path.parent() {
         let _ = fs::create_dir_all(p);
@@ -574,7 +542,7 @@ pub async fn synthesize_tts(text: &str, voice_override: Option<&str>, out_path: 
             let _ = fs::rename(&raw_out, out_path);
         }
     }
-    Ok(json!({"ok": true, "provider": s.tts_provider, "voice": voice, "path": out_path.to_string_lossy()}))
+    Ok(json!({"ok": true, "provider": provider, "voice": voice, "path": out_path.to_string_lossy()}))
 }
 
 #[cfg(test)]

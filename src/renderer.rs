@@ -259,6 +259,21 @@ pub struct AudioPost {
     pub censor_mode: String,
     pub bgm: Option<BgmSpec>,
     pub sfx: Vec<SfxSpec>,
+    pub voice: Option<VoiceLine>,
+}
+
+/// A spoken line laid over the clip; everything else drops down while it talks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceLine {
+    pub path: String,
+    pub at_sec: f64,
+    pub duration: f64,
+}
+
+fn voice_from_plan(plan: &Value) -> Option<VoiceLine> {
+    let v = &plan["voice_line"];
+    let path = v["path"].as_str().filter(|p| !p.is_empty() && Path::new(p).is_file())?;
+    Some(VoiceLine { path: absolute(Path::new(path)).to_string_lossy().to_string(), at_sec: num(&v["at_sec"], 0.0).max(0.0), duration: num(&v["duration_sec"], 0.0).max(0.1) })
 }
 
 fn bgm_from_plan(plan: &Value) -> Option<BgmSpec> {
@@ -325,6 +340,19 @@ fn push_audio_post(fc: &mut Vec<String>, extra_inputs: &mut Vec<String>, mut nex
             None => fc.push(format!("[{cur}][abgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[amixed]")),
         }
         cur = "amixed".into();
+    }
+
+    if let Some(v) = &post.voice {
+        extra_inputs.extend(["-i".into(), v.path.clone()]);
+        let vi = next_input;
+        next_input += 1;
+        let (a, b, ms) = (v.at_sec, v.at_sec + v.duration, (v.at_sec * 1000.0).round() as i64);
+        // Slide down just before the voice starts and back up just after it ends. The level is set
+        // once per chunk of sound, and loudnorm ends on a chunk seconds long, so slice it up first.
+        fc.push(format!("[{cur}]asetnsamples=n=480:p=0,volume=volume='1-0.78*clip((t-{a:.3}+0.15)/0.15,0,1)*clip(({b:.3}+0.3-t)/0.3,0,1)':eval=frame[aunder]"));
+        fc.push(format!("[{vi}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,adelay={ms}|{ms}[avoice]"));
+        fc.push("[aunder][avoice]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aspoken]".into());
+        cur = "aspoken".into();
     }
 
     if !post.sfx.is_empty() {
@@ -744,6 +772,7 @@ fn post_from_plan(plan: &Value, censor: Vec<(f64, f64)>, sfx: Vec<SfxSpec>) -> A
         censor_mode: CaptionStyle::from_value(&plan["captions"]).censor_mode,
         bgm: bgm_from_plan(plan),
         sfx,
+        voice: voice_from_plan(plan),
     }
 }
 
@@ -941,7 +970,7 @@ mod tests {
     use super::*;
 
     fn post() -> AudioPost {
-        AudioPost { target_lufs: -14.0, true_peak: -1.5, censor: vec![], censor_mode: "bleep".into(), bgm: None, sfx: vec![] }
+        AudioPost { target_lufs: -14.0, true_peak: -1.5, censor: vec![], censor_mode: "bleep".into(), bgm: None, sfx: vec![], voice: None }
     }
 
     #[test]

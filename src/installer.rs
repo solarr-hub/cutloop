@@ -471,7 +471,7 @@ fn home_dir() -> PathBuf {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(root_dir)
 }
 
-fn free_disk_gb(path: &Path) -> f64 {
+pub fn free_disk_gb(path: &Path) -> f64 {
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let canon = crate::util::absolute(path);
     disks

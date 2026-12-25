@@ -140,6 +140,6 @@ async fn full_learning_pipeline_with_real_ffmpeg() {
     let best = &cands[0];
     let (s, e) = (best["start"].as_f64().unwrap(), best["end"].as_f64().unwrap());
     assert!(s <= 42.0 && e >= 42.0, "loudness burst ranked first: {best}");
-    assert!(best["reasons"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().contains("Loudness")));
+    assert!(best["reasons"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().contains("loud")));
     assert_eq!(db::get_vod(&vod.id).unwrap().status, "ready");
 }

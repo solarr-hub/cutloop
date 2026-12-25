@@ -22,6 +22,18 @@ Built in **Rust** (`opt-level = 3`, fat LTO, `mimalloc`, `tokio` + `axum`, bundl
 
 ---
 
+## The Clip Wall
+
+Open CutLoop and paste a stream link (or drop in a video). The best moments show up as cards you can play, trim, rate and turn into finished clips.
+
+- **Good / Bad** teaches it which moments you like. Say why in your own words or tap a reason, then re-sort. "Forget what I like" starts over.
+- **Fix it** on a finished clip ("music too loud") also changes how your next clips start. Each learned change can be forgotten on its own.
+- **Watchlist** scans new streams from creators you add while CutLoop is open.
+- **Voices** adds a spoken line to a clip: Microsoft voices built into Windows, Fish Audio, Microsoft Azure, ElevenLabs, or a local Kokoro/Piper server.
+- **All tools** opens the full Studio at `/studio`.
+
+`cutloop bench links.txt folder` scores the picker on real YouTube streams against the parts viewers replayed most.
+
 ## Hardware Specs & Requirements
 
 ### Minimum Specs (CPU + System RAM Only — No GPU Required!)

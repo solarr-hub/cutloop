@@ -19,6 +19,7 @@ pub fn spawn_scheduler() {
         loop {
             tick_schedules().await;
             tick_publish_queue().await;
+            crate::watchlist::tick();
             tokio::select! {
                 _ = shutdown.changed() => break,
                 _ = tokio::time::sleep(Duration::from_secs(30)) => {}
