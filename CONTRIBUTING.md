@@ -4,7 +4,8 @@ Bug reports, notes and code are all welcome.
 
 ## Run it from source
 
-You need Rust 1.88 or newer and FFmpeg.
+You need Rust 1.88 or newer and FFmpeg. On a Mac, get `ffmpeg-full` from Homebrew and put
+`$(brew --prefix ffmpeg-full)/bin` on your `PATH`. The plain one can't draw captions.
 
 ```bash
 cargo run            # opens CutLoop

@@ -56,8 +56,13 @@ pub fn extra_tool_dirs() -> Vec<PathBuf> {
             v.push(local.join("Programs").join("Ollama"));
         }
     } else if cfg!(target_os = "macos") {
-        v.push(PathBuf::from("/opt/homebrew/bin"));
-        v.push(PathBuf::from("/usr/local/bin"));
+        // Homebrew keeps the FFmpeg that can draw captions out of its usual folder, so it goes first.
+        for brew in ["/opt/homebrew", "/usr/local"] {
+            v.push(PathBuf::from(brew).join("opt/ffmpeg-full/bin"));
+        }
+        for brew in ["/opt/homebrew", "/usr/local"] {
+            v.push(PathBuf::from(brew).join("bin"));
+        }
     } else if let Ok(home) = std::env::var("HOME") {
         v.push(PathBuf::from(home).join(".local").join("bin"));
     }
@@ -91,6 +96,28 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
         .chain(extra_tool_dirs())
         .map(|d| d.join(&file))
         .find(|p| p.is_file())
+}
+
+/// Does this FFmpeg have a filter? Some builds leave out `ass`, which draws the captions.
+/// Homebrew's plain `ffmpeg` is one of them.
+fn has_filter(ffmpeg: &Path, name: &str) -> bool {
+    crate::util::cmd(ffmpeg)
+        .args(["-hide_banner", "-h", &format!("filter={name}")])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == format!("Filter {name}")))
+}
+
+/// FFmpeg is here, and it can do everything CutLoop asks of it.
+pub fn ffmpeg_ready() -> bool {
+    // Only a yes is remembered, so installing a better one is noticed.
+    static GOOD: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    let (Some(ffmpeg), Some(_)) = (find_tool("ffmpeg"), find_tool("ffprobe")) else { return false };
+    let mut good = GOOD.lock().unwrap_or_else(|p| p.into_inner());
+    if good.as_ref() != Some(&ffmpeg) && has_filter(&ffmpeg, "ass") {
+        *good = Some(ffmpeg.clone());
+    }
+    good.as_ref() == Some(&ffmpeg)
 }
 
 fn whisper_dir() -> PathBuf {
@@ -439,7 +466,7 @@ pub async fn component_report() -> Value {
     let alive = ollama_alive().await;
     let installed_models = if alive { ollama_models().await } else { Vec::new() };
     let has = |m: &str| installed_models.contains(&normalize_model(m));
-    let ffmpeg = find_tool("ffmpeg").is_some() && find_tool("ffprobe").is_some();
+    let ffmpeg = ffmpeg_ready();
     let ollama_bin = find_tool("ollama").is_some();
     let os = std::env::consts::OS;
     let whisper_supported = whisper_asset_name().is_some() || (cfg!(target_os = "macos") && brew_available());
@@ -493,12 +520,12 @@ pub fn free_disk_gb(path: &Path) -> f64 {
 }
 
 async fn install_ffmpeg(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
-    if find_tool("ffmpeg").is_some() && find_tool("ffprobe").is_some() {
+    if ffmpeg_ready() {
         return Ok("already installed".into());
     }
     if cfg!(target_os = "macos") {
-        brew_install("ffmpeg").await.map_err(|e| format!("{e}. Install Homebrew (https://brew.sh) then retry."))?;
-        return Ok("installed with Homebrew".into());
+        brew_install("ffmpeg-full").await.map_err(|e| format!("{e}. Install Homebrew (https://brew.sh) then retry."))?;
+        return if ffmpeg_ready() { Ok("installed with Homebrew".into()) } else { Err("Homebrew installed FFmpeg, but it can't draw captions".into()) };
     }
     let name = if cfg!(windows) {
         "ffmpeg-master-latest-win64-gpl.zip"
@@ -1034,6 +1061,18 @@ mod tests {
         }
         for u in ["https://www.twitch.tv/videos/1", "https://notyoutube.com/a", "https://youtube.com.example.org/a", "nope"] {
             assert!(!is_youtube(u), "{u}");
+        }
+    }
+
+    #[test]
+    fn an_ffmpeg_without_captions_is_not_ready() {
+        assert!(ffmpeg_ready(), "these tests need an FFmpeg with libass; on a Mac that's Homebrew's ffmpeg-full");
+        assert!(!has_filter(&find_tool("ffmpeg").unwrap(), "left_out_of_this_build"));
+        assert!(!has_filter(Path::new("no-such-ffmpeg"), "ass"));
+        let dirs = extra_tool_dirs();
+        let at = |end: &str| dirs.iter().position(|d| d.ends_with(end)).unwrap();
+        if cfg!(target_os = "macos") {
+            assert!(at("opt/ffmpeg-full/bin") < at("homebrew/bin"), "the full one has to win over the plain one");
         }
     }
 

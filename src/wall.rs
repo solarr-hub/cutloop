@@ -176,7 +176,7 @@ fn wall_state(ch: &str) -> Value {
         "calm": crate::calm::status(),
         "jobs": jobs,
         "reasons": taste::REASONS.iter().map(|(id, l)| json!({"id": id, "label": l})).collect::<Vec<_>>(),
-        "tools": {"links": installer::find_tool("yt-dlp").is_some(), "video": installer::find_tool("ffmpeg").is_some(), "words": captions::stt_configured()},
+        "tools": {"links": installer::find_tool("yt-dlp").is_some(), "video": installer::ffmpeg_ready(), "words": captions::stt_configured()},
     })
 }
 

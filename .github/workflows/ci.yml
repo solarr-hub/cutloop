@@ -26,7 +26,8 @@ jobs:
         run: |
           case "$RUNNER_OS" in
             Linux) sudo apt-get update -q && sudo apt-get install -yq ffmpeg ;;
-            macOS) brew install ffmpeg ;;
+            # The plain one can't draw captions. This is also what CutLoop installs on a Mac.
+            macOS) brew install ffmpeg-full && echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH" ;;
             Windows) choco install ffmpeg -y --no-progress ;;
           esac
       - run: cargo test --locked

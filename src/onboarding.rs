@@ -398,7 +398,7 @@ pub async fn scan_hardware_and_deps() -> Value {
         "tiers": model_tiers(),
         "dependencies": {
             "agy_installed": crate::router::resolve_agy_binary("antigravity://local").is_some(),
-            "ffmpeg": cmd_exists("ffmpeg"),
+            "ffmpeg": crate::installer::ffmpeg_ready(),
             "ffprobe": cmd_exists("ffprobe"),
             "yt_dlp": cmd_exists("yt-dlp"),
             "whisper_cli": cmd_exists(&s.whisper_cpp_bin),
