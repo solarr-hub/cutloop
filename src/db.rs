@@ -1552,6 +1552,10 @@ pub fn set_post_options(id: &str, options: &Value) {
     let _ = conn().execute("UPDATE publish_schedule SET options_json=?2 WHERE id=?1", params![id, options.to_string()]);
 }
 
+pub fn set_post_url(id: &str, url: &str) {
+    let _ = conn().execute("UPDATE publish_schedule SET remote_url=?2 WHERE id=?1", params![id, url]);
+}
+
 pub fn set_post_next_try(id: &str, at: f64) {
     let _ = conn().execute("UPDATE publish_schedule SET next_try=?2 WHERE id=?1", params![id, at]);
 }

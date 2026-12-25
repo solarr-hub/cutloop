@@ -196,7 +196,7 @@ fn creds_of(a: &SocialAccount) -> Value {
 }
 
 /// Where an account posts to.
-fn place(a: &SocialAccount) -> Option<&'static str> {
+pub(crate) fn place(a: &SocialAccount) -> Option<&'static str> {
     platform_of(creds_of(a)["service"].as_str().unwrap_or(&a.platform)).or_else(|| platform_of(&a.external_id))
 }
 
@@ -1072,25 +1072,35 @@ pub fn state(channel: &str) -> Value {
     let has_project = db::post_service("youtube").is_some_and(|v| v["client_id"].is_string()) || !load_settings().youtube_client_id.is_empty();
     let shown: Vec<Value> = accounts.iter().filter(|a| a.enabled).map(|a| json!({"id": a.id, "service": a.platform, "service_name": service(&a.platform).map_or("Studio", |s| s.name), "platform": places[a.id.as_str()], "name": a.account_name, "tiktok_choices": wants_tiktok_choices(&a.platform) && places[a.id.as_str()] == "tiktok", "auto": a.platform != "reminder"})).collect();
     let floor = db::now_f64() - 14.0 * DAY;
-    let posts: Vec<Value> = db::list_scheduled_posts(Some(channel), 5000)
-        .into_iter()
-        .filter(|p| p.scheduled_for > floor || matches!(p.status.as_str(), "scheduled" | "posting" | "handed" | "ready"))
+    let all = db::list_scheduled_posts(Some(channel), 5000);
+    let (views, top) = crate::views::standing(&all, |id| {
+        accounts.iter().find(|a| a.id == id).map_or("a removed account".into(), |a| match places[id] {
+            "youtube" => "YouTube",
+            "tiktok" => "TikTok",
+            "instagram" => "Instagram",
+            _ => a.account_name.as_str(),
+        }.to_string())
+    });
+    let shine: Vec<&str> = top["posts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let posts: Vec<Value> = all
+        .iter()
+        .filter(|p| p.scheduled_for > floor || shine.contains(&p.id.as_str()) || matches!(p.status.as_str(), "scheduled" | "posting" | "handed" | "ready"))
         .map(|p| {
             let acc = accounts.iter().find(|a| a.id == p.account_id);
             let clip = db::get_clip(&p.clip_id);
             let platform = acc.map_or("", |a| places[a.id.as_str()]);
-            let (title, caption) = clip.as_ref().map(|c| words(&p, c, platform)).unwrap_or_default();
+            let (title, caption) = clip.as_ref().map(|c| words(p, c, platform)).unwrap_or_default();
             json!({
                 "id": p.id, "clip_id": p.clip_id, "when": p.scheduled_for, "status": p.status, "note": p.last_error, "url": p.remote_url,
                 "platform": platform, "service": acc.map_or("", |a| a.platform.as_str()), "service_name": acc.and_then(|a| service(&a.platform)).map_or("", |s| s.name), "account": acc.map_or("a removed account", |a| a.account_name.as_str()),
                 "title": title, "caption": caption, "clip_title": clip.as_ref().map(|c| c.title.clone()),
-                "thumb": clip.as_ref().map(|c| format!("/media/{}/thumb?ver={}", c.id, c.version)), "video": clip.as_ref().map(|c| format!("/media/{}?download=1", c.id)),
+                "seen": views.get(&p.id), "thumb": clip.as_ref().map(|c| format!("/media/{}/thumb?ver={}", c.id, c.version)), "video": clip.as_ref().map(|c| format!("/media/{}?download=1", c.id)),
             })
         })
         .collect();
     json!({
         "services": SERVICES.iter().map(|s| json!({"id": s.id, "name": s.name, "about": s.about, "connect": s.connect, "key_page": s.key_page, "connected": is_connected(s, &accounts), "has_project": s.id == "youtube" && has_project})).collect::<Vec<_>>(),
-        "accounts": shown, "posts": posts,
+        "accounts": shown, "posts": posts, "top": top,
     })
 }
 
@@ -1103,29 +1113,12 @@ struct ChannelQuery {
     clip: String,
 }
 
-/// "My stream @1:02:33" is a good label on the wall and a bad title on a post.
-fn without_time(title: &str) -> &str {
-    match title.rsplit_once(" @") {
-        Some((t, at)) if !t.trim().is_empty() && at.contains(':') && at.chars().all(|c| c.is_ascii_digit() || c == ':') => t.trim(),
-        _ => title,
-    }
-}
-
-/// Words to start from, so there's always something in the boxes.
-fn draft(clip: &ClipRecord) -> Value {
-    let pack = db::get_package(&clip.id).unwrap_or(Value::Null);
-    let p = &pack["platforms"];
-    let first = |ks: [&Value; 2]| ks.into_iter().find_map(|v| v.as_str().filter(|s| !s.trim().is_empty())).map(String::from);
-    let title = publisher::truncate_words(&first([&p["youtube_shorts"]["title"], &Value::Null]).unwrap_or_else(|| without_time(&clip.title).to_string()), 100);
-    json!({"title": title, "caption": first([&p["tiktok"]["caption"], &p["instagram_reels"]["caption"]]).unwrap_or_else(|| title.clone())})
-}
-
 async fn api_state(Query(q): Query<ChannelQuery>) -> Response {
     let ch = vault::slugify(&q.channel);
     match tokio::task::spawn_blocking(move || {
         let mut v = state(&ch);
         if let Some(c) = db::get_clip(&q.clip) {
-            v["draft"] = draft(&c);
+            v["draft"] = crate::titles::draft(&c);
         }
         v
     })
@@ -1420,7 +1413,6 @@ mod tests {
         assert_eq!(platform_of("instagram-standalone"), Some("instagram"));
         assert_eq!(platform_of("YOUTUBE"), Some("youtube"));
         assert_eq!(platform_of("linkedin"), None);
-        assert_eq!((without_time("SOLO Q @1:02:33"), without_time("me @home"), without_time("a @5")), ("SOLO Q", "me @home", "a @5"));
         assert_eq!(said(&json!({"error": {"message": "Too\u{7} long"}})), "Too long");
     }
 }

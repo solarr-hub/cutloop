@@ -143,7 +143,7 @@
     </fieldset>
     <div id="oNext" class="vrow"><label for="oPer">Posts a day</label><select id="oPer"></select><span id="oPerNote"></span></div>
     <div id="oPick" hidden><label for="oAt">Day and time</label><input id="oAt" type="datetime-local"></div>
-    <div><label for="oName">Title</label><input id="oName" type="text" maxlength="100" required></div>
+    <div><label for="oName">Title</label><input id="oName" type="text" maxlength="100" required><div id="oIdeas" class="chips pick"></div></div>
     <div><label for="oWords">Caption and hashtags</label><textarea id="oWords" rows="3" maxlength="2200"></textarea></div>
     <div id="oYt" hidden><label for="oYtWho">Who can watch on YouTube</label><select id="oYtWho"><option value="public">Everyone</option><option value="private">Only me</option></select></div>
     <div id="oTt" class="tt" hidden>
@@ -154,6 +154,16 @@
     </div>
     <p id="oErr" class="err" role="alert"></p>
     <div class="vact"><button class="btn go" id="oGo">Line it up</button></div>
+  </form>
+</dialog>
+<dialog id="namer" class="small" aria-labelledby="nTitle">
+  <form class="vbox" id="nForm">
+    <div class="phead"><h2 id="nTitle">Title and first line</h2><button class="quiet" id="nClose" type="button">Close</button></div>
+    <div><label for="nName">Title</label><input id="nName" type="text" maxlength="100" required><div id="nNames" class="chips pick"></div></div>
+    <div><label for="nOpen">Words on screen for the first two seconds</label><input id="nOpen" type="text" maxlength="60" placeholder="Leave empty for none"><div id="nOpens" class="chips pick"></div></div>
+    <p id="nNote" class="note" role="status"></p>
+    <p id="nErr" class="err" role="alert"></p>
+    <div class="vact"><button class="btn go" id="nGo">Save</button><button class="btn" id="nMore" type="button">Write me more</button></div>
   </form>
 </dialog>
 <dialog id="helper" class="small" aria-labelledby="hTitle">

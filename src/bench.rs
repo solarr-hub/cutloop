@@ -201,9 +201,20 @@ pub fn report(samples: &[Sample]) -> String {
         }
         row(name, t);
     }
+    let alone: Vec<f64> = usable
+        .iter()
+        .filter(|s| !s.words.is_empty())
+        .flat_map(|s| {
+            let ls = crate::story::lines(&s.words);
+            pick(s, &only(&s.signals, true, true), true, &TasteModel::default()).into_iter().filter_map(|c| crate::story::stands_alone(&s.words, &ls, c.start, c.end)).collect::<Vec<_>>()
+        })
+        .collect();
     if usable.len() >= 4 {
         let (_, after) = learning_test(&usable);
         row("Everything, after learning", after);
+    }
+    if !alone.is_empty() {
+        out += &format!("\nMakes sense on its own (CutLoop's own check, by what was said): {} of {} talking picks\n", alone.iter().filter(|x| **x >= 0.8).count(), alone.len());
     }
     out += "\nA pick hits when it lands on (or within half a curve step of) a most-replayed peak.\nLearning is tested on streams it was not taught on. The curve shows what viewers replayed, not what makes a good clip.\n";
     out

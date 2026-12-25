@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// Measured signals of a moment, each roughly 0..1.
-pub const FEATURES: &[&str] = &["energy", "loud", "sustained", "chat", "replay", "hooks", "laughs", "talk", "cuts", "late_peak"];
+pub const FEATURES: &[&str] = &["energy", "loud", "sustained", "chat", "replay", "hooks", "laughs", "talk", "cuts", "late_peak", "clear"];
 const N: usize = FEATURES.len();
 
 pub type Features = BTreeMap<String, f64>;
@@ -29,7 +29,9 @@ pub type Features = BTreeMap<String, f64>;
 fn vec_of(f: &Features) -> [f64; N] {
     let mut v = [0.0; N];
     for (i, k) in FEATURES.iter().enumerate() {
-        v[i] = f.get(*k).copied().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0);
+        // Not measured (no talking, or judged before this existed) means no opinion, not "makes no sense".
+        let missing = if *k == "clear" { crate::story::UNKNOWN } else { 0.0 };
+        v[i] = f.get(*k).copied().filter(|x| x.is_finite()).unwrap_or(missing).clamp(0.0, 1.0);
     }
     v
 }
@@ -141,6 +143,9 @@ pub struct TasteModel {
     pub lead_sec: f64,
     /// Extra seconds after the peak (negative = end sooner).
     pub tail_sec: f64,
+    /// How much more than usual a clip has to make sense on its own, 0..1.
+    #[serde(default)]
+    pub clarity: f64,
     pub good: usize,
     pub bad: usize,
 }
@@ -284,6 +289,8 @@ pub fn fit(js: &[Judgement], neighbours: &[Neighbour]) -> TasteModel {
     }
     m.lead_sec = lead.shrunk().clamp(-8.0, 15.0);
     m.tail_sec = tail.shrunk().clamp(-8.0, 15.0);
+    let lost = js.iter().filter(|j| j.reasons.iter().any(|r| r == "no_context")).count() as f64;
+    m.clarity = (lost * 0.3).min(1.0);
     m.target_len = len.opinion.then(|| (len.sum / len.weight).clamp(8.0, 180.0));
     m
 }
@@ -334,6 +341,7 @@ impl TasteModel {
                 "hooks" => ("You like big lines like \u{201c}no way\u{201d}", "Hype lines don't win you over"),
                 "laughs" => ("You like moments with laughing", "Laughing alone isn't enough for you"),
                 "talk" => ("You like moments with lots of talking", "You like less talking"),
+                "clear" => ("You like clips that make sense on their own", "You don't mind jumping in halfway"),
                 "cuts" => ("You like fast scene changes", "You like steadier shots"),
                 _ => ("You like a build-up before the peak", "You like it to hit right away"),
             };
@@ -350,6 +358,9 @@ impl TasteModel {
         }
         if self.tail_sec.abs() >= 1.0 {
             v.push(json!({"kind": "trim", "text": if self.tail_sec > 0.0 { format!("Let the ending play {} longer", secs(self.tail_sec)) } else { format!("End {} sooner", secs(self.tail_sec)) }}));
+        }
+        if self.clarity > 0.5 {
+            v.push(json!({"kind": "moment", "text": "Clips have to make sense on their own"}));
         }
         for (like, label) in [(true, "Words you go for"), (false, "Words you skip")] {
             let mut w: Vec<(&String, f64)> = self.words.iter().filter(|(_, x)| (**x > 0.0) == like && x.abs() >= 0.4).map(|(k, x)| (k, x.abs())).collect();

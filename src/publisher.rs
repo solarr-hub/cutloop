@@ -134,7 +134,7 @@ pub fn fallback_package(clip: &ClipRecord, transcript: &str, profile: &Value) ->
     let mut tags: Vec<String> = kws.iter().take(5).cloned().collect();
     tags.extend(niche_tags(profile));
     let hook: String = transcript.split_whitespace().take(18).collect::<Vec<_>>().join(" ");
-    let title = if clip.title.trim().is_empty() { kws.first().cloned().unwrap_or_else(|| "Must-see moment".into()) } else { clip.title.trim().to_string() };
+    let title = if clip.title.trim().is_empty() { kws.first().cloned().unwrap_or_else(|| "Must-see moment".into()) } else { crate::titles::without_time(clip.title.trim()).to_string() };
     let desc = if hook.is_empty() { format!("{title} — watch till the end!") } else { format!("{hook}… 👀 Watch till the end!") };
     let base = json!({"title": title, "description": desc, "hashtags": tags});
     let mut platforms = serde_json::Map::new();
@@ -159,7 +159,7 @@ pub async fn generate_package(clip: &ClipRecord, ctx: &JobCtx) -> Value {
     let vault = get_compiled_context(&clip.channel_slug, &format!("{} titles hashtags", clip.title));
     let ep = editor_endpoint(Some(&profile));
     ctx.progress(40.0, &format!("Writing platform copy with {}...", ep.model));
-    let sys = "You are CutLoop's short-form packaging strategist. Write scroll-stopping, honest copy (no clickbait lies). Return STRICT JSON: {\"youtube_shorts\":{\"title\":\"<=70 chars\",\"description\":\"...\",\"hashtags\":[\"#..\"]},\"tiktok\":{\"description\":\"caption\",\"hashtags\":[]},\"instagram_reels\":{\"description\":\"caption\",\"hashtags\":[]}}";
+    let sys = format!("You are CutLoop's short-form packaging strategist. Write honest copy that makes people stop scrolling. {} Return STRICT JSON: {{\"youtube_shorts\":{{\"title\":\"<=70 chars\",\"description\":\"...\",\"hashtags\":[\"#..\"]}},\"tiktok\":{{\"description\":\"caption\",\"hashtags\":[]}},\"instagram_reels\":{{\"description\":\"caption\",\"hashtags\":[]}}}}", crate::titles::RULES);
     let user = format!(
         "CHANNEL: {} ({})\nCLIP TITLE: {}\nTASTE VAULT:\n{}\n\nTRANSCRIPT:\n{}",
         profile["display_name"].as_str().unwrap_or(&clip.channel_slug),

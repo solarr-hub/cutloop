@@ -4,14 +4,15 @@
 //! then fuses five signals into a per-second "moment score":
 //! YouTube Most-Replayed heatmap peaks, audio loudness spikes (vs. a rolling median),
 //! live-chat hype, transcript hook phrases, and scene-change bursts. Peak-anchored windows are
-//! ranked, re-ranked by the channel's learned taste (`taste.rs`), trimmed to natural pauses,
-//! de-duplicated with non-maximum suppression, and offered on the clip wall.
+//! ranked, re-ranked by the channel's learned taste (`taste.rs`), trimmed to whole thoughts
+//! (`story.rs`), de-duplicated with non-maximum suppression, and offered on the clip wall.
 
 use crate::captions::{self, Word};
 use crate::config::uploads_dir;
 use crate::db::{self, VodRecord};
 use crate::jobs::JobCtx;
 use crate::renderer::run_ffmpeg;
+use crate::story;
 use crate::taste::{Features, TasteModel};
 use crate::vault::slugify;
 use regex::Regex;
@@ -358,8 +359,9 @@ fn window_words(words: &[Word], start: f64, end: f64) -> impl Iterator<Item = &W
 }
 
 /// Move a window's edges onto natural pauses so clips never open or close mid-sentence.
-/// With a transcript that means gaps between words; without one, the quietest nearby second.
-pub fn snap_to_pauses(s: &Signals, words: &[Word], start: f64, end: f64) -> (f64, f64) {
+/// With a transcript that means whole spoken lines, or failing that gaps between words; without
+/// one, the quietest nearby second.
+pub fn snap_to_pauses(s: &Signals, words: &[Word], lines: &[story::Line], start: f64, end: f64) -> (f64, f64) {
     let quietest = |a: f64, b: f64, prefer: f64| -> f64 {
         let (ai, bi) = (a.max(0.0) as usize, (b.max(0.0) as usize).min(s.len().saturating_sub(1)));
         let best = (ai..=bi).min_by(|x, y| {
@@ -384,8 +386,9 @@ pub fn snap_to_pauses(s: &Signals, words: &[Word], start: f64, end: f64) -> (f64
             .filter(|t| (t0..=t1).contains(t))
             .min_by(|a, b| (a - prefer).abs().total_cmp(&(b - prefer).abs()))
     };
-    let st = if start <= 0.0 { 0.0 } else { gap(start - 4.0, start + 1.5, start, true).unwrap_or_else(|| quietest(start - 3.0, start + 1.0, start)) };
-    let en = if end >= s.duration { s.duration } else { gap(end - 1.0, end + 5.0, end, false).unwrap_or_else(|| quietest(end, end + 3.0, end + 1.0)) };
+    let (said_a, said_b) = story::edges(words, lines, start, end, s.duration);
+    let st = if start <= 0.0 { 0.0 } else { said_a.or_else(|| gap(start - 4.0, start + 1.5, start, true)).unwrap_or_else(|| quietest(start - 3.0, start + 1.0, start)) };
+    let en = if end >= s.duration { s.duration } else { said_b.or_else(|| gap(end - 1.0, end + 5.0, end, false)).unwrap_or_else(|| quietest(end, end + 3.0, end + 1.0)) };
     let (st, en) = (st.clamp(0.0, s.duration), en.clamp(0.0, s.duration));
     if en - st < 0.7 * (end - start) { (start, end) } else { (st, en) }
 }
@@ -408,12 +411,15 @@ pub fn build_candidates_with(s: &Signals, words: &[Word], opts: WindowOpts, tast
         None => (opts.min_len, opts.max_len),
     };
     // Look at far more moments than needed, so taste has something to choose from.
-    let pool = WindowOpts { min_len, max_len, top_k: if taste.is_neutral() && avoid.is_empty() { opts.top_k } else { opts.top_k * 3 + avoid.len() + 6 } };
+    let pool = WindowOpts { min_len, max_len, top_k: if taste.is_neutral() && avoid.is_empty() && words.is_empty() { opts.top_k } else { opts.top_k * 3 + avoid.len() + 6 } };
     let wins = propose_windows(&scores, s.duration, pool);
     let max_score = wins.iter().map(|w| w.2).fold(0.0, f64::max).max(1e-9);
     // Drop filler windows that carry almost none of the best window's energy (always keep one).
     let kept: Vec<_> = wins.iter().enumerate().filter(|(i, w)| *i == 0 || w.2 >= 0.12 * max_score).map(|(_, w)| *w).collect();
     let spikes = loudness_spikes(&s.loudness_db);
+    let lines = story::lines(words);
+    // Excitement leads and making sense on its own is a nudge, until "Needs context" taps raise it.
+    let care = 0.2 * (1.0 + taste.clarity);
 
     let mut cands: Vec<Candidate> = kept
         .iter()
@@ -423,20 +429,29 @@ pub fn build_candidates_with(s: &Signals, words: &[Word], opts: WindowOpts, tast
                 a = (a - taste.lead_sec).clamp(0.0, (pk - 1.0).max(0.0));
                 b = (b + taste.tail_sec).clamp((pk + 2.0).min(s.duration), s.duration);
             }
-            let (a, b) = snap_to_pauses(s, words, a, b);
+            let (a, b) = snap_to_pauses(s, words, &lines, a, b);
             let r1 = |x: f64| (x * 10.0).round() / 10.0;
             let (a, b) = (r1(a), r1(b).min((s.duration * 10.0).floor() / 10.0));
             let snippet: String = window_words(words, a, b).take(60).map(|w| w.text.trim()).collect::<Vec<_>>().join(" ");
+            let alone = story::stands_alone(words, &lines, a, b);
+            let mut reasons = reasons_for(s, a, b, words);
+            let mut features = features_for(s, &spikes, sc / max_score, a, b, *pk, words);
+            if let Some(x) = alone {
+                features.insert("clear".into(), (x * 1000.0).round() / 1000.0);
+                if x >= 0.8 {
+                    reasons.insert(1, "Makes sense on its own".into());
+                }
+            }
             Candidate {
                 index: 0,
                 start: a,
                 end: b,
                 duration: r1(b - a),
-                score: sc / max_score,
+                score: sc / max_score * (1.0 - care * (1.0 - alone.unwrap_or(story::UNKNOWN))),
                 peak_t: *pk,
-                reasons: reasons_for(s, a, b, words),
+                reasons,
                 snippet,
-                features: features_for(s, &spikes, sc / max_score, a, b, *pk, words),
+                features,
                 taste: 0.0,
                 trim: (r1(taste.lead_sec), r1(taste.tail_sec)),
             }
@@ -482,6 +497,12 @@ pub struct SavedScan {
 
 fn scan_path(vod: &VodRecord) -> PathBuf {
     vod_dir(&vod.channel_slug).join(format!("{}.scan.json", vod.id))
+}
+
+/// The words said in one part of a scanned stream. Empty when it was never transcribed.
+pub fn said_between(vod: &VodRecord, start: f64, end: f64) -> Vec<Word> {
+    let scan = std::fs::read(scan_path(vod)).ok().and_then(|b| serde_json::from_slice::<SavedScan>(&b).ok()).unwrap_or_default();
+    window_words(&scan.words, start, end).cloned().collect()
 }
 
 fn save_scan(vod: &VodRecord, scan: &SavedScan) -> Result<(), String> {
@@ -638,6 +659,7 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
 
     let mut heatmap = Vec::new();
     let mut chat_replay = false;
+    let mut creator = vod.signals["creator"].clone();
     if !vod.source_url.is_empty() && (vod.source_path.is_empty() || !Path::new(&vod.source_path).exists()) {
         if looks_like_channel(&vod.source_url) {
             ctx.progress(1.0, "Finding their newest stream...");
@@ -647,6 +669,7 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
         let info = ytdlp_info(&vod.source_url).await?;
         heatmap = parse_heatmap(&info);
         chat_replay = has_chat_replay(&info);
+        creator = json!(["uploader", "channel"].iter().find_map(|k| info[*k].as_str()).unwrap_or("").chars().take(60).collect::<String>());
         if vod.title.is_empty() {
             vod.title = info["title"].as_str().unwrap_or("VOD").chars().take(160).collect();
         }
@@ -717,6 +740,7 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
         "curve": downsample(&curve, 400),
         "has_heatmap": !heatmap.is_empty(),
         "has_audio": has_audio,
+        "creator": creator,
         "chat_messages": chat_messages,
         "transcript": transcript_note,
         "options": {"min_sec": opts.min_len, "max_sec": opts.max_len, "top_k": opts.top_k}
@@ -1066,7 +1090,7 @@ mod tests {
         let mut words = sentence(97.0, "so I was walking down the street and then.");
         words.extend(sentence(130.0, "this is the punchline right here you guys!"));
         words.extend(sentence(140.0, "anyway back to the game"));
-        let (a, b) = snap_to_pauses(&s, &words, 98.5, 131.0);
+        let (a, b) = snap_to_pauses(&s, &words, &story::lines(&words), 98.5, 131.0);
         assert!((94.0..=97.0).contains(&a), "opens before the sentence: {a}");
         assert!((132.6..=136.0).contains(&b), "lets the punchline finish: {b}");
     }

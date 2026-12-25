@@ -173,7 +173,7 @@
     const job = [...live.values()].find((j) => j.clip_id === c.id), f = fixing.get(c.id);
     const act = f !== undefined ? `<div class="ask"><b>What should change?</b><div class="chips">${["music too loud", "captions too small", "cut off the ending", "started too late", "too long"].map((t) => `<button type="button" data-say="${t}">${t}</button>`).join("")}</div><input type="text" maxlength="500" aria-label="What should change" placeholder="Say it your way" value="${esc(f)}"><div class="row"><button class="btn" type="button" data-do="nofix">Cancel</button><button class="btn go" type="button" data-do="sendfix">Fix it</button></div></div>`
       : job ? `<p class="why">${esc(kindName[job.kind] || "Working")}, ${Math.round(job.pct || 0)}%</p>`
-      : `<div class="act">${lined(c)}<button class="btn go" type="button" data-do="post">Post it</button><a class="btn" href="${esc(c.url)}" download="${esc(c.title.replace(/[^\w\- ]+/g, "").trim() || c.id)}.mp4">Download</a><button class="btn" type="button" data-do="fix">Fix it</button>${c.status === "approved" ? `<span class="stamp">Perfect</span>` : `<button class="btn good" type="button" data-do="perfect">Perfect</button>`}<button class="btn wide" type="button" data-do="voice">${c.voice ? "Change the voice" : "Add a voice"}</button><button class="quiet wide" type="button" data-do="trash">Throw away</button></div>`;
+      : `<div class="act">${lined(c)}<button class="btn go" type="button" data-do="post">Post it</button><a class="btn" href="${esc(c.url)}" download="${esc(c.title.replace(/[^\w\- ]+/g, "").trim() || c.id)}.mp4">Download</a><button class="btn" type="button" data-do="fix">Fix it</button>${c.status === "approved" ? `<span class="stamp">Perfect</span>` : `<button class="btn good" type="button" data-do="perfect">Perfect</button>`}<button class="btn wide" type="button" data-do="name">Title and first line</button><button class="btn wide" type="button" data-do="voice">${c.voice ? "Change the voice" : "Add a voice"}</button><button class="quiet wide" type="button" data-do="trash">Throw away</button></div>`;
     return `<article class="card clip" data-clip="${esc(c.id)}"><div class="shot">${c.ready ? `<video controls playsinline preload="none" poster="${esc(c.thumb)}" src="${esc(c.url)}"></video>` : ""}</div><div class="body"><h3>${esc(c.title)}</h3>${act}</div></article>`;
   }
 
@@ -283,6 +283,7 @@
       case "nofix": fixing.delete(id); return draw();
       case "sendfix": { const t = (fixing.get(id) || "").trim(); if (!t) return toast("Say what should change first."); await say("RE_EDIT", t); fixing.delete(id); b.blur(); toast("Fixing it. New clips will start this way too."); return load(); }
       case "post": return openPost(W.clips.find((x) => x.id === id));
+      case "name": return openNamer(W.clips.find((x) => x.id === id));
       case "voice": return openVoices(W.clips.find((x) => x.id === id));
       case "perfect": await say("APPROVE"); return load();
       case "trash": await say("TRASH"); toast("Thrown away."); return load();
@@ -432,18 +433,38 @@
     const s = { scheduled: p.note ? ["", p.note] : p.service === "reminder" ? ["", "CutLoop will remind you"] : ["", "Waiting its turn"], posting: ["", "Sending it now"], handed: ["good", `${p.service_name || "The service"} has it${p.note ? `. ${p.note}` : p.when * 1000 > Date.now() ? " and will post it, even with this PC off" : ". Checking that it went out"}`], ready: ["good", "Ready for you to post"], posted: ["good", p.note || "Posted"], failed: ["bad", p.note], unknown: ["bad", p.note] }[p.status] || ["", p.status];
     return `<span class="st ${s[0]}">${esc(s[1])}</span>`;
   }
+  // How a post did against this account's normal post
+  const count = (n) => Number(n).toLocaleString();
+  const big = (x) => (x >= 10 ? Math.round(x) : x);
+  let counting = "";
+  function seen(p) {
+    const s = p.seen; if (p.status !== "posted" || !s) return "";
+    if (counting === p.id) return `<form class="count" data-count="${esc(p.id)}"><input type="text" maxlength="300" aria-label="Views, or a link to the post" placeholder="1,200 or the post's link"><button class="btn go">Save</button><button class="btn" type="button" data-post="nocount">Cancel</button></form>`;
+    if (s.views == null) return "";
+    const how = s.times == null ? (s.early ? "Still new, so count it again in a couple of days." : "") : `${s.beat ? `${big(s.times)}× your usual` : s.times < 0.67 ? "Under your usual" : "About your usual"} (${count(Math.round(s.usual))})`;
+    return `<span class="st ${s.beat ? "good" : ""}"><b class="n">${count(s.views)} ${s.views === 1 ? "view" : "views"}</b> ${esc(how)}</span><small>${s.by === "you" ? "You typed this in" : "Read from the post's page"}, ${esc(day(s.at).toLowerCase())}</small>`;
+  }
   function postRow(p) {
     const b = (what, label, c = "quiet") => `<button class="${c}" type="button" data-post="${what}">${label}</button>`;
-    const act = { scheduled: b("cancel", "Cancel"), handed: b("cancel", "Cancel"), ready: b("help", "Post it", "btn go") + b("cancel", "Skip"), failed: b("again", "Try again") + b("cancel", "Remove"), unknown: b("done", "It's posted") + b("again", "Try again") + b("cancel", "Remove"), posted: /^https:/.test(p.url) ? `<a class="quiet" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">Watch it</a>` : "" }[p.status] || "";
-    return `<li class="post" data-id="${esc(p.id)}"><time>${esc(clock(p.when))}</time>${p.thumb ? `<img loading="lazy" alt="" src="${esc(p.thumb)}">` : "<span></span>"}<div><b>${esc(p.title || p.clip_title || "A clip that was deleted")}</b><small>${esc(via(p))}</small>${status(p)}</div><div class="do">${act}</div></li>`;
+    const act = { scheduled: b("cancel", "Cancel"), handed: b("cancel", "Cancel"), ready: b("help", "Post it", "btn go") + b("cancel", "Skip"), failed: b("again", "Try again") + b("cancel", "Remove"), unknown: b("done", "It's posted") + b("again", "Try again") + b("cancel", "Remove"), posted: (/^https:/.test(p.url) ? `<a class="quiet" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">Watch it</a>` : "") + (counting === p.id ? "" : b("count", p.seen?.views == null ? "Add views" : "Update views")) }[p.status] || "";
+    return `<li class="post" data-id="${esc(p.id)}"><time>${esc(p.status === "posted" ? new Date(p.when * 1000).toLocaleDateString([], { month: "short", day: "numeric" }) : clock(p.when))}</time>${p.thumb ? `<img loading="lazy" alt="" src="${esc(p.thumb)}">` : "<span></span>"}<div><b>${esc(p.title || p.clip_title || "A clip that was deleted")}</b><small>${esc(via(p))}</small>${p.seen?.views == null || counting === p.id ? status(p) : ""}${seen(p)}</div><div class="do">${act}</div></li>`;
+  }
+  function topPosts(done) {
+    const t = P.top; if (!t || !done.length) return "";
+    const best = t.posts.map((id) => done.find((p) => p.id === id)).filter(Boolean);
+    const need = t.need.length ? `Add views to ${t.need.map((n) => `${n.more} more ${n.where} ${n.more === 1 ? "post" : "posts"}`).join(" and ")} that ${t.need.length === 1 && t.need[0].more === 1 ? "is" : "are"} at least two days old, and I can tell what's normal for you there.` : "";
+    const say = best.length ? "" : t.ready ? "Nothing has clearly beaten your usual yet." : t.need.length ? "" : "Add views to your posts and the ones that beat your usual show up here.";
+    return `<section><h3>Beat your usual</h3>${best.length ? `<ol class="best">${best.map((p) => `<li><span class="x">${big(p.seen.times)}×</span>${p.thumb ? `<img loading="lazy" alt="" src="${esc(p.thumb)}">` : "<span></span>"}<div><b>${esc(p.title || p.clip_title || "A clip that was deleted")}</b><small>${count(p.seen.views)} views on ${esc(places[p.platform] || p.account)}. Your usual is ${count(Math.round(p.seen.usual))}.</small></div></li>`).join("")}</ol>` : ""}${say || need ? `<p class="note">${esc([say, need].filter(Boolean).join(" "))}</p>` : ""}</section>`;
   }
   function drawCal() {
     $("cal").hidden = tab !== "posts"; if (tab !== "posts") return;
+    if ($("cal").contains(document.activeElement) && document.activeElement.matches("input")) return;
     const open = P.posts.filter((p) => p.status !== "posted").sort((x, y) => x.when - y.when), done = P.posts.filter((p) => p.status === "posted").sort((x, y) => y.when - x.when);
     const days = []; for (const p of open) { const d = day(p.when); if (days.at(-1)?.[0] !== d) days.push([d, []]); days.at(-1)[1].push(p); }
     const on = P.services.filter((s) => s.connected && s.id !== "reminder").map((s) => s.name);
     $("cal").innerHTML = `<div class="top2"><span>${on.length ? `Posting with ${esc(on.join(", "))} and free reminders.` : "Using free reminders. Connect a service to have clips post by themselves."}</span><button class="btn" type="button" id="calServices">Connect services</button></div>`
       + (days.map(([d, l]) => `<section><h3>${esc(d)}</h3><ul>${l.map(postRow).join("")}</ul></section>`).join("") || `<p class="empty">Nothing lined up. Tap Post it on a finished clip.</p>`)
+      + topPosts(done)
       + (done.length ? `<section><h3>Posted</h3><ul>${done.slice(0, 40).map(postRow).join("")}</ul></section>` : "");
   }
   let told = new Set();
@@ -462,11 +483,48 @@
     const b = e.target.closest("[data-post]"); if (!b) return;
     const id = b.closest(".post").dataset.id, what = b.dataset.post, p = P.posts.find((x) => x.id === id);
     if (what === "help") return openHelp(id);
+    if (what === "count" || what === "nocount") { counting = what === "count" ? id : ""; b.blur(); drawCal(); $("cal").querySelector(".count input")?.focus(); return; }
     if (what === "again" && /may have gone out|before you try again|never said/.test(p.note) && !confirm("This might already be posted. Did you check? Sending it again could post it twice.")) return;
     b.disabled = true;
     try { await api(`/api/wall/posting/${encodeURIComponent(id)}/${what}`, {}); } finally { b.disabled = false; }
     load();
   }));
+
+  $("cal").addEventListener("submit", guard(async (e) => {
+    const f = e.target.closest(".count"); if (!f) return; e.preventDefault();
+    const text = f.querySelector("input").value.trim(); if (!text) return toast("Type how many views it has, or paste its link.");
+    const go = f.querySelector(".go"); go.disabled = true; go.textContent = /^http/.test(text) ? "Looking" : "Saving";
+    try { await api(`/api/wall/posting/${encodeURIComponent(f.dataset.count)}/views`, { text }); document.activeElement?.blur(); counting = ""; await load(); } finally { go.disabled = false; go.textContent = "Save"; }
+  }));
+
+  // Titles and first lines: tap one to use it
+  const chips = (list, now) => list.map((t) => `<button type="button" data-use="${esc(t)}" aria-pressed="${t === now}">${esc(t)}</button>`).join("");
+  function picker(box, input, list) {
+    box.innerHTML = chips(list, input.value);
+    box.onclick = (e) => { const t = e.target.closest("[data-use]")?.dataset.use; if (t !== undefined) { input.value = box === $("nOpens") && input.value === t ? "" : t; box.innerHTML = chips(list, input.value); } };
+    input.oninput = () => { for (const x of box.children) x.setAttribute("aria-pressed", x.dataset.use === input.value); };
+  }
+  const N = $("namer"); let nclip = null;
+  const nshow = (i) => { picker($("nNames"), $("nName"), i.titles); picker($("nOpens"), $("nOpen"), i.openers); };
+  async function openNamer(clip) {
+    nclip = clip; $("nErr").textContent = $("nNote").textContent = "";
+    const d = (await api(`/api/wall/posting?channel=${encodeURIComponent(W.channel)}&clip=${encodeURIComponent(clip.id)}`)).draft || {}, i = d.ideas || { titles: [], openers: [] };
+    $("nName").value = d.title || clip.title; $("nOpen").value = clip.opener || "";
+    if (!i.titles.length && !i.openers.length) $("nNote").textContent = "CutLoop didn't hear any words in this clip, so these two are up to you.";
+    nshow(i); N.showModal(); $("nName").focus();
+  }
+  $("nClose").addEventListener("click", () => N.close());
+  N.addEventListener("click", (e) => { if (e.target === N) N.close(); });
+  $("nMore").addEventListener("click", async () => {
+    const b = $("nMore"), c = nclip; b.disabled = true; b.textContent = "Writing"; $("nErr").textContent = $("nNote").textContent = "";
+    try { const d = await api("/api/wall/ideas", { clip_id: c.id }); if (nclip === c) { nshow(d.ideas); $("nNote").textContent = d.note || ""; } }
+    catch (x) { $("nErr").textContent = x.message; } finally { b.disabled = false; b.textContent = "Write me more"; }
+  });
+  $("nForm").addEventListener("submit", async (e) => {
+    e.preventDefault(); $("nErr").textContent = ""; $("nGo").disabled = true;
+    try { const d = await api("/api/wall/words", { clip_id: nclip.id, title: $("nName").value, opener: $("nOpen").value }); N.close(); toast(d.job_id ? "Putting the words on. It takes a moment." : "Saved."); load(); }
+    catch (x) { $("nErr").textContent = x.message; } finally { $("nGo").disabled = false; }
+  });
 
   // One clip
   const O = $("poster"); let oclip = null;
@@ -476,6 +534,7 @@
     oclip = clip; $("oErr").textContent = "";
     P = await api(`/api/wall/posting?channel=${encodeURIComponent(W.channel)}&clip=${encodeURIComponent(clip.id)}`);
     $("oName").value = P.draft?.title || clip.title; $("oWords").value = P.draft?.caption || ""; $("oPer").value = store.get("cl.perday") || "2";
+    picker($("oIdeas"), $("oName"), P.draft?.ideas?.titles || []);
     document.querySelector('[name=owhen][value="next"]').checked = true;
     $("oTtWho").value = ""; $("oTtTalk").checked = $("oTtMusic").checked = false; $("oYtWho").value = "public";
     const d = new Date(Date.now() + 36e5); $("oAt").value = new Date(d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 16);

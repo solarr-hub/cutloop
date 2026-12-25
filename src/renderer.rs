@@ -764,6 +764,24 @@ async fn prepare_captions(plan: &Value, media: &Path, segments: &[Segment], out_
     }
 }
 
+/// Put the opening words on screen, over the captions if there are any.
+fn add_opener(plan: &Value, ass: Option<PathBuf>, out_mp4: &Path) -> Option<PathBuf> {
+    let text = plan["opener"]["text"].as_str().map(str::trim).unwrap_or("");
+    if text.is_empty() {
+        return ass;
+    }
+    let style = CaptionStyle::from_value(&plan["captions"]);
+    let base = ass.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| captions::build_ass(&[], &style));
+    let path = ass.clone().unwrap_or_else(|| out_mp4.with_extension("ass"));
+    match std::fs::write(&path, captions::with_opener(&base, text, num(&plan["opener"]["sec"], crate::titles::OPENER_SEC).clamp(0.5, 10.0), &style)) {
+        Ok(()) => Some(path),
+        Err(e) => {
+            tracing::warn!(error = %e, "opening words skipped");
+            ass
+        }
+    }
+}
+
 fn post_from_plan(plan: &Value, censor: Vec<(f64, f64)>, sfx: Vec<SfxSpec>) -> AudioPost {
     AudioPost {
         target_lufs: num(&plan["audio"]["target_lufs"], -14.0).clamp(-30.0, -6.0),
@@ -835,6 +853,7 @@ async fn render_vod_clip(plan: &Value, out_mp4: &Path, ctx: &JobCtx) -> Result<R
     let total: f64 = segments.iter().map(|s| s.out_len()).sum();
 
     let (ass, censor, words, cap_info) = prepare_captions(plan, &src, &segments, out_mp4, ctx).await;
+    let ass = add_opener(plan, ass, out_mp4);
     let mut cut_starts = Vec::new();
     let mut acc = 0.0;
     for c in &cuts {

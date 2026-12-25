@@ -17,6 +17,7 @@ pub fn spawn_scheduler() {
         loop {
             tick_schedules().await;
             crate::posting::kick();
+            crate::views::tick();
             crate::watchlist::tick();
             tokio::select! {
                 _ = shutdown.changed() => break,

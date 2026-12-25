@@ -165,7 +165,7 @@ fn wall_state(ch: &str) -> Value {
         "moments": moments,
         "clips": clips.iter().filter(|c| c.status != "trashed").map(|c| json!({
             "id": c.id, "title": c.title, "status": c.status, "version": c.version, "url": format!("/media/{}?ver={}", c.id, c.version),
-            "thumb": format!("/media/{}/thumb?ver={}", c.id, c.version), "duration": c.probes["video"]["duration_sec"], "ready": !c.export_path.is_empty(), "voice": if c.plan["voice_line"].is_object() { json!({"text": c.plan["voice_line"]["text"], "at": c.plan["voice_line"]["at_sec"], "provider": c.plan["voice_line"]["provider"], "voice": c.plan["voice_line"]["voice"]}) } else { Value::Null }, "updated_at": c.updated_at,
+            "thumb": format!("/media/{}/thumb?ver={}", c.id, c.version), "duration": c.probes["video"]["duration_sec"], "ready": !c.export_path.is_empty(), "voice": if c.plan["voice_line"].is_object() { json!({"text": c.plan["voice_line"]["text"], "at": c.plan["voice_line"]["at_sec"], "provider": c.plan["voice_line"]["provider"], "voice": c.plan["voice_line"]["voice"]}) } else { Value::Null }, "opener": c.plan["opener"]["text"], "updated_at": c.updated_at,
         })).collect::<Vec<_>>(),
         "taste": taste_view(ch),
         "watch": {"enabled": prof["autopilot"]["enabled"].as_bool().unwrap_or(false), "every_hours": prof["autopilot"]["check_every_hours"].as_u64().unwrap_or(6), "creators": watch},
@@ -309,7 +309,9 @@ async fn api_make(Json(b): Json<MakeReq>) -> Response {
     let fix = (s0 - b.start, end - e0);
     let judged = judge_with_fix(&vod.id, s0, e0, true, &[], "", (fix.0.abs() >= 1.0 || fix.1.abs() >= 1.0).then_some(fix));
     let title: String = if b.title.trim().is_empty() {
-        format!("{} @{}", if vod.title.is_empty() { "Clip".into() } else { vod.title.chars().take(60).collect::<String>() }, server::fmt_ts(b.start))
+        let (v, s) = (vod.clone(), b.start);
+        let said = tokio::task::spawn_blocking(move || crate::titles::best(&crate::titles::of_stream(&v, s, end))).await.ok().flatten();
+        said.unwrap_or_else(|| format!("{} @{}", if vod.title.is_empty() { "Clip".into() } else { vod.title.chars().take(60).collect::<String>() }, server::fmt_ts(b.start)))
     } else {
         b.title.trim().chars().take(100).collect()
     };

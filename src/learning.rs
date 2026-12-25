@@ -494,7 +494,7 @@ async fn propose_patch(channel_slug: &str, plan: &Value, probes: &Value, critiqu
                 m.retain(|k, _| timed || (k != "cuts" && !k.starts_with("cuts.")));
             }
             if let Some(m) = patch.as_object_mut() {
-                m.retain(|k, _| !k.starts_with("source_") && !k.starts_with("voice_line"));
+                m.retain(|k, _| !k.starts_with("source_") && !k.starts_with("voice_line") && !k.starts_with("opener"));
             }
             let mut reason = parsed["reasoning"].as_str().unwrap_or("Applied model patch").to_string();
             if !fixes.is_empty() {
@@ -849,11 +849,11 @@ pub async fn job_manual_edit(ctx: &JobCtx, payload: &Value) -> Result<Value, Str
     let clip = db::get_clip(clip_id).ok_or_else(|| format!("Clip {clip_id} not found"))?;
     let cslug = clip.channel_slug.clone();
     let prof = load_channel_profile(&cslug);
-    // A voice line belongs to this one clip; there's no editing taste to learn from it.
-    let voice_only = payload.get("voice_line").is_some();
-    let new_plan = if let Some(line) = payload.get("voice_line") {
+    // A voice line or opening words belong to this one clip; there's no editing taste to learn.
+    let extra = ["voice_line", "opener"].into_iter().find_map(|k| payload.get(k).map(|v| (k, v)));
+    let new_plan = if let Some((k, line)) = extra {
         let mut p = clip.plan.clone();
-        p["voice_line"] = line.clone();
+        p[k] = line.clone();
         p
     } else {
         sanitize_manual_plan(&clip.plan, &payload["plan"], &cslug)
@@ -872,7 +872,7 @@ pub async fn job_manual_edit(ctx: &JobCtx, payload: &Value) -> Result<Value, Str
         serde_json::to_string_pretty(&clip.plan).unwrap_or_default()
     );
     let mut rule = None;
-    if !voice_only {
+    if extra.is_none() {
     log_dpo_pair(&cslug, &prompt, &new_plan, &clip.plan, &note_txt, "human-gold");
     log_critic_label(&cslug, clip_id, &clip.probes, "MANUAL_EDIT", &note_txt);
     let signals = signals_from_plan_diff(&clip.plan, &new_plan);

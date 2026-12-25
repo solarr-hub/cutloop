@@ -26,7 +26,7 @@ async fn v1_agents_social_rating_onboarding_and_remote_flow() {
     let resp = common::send(&app, common::get("/sw.js")).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let sw = String::from_utf8(common::body_bytes(resp).await).unwrap();
-    assert!(sw.contains("cutloop-shell-v3"));
+    assert!(sw.contains("cutloop-shell-v4"));
 
     // 2. Onboarding hardware scan & 8-tier recommender (incl. Tesla P40, 128 GB server, OpenRouter)
     let (st, hw) = req_json(&app, common::get("/api/onboarding/hardware")).await;
