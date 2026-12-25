@@ -840,7 +840,7 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
     if has_audio && let Some(who) = who {
         // A Twitch replay starts when the stream did. Anything else is matched by sound alone.
         let live_from = if on_twitch { info["timestamp"].as_f64() } else { None };
-        let made = info["timestamp"].as_f64().map(|t| t + dur).or_else(|| std::fs::metadata(&src).and_then(|m| m.modified()).ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64()));
+        let made = info["release_timestamp"].as_f64().or(info["timestamp"].as_f64()).map(|t| t + dur).or_else(|| std::fs::metadata(&src).and_then(|m| m.modified()).ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64()));
         let c2 = ctx.clone();
         match crate::crowd::moments(&who, live_from, made.unwrap_or(0.0), dur, &src, tmp.path(), move |f, m| c2.progress(66.0 + 9.0 * f, m)).await {
             Ok(m) => {

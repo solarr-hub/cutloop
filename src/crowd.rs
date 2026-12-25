@@ -268,29 +268,26 @@ async fn fetch(urls: &[String], dir: &Path) {
     futures_util::future::join_all(jobs).await;
 }
 
-/// The moments of this stream that viewers clipped, strongest first.
-///
-/// `live_from` is when the stream started. Without it (a recording), clips are looked for by sound
-/// alone. `progress` hears a fraction and a line to show.
-pub async fn moments(login: &str, live_from: Option<f64>, recorded: f64, dur: f64, src: &Path, tmp: &Path, progress: impl Fn(f64, &str)) -> Result<Vec<Moment>, String> {
-    let (from, to) = match live_from {
-        Some(t) => (t, t + dur + LATE_SEC),
-        None => (recorded - dur - 2.0 * 86_400.0, recorded + 2.0 * 86_400.0),
-    };
-    progress(0.0, "Looking for clips viewers already made...");
-    let mut list = listed(login, from, to).await?;
-    let total = list.len();
-    drop_default_names(&mut list);
-    list.truncate(MOST);
-    if list.is_empty() {
-        return Ok(Vec::new());
+/// Clips grouped by the time they were live, nearest to `around` first, best clips first in each.
+fn sessions(mut list: Vec<Listed>, around: f64) -> Vec<Vec<Listed>> {
+    list.sort_by(|a, b| a.at.total_cmp(&b.at));
+    let mut out: Vec<Vec<Listed>> = Vec::new();
+    for c in list {
+        match out.last_mut() {
+            Some(s) if c.at - s[s.len() - 1].at < 3.0 * 3600.0 => s.push(c),
+            _ => out.push(vec![c]),
+        }
     }
-    progress(0.2, &format!("Viewers made {total} clips. Finding them in the stream..."));
-    let dir = tmp.join("viewer-clips");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    out.sort_by(|a, b| (a[0].at - around).abs().total_cmp(&(b[0].at - around).abs()));
+    out.iter_mut().for_each(|s| s.sort_by_key(|c| std::cmp::Reverse(c.views)));
+    out
+}
+
+/// Fetch these clips and find each one in the stream by its sound: `(which clip, start, end)`.
+async fn place(list: &[Listed], live_from: Option<f64>, stream: &std::sync::Arc<Vec<f32>>, dir: &Path, progress: &impl Fn(f64, &str)) -> Vec<(usize, f64, f64)> {
+    let _ = std::fs::create_dir_all(dir);
     let urls: Vec<String> = list.iter().map(|c| c.url.clone()).collect();
-    let (_, stream) = tokio::join!(fetch(&urls, &dir), envelope(src));
-    let stream = std::sync::Arc::new(stream?);
+    fetch(&urls, dir).await;
     let mut files = std::collections::HashMap::new();
     for k in 0..4 {
         for l in std::fs::read_to_string(dir.join(format!("{k}.tsv"))).unwrap_or_default().lines() {
@@ -308,14 +305,63 @@ pub async fn moments(login: &str, live_from: Option<f64>, recorded: f64, dur: f6
         }
         let near = live_from.map(|t| (c.at - t - LATE_SEC, c.at - t + 30.0));
         let s = stream.clone();
-        let hit = tokio::task::spawn_blocking(move || locate(&s, &e, near)).await.ok().flatten();
-        if let Some((start, end)) = hit {
-            found.push(Moment { start, end, views: c.views, clips: 1, title: c.title.clone() });
+        if let Some((start, end)) = tokio::task::spawn_blocking(move || locate(&s, &e, near)).await.ok().flatten() {
+            found.push((i, start, end));
         }
-        progress(0.6 + 0.4 * i as f64 / list.len() as f64, &format!("Matched {} of {} viewer clips", found.len(), list.len()));
+        progress((i + 1) as f64 / list.len() as f64, &format!("Matched {} of {} viewer clips", found.len(), list.len()));
     }
-    let _ = std::fs::remove_dir_all(&dir);
-    Ok(merge(found))
+    let _ = std::fs::remove_dir_all(dir);
+    found
+}
+
+/// The moments of this stream that viewers clipped, strongest first.
+///
+/// `live_from` is when the stream started. Without it (a recording, an upload), a few clips from
+/// each of the streamer's recent streams are tried first, to find out which one this is.
+/// `progress` hears a fraction and a line to show.
+pub async fn moments(login: &str, live_from: Option<f64>, recorded: f64, dur: f64, src: &Path, tmp: &Path, progress: impl Fn(f64, &str)) -> Result<Vec<Moment>, String> {
+    const DAY: f64 = 86_400.0;
+    let dir = tmp.join("viewer-clips");
+    progress(0.0, "Looking for clips viewers already made...");
+    let (from, to) = match live_from {
+        Some(t) => (t, t + dur + LATE_SEC),
+        None => (recorded - dur - 26.0 * DAY, recorded + 2.0 * DAY),
+    };
+    let mut list = listed(login, from, to).await?;
+    if list.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stream = std::sync::Arc::new(envelope(src).await?);
+    let start = match live_from {
+        Some(t) => t,
+        None => {
+            progress(0.1, "Working out which stream this is...");
+            let mut hit = None;
+            for some in sessions(list.clone(), recorded).chunks(8).take(4) {
+                let few: Vec<Listed> = some.iter().flat_map(|s| s.iter().take(3).cloned()).collect();
+                let at = place(&few, None, &stream, &dir, &|_, _| ()).await;
+                // People press the button up to minutes later, so the earliest guess is the safest.
+                hit = at.iter().map(|(i, _, end)| few[*i].at - end - 600.0).min_by(f64::total_cmp);
+                if hit.is_some() {
+                    break;
+                }
+            }
+            let Some(t) = hit else { return Ok(Vec::new()) };
+            // Asked again for just that stream: long lists stop at 1,000 and lose the quieter clips.
+            let until = t + dur + 600.0 + LATE_SEC;
+            match listed(login, t, until).await {
+                Ok(l) if !l.is_empty() => list = l,
+                _ => list.retain(|c| c.at >= t && c.at <= until),
+            }
+            t
+        }
+    };
+    let total = list.len();
+    drop_default_names(&mut list);
+    list.truncate(MOST);
+    progress(0.3, &format!("Viewers made {total} clips. Finding them in the stream..."));
+    let found = place(&list, Some(start), &stream, &dir, &|f, m| progress(0.3 + 0.7 * f, m)).await;
+    Ok(merge(found.into_iter().map(|(i, start, end)| Moment { start, end, views: list[i].views, clips: 1, title: list[i].title.clone() }).collect()))
 }
 
 #[cfg(test)]
@@ -333,6 +379,15 @@ mod tests {
                 v
             })
             .collect()
+    }
+
+    #[test]
+    fn clips_are_grouped_by_stream() {
+        let c = |at: f64, views: u64| Listed { at, views, url: format!("{at}"), title: String::new() };
+        let h = 3600.0;
+        let s = sessions(vec![c(50.0 * h, 1), c(1.0 * h, 5), c(2.0 * h, 90), c(49.0 * h, 7), c(4.5 * h, 2)], 48.0 * h);
+        assert_eq!(s.iter().map(|s| s.iter().map(|c| c.views).collect::<Vec<_>>()).collect::<Vec<_>>(), vec![vec![7, 1], vec![90, 5, 2]]);
+        assert!(sessions(vec![], 0.0).is_empty());
     }
 
     #[test]

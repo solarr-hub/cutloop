@@ -6,6 +6,8 @@ All notable changes to **CutLoop** are documented in this file.
 
 ### Added
 - **The clip wall** is the front page. Paste a stream, get the best moments as cards, tap Good or Bad.
+- **Clips viewers made.** CutLoop finds the Twitch clips people made of a stream, places each one by its sound, and offers those first. It works for recordings and YouTube uploads too, once you type the Twitch name.
+- **Clips I like.** Paste a link to a clip you wish you'd made. The AI on your PC reads it before judging new moments.
 - **New channel**: five taps to a plan with a niche, names, first videos and settings that suit your PC. "Pick for me" on every question.
 - **Numbers**: views, uploads and channels in one place, what to do next, and which habits go with more views. It stays quiet when luck could explain it.
 - **Notes**: 48 starter notes on niches, formats, skills and platforms, plus your own. Plain files that open in Obsidian.
@@ -22,6 +24,9 @@ All notable changes to **CutLoop** are documented in this file.
 - Builds for Linux on ARM and Macs with Intel.
 
 ### Changed
+- **Better picks when nobody clipped anything.** One loud second no longer counts for much: CutLoop looks for stretches that stay lively, and an AI reads the best of them. Phrases like "oh my god" stopped counting, because on real streams they made the picks worse.
+- **Fewer picks, honest reasons.** Ten a stream instead of 24. A card says who clipped it, or that it's a guess. "Suddenly loud" is gone.
+- Twitch and YouTube downloads fetch several pieces at once, about 3.6 times faster on one real stream.
 - **New AI picks.** One model now writes and looks, so there's one download, and each pick fits its computer. The old list had two names Ollama doesn't have, and a 9.3 GB model for 8 GB cards.
 - **Lighter.** On one real clip with four cuts, making the video went from 2.5 GB of memory to 0.8 GB. Checking a finished 19 second clip takes about a third of the processor time it did. Long streams are listened to ten minutes at a time, helper programs run at low priority, and the AI leaves the graphics card 45 seconds after it's done.
 - New installs keep everything in one folder (`%LOCALAPPDATA%\CutLoop`, `~/Library/Application Support/CutLoop` or `~/.local/share/cutloop`). If you already have CutLoop data next to the program or in the folder you start it from, it stays there.

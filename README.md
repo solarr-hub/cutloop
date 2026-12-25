@@ -61,7 +61,15 @@ docker compose exec cutloop cutloop set-password
 
 <img src="docs/img/wall.jpg" alt="The clip wall: a graph of the stream with its best moments marked, and a card for each one" width="100%">
 
-It looks at how loud it got, how fast chat was moving, what was said, and the parts viewers replayed. Each card says why it was picked. Tap **Good** or **Bad**, press **Make clip**, and you get an upright video with captions.
+Each card says why it was picked. Tap **Good** or **Bad**, press **Make clip**, and you get an upright video with captions.
+
+How it finds them, best evidence first:
+
+1. **What viewers clipped.** If the stream was on Twitch, CutLoop finds the clips people made of it and works out where each one sits by its sound. This works on your own recording or a YouTube upload too: just type the Twitch name.
+2. **What viewers replayed** on YouTube, and when chat went wild.
+3. **A good guess.** With neither, it looks for stretches that stay lively, and an AI on your PC reads what was said and moves the best ones up. The card says it's a guess.
+
+Seen a clip you wish you'd made? Paste its link under **Clips I like** and the AI goes by it.
 
 ## Make it look like yours
 
