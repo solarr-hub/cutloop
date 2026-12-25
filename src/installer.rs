@@ -678,14 +678,16 @@ async fn install_cloudflared(ctx: &JobCtx, from: f64, to: f64) -> Result<String,
 
 /// Choose the portable Ollama archive for this OS/arch from a release's assets.
 pub fn pick_ollama_asset(assets: &[Asset]) -> Option<&Asset> {
-    let prefix = if cfg!(windows) {
-        if arch_is_arm() { "ollama-windows-arm64" } else { "ollama-windows-amd64" }
-    } else if cfg!(target_os = "macos") {
-        "ollama-darwin"
-    } else if arch_is_arm() {
-        "ollama-linux-arm64"
-    } else {
-        "ollama-linux-amd64"
+    ollama_asset_for(assets, std::env::consts::OS, arch_is_arm())
+}
+
+fn ollama_asset_for<'a>(assets: &'a [Asset], os: &str, arm: bool) -> Option<&'a Asset> {
+    let prefix = match (os, arm) {
+        ("windows", true) => "ollama-windows-arm64",
+        ("windows", false) => "ollama-windows-amd64",
+        ("macos", _) => "ollama-darwin",
+        (_, true) => "ollama-linux-arm64",
+        (_, false) => "ollama-linux-amd64",
     };
     let ok_ext = |n: &str| n.ends_with(".zip") || n.ends_with(".tgz") || n.ends_with(".tar.zst") || n.ends_with(".tar.gz");
     // Prefer the plain build (not -rocm / -jetpack variants).
@@ -1052,20 +1054,31 @@ mod tests {
         let rel = json!({"assets": [
             {"name": "ollama-windows-amd64.zip", "browser_download_url": "https://github.com/x/a.zip", "size": 10, "digest": format!("sha256:{d}")},
             {"name": "ollama-windows-amd64-rocm.zip", "browser_download_url": "https://github.com/x/b.zip", "size": 20},
-            {"name": "ollama-linux-amd64.tgz", "browser_download_url": "https://github.com/x/c.tgz", "size": 30},
-            {"name": "ollama-darwin.zip", "browser_download_url": "https://github.com/x/d.zip", "size": 40},
+            {"name": "ollama-windows-arm64.zip", "browser_download_url": "https://github.com/x/c.zip", "size": 30},
+            {"name": "ollama-linux-amd64-rocm.tar.zst", "browser_download_url": "https://github.com/x/d.tar.zst", "size": 40},
+            {"name": "ollama-linux-amd64.tar.zst", "browser_download_url": "https://github.com/x/e.tar.zst", "size": 50},
+            {"name": "ollama-linux-arm64-jetpack6.tar.zst", "browser_download_url": "https://github.com/x/f.tar.zst", "size": 60},
+            {"name": "ollama-linux-arm64.tar.zst", "browser_download_url": "https://github.com/x/g.tar.zst", "size": 70},
+            {"name": "ollama-darwin.tgz", "browser_download_url": "https://github.com/x/h.tgz", "size": 80},
+            {"name": "Ollama.dmg", "browser_download_url": "https://github.com/x/i.dmg", "size": 90},
             {"name": "sha256sum.txt", "browser_download_url": "https://github.com/x/s.txt", "size": 1}
         ]});
         let assets = parse_release_assets(&rel);
-        assert_eq!(assets.len(), 5);
+        assert_eq!(assets.len(), 10);
         assert_eq!(assets[0].sha256.as_deref(), Some(d.as_str()));
         assert_eq!(assets[1].sha256, None);
-        let pick = pick_ollama_asset(&assets).unwrap();
-        if cfg!(windows) {
-            assert_eq!(pick.name, "ollama-windows-amd64.zip", "plain build preferred over -rocm");
-        } else if cfg!(target_os = "linux") {
-            assert_eq!(pick.name, "ollama-linux-amd64.tgz");
+        // Every computer CutLoop runs on, whichever one runs the test. The plain build wins over -rocm and -jetpack.
+        for (os, arm, want) in [
+            ("windows", false, "ollama-windows-amd64.zip"),
+            ("windows", true, "ollama-windows-arm64.zip"),
+            ("linux", false, "ollama-linux-amd64.tar.zst"),
+            ("linux", true, "ollama-linux-arm64.tar.zst"),
+            ("macos", false, "ollama-darwin.tgz"),
+            ("macos", true, "ollama-darwin.tgz"),
+        ] {
+            assert_eq!(ollama_asset_for(&assets, os, arm).map(|a| a.name.as_str()), Some(want), "{os}, arm: {arm}");
         }
+        assert!(pick_ollama_asset(&assets).is_some(), "this computer has a build");
     }
 
     #[test]
