@@ -136,7 +136,8 @@ pub fn find_whisper_cli(dir: &Path) -> Option<PathBuf> {
     named(&exe_name("whisper-cli")).or_else(|| named(&exe_name("main")))
 }
 
-fn whisper_ready() -> bool {
+/// The listener is installed: both the program and its speech model are where the settings say.
+pub fn whisper_ready() -> bool {
     let s = load_settings();
     // A config pointing at the deprecated `main` stub (with `whisper-cli` next to it) needs repair.
     let stub = Path::new(&s.whisper_cpp_bin).file_stem().is_some_and(|n| n == "main")

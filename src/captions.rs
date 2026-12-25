@@ -764,14 +764,15 @@ async fn transcribe_whisper_cpp(wav: &Path) -> Result<Transcript, String> {
     Ok(parse_whisper_cpp_json(&v))
 }
 
-/// Is any STT backend configured?
+/// Is there something to listen with: the installed listener, or a server somebody set up?
 pub fn stt_configured() -> bool {
     let s = load_settings();
+    let server = !s.stt_base_url.is_empty();
     match s.stt_provider.as_str() {
         "none" | "off" | "disabled" => false,
-        "whisper_cpp" => !s.whisper_cpp_model.trim().is_empty(),
-        "openai" => !s.stt_base_url.trim().is_empty(),
-        _ => !s.stt_base_url.trim().is_empty() || !s.whisper_cpp_model.trim().is_empty(),
+        "whisper_cpp" => crate::installer::whisper_ready(),
+        "openai" => server,
+        _ => server || crate::installer::whisper_ready(),
     }
 }
 
@@ -896,6 +897,7 @@ async fn hear(media: &Path, from: f64, to: f64) -> Result<Transcript, String> {
     let mut result = match s.stt_provider.as_str() {
         "openai" => transcribe_openai(&wav).await,
         "whisper_cpp" => transcribe_whisper_cpp(&wav).await,
+        _ if s.stt_base_url.is_empty() => transcribe_whisper_cpp(&wav).await,
         _ => match transcribe_openai(&wav).await {
             Ok(t) => Ok(t),
             Err(http_err) => transcribe_whisper_cpp(&wav)

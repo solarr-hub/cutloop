@@ -439,7 +439,7 @@ pub fn settings_from_map(env_map: &HashMap<String, String>) -> Settings {
         system_voice: get("SYSTEM_VOICE", ""),
         voice_pick: get("VOICE_PICK", ""),
         stt_provider: get("STT_PROVIDER", "auto").to_lowercase(),
-        stt_base_url: get("STT_BASE_URL", "http://127.0.0.1:8080/v1"),
+        stt_base_url: get("STT_BASE_URL", ""),
         stt_api_key: get("STT_API_KEY", ""),
         stt_model: get("STT_MODEL", "whisper-1"),
         whisper_cpp_bin: get("WHISPER_CPP_BIN", "whisper-cli"),

@@ -29,6 +29,7 @@ All notable changes to **CutLoop** are documented in this file.
 - **Fewer picks, honest reasons.** Ten a stream instead of 24. A card says who clipped it, or that it's a guess. "Suddenly loud" is gone.
 - **YouTube links work again.** YouTube now makes downloaders run its own script. CutLoop fetches the small helper for that (Deno, from its official releases, checksum checked), also if you installed CutLoop before this version. If a download fails, it updates its downloader and tries once more.
 - **Captions on a Mac.** Homebrew's usual FFmpeg can't draw them any more, so making a clip failed. CutLoop now installs and uses the full one, and notices when the FFmpeg you have can't do captions.
+- **The listener is offered when it's missing.** CutLoop used to assume a speech server was running on your computer, so the Clips page never told you the listener wasn't installed. If you do run your own on port 8080, put its address in the settings.
 - A stream that was being scanned when CutLoop closed no longer says "analyzing" forever.
 - Twitch and YouTube downloads fetch several pieces at once, about 3.6 times faster on one real stream.
 - **New AI picks.** One model now writes and looks, so there's one download, and each pick fits its computer. The old list had two names Ollama doesn't have, and a 9.3 GB model for 8 GB cards.
