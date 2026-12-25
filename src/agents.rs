@@ -356,6 +356,10 @@ pub fn role_model_overrides() -> HashMap<String, String> {
 
 pub fn endpoint_for_role(role: &str, profile: Option<&Value>) -> Endpoint {
     let mut ep = editor_endpoint(profile);
+    // Those names belong to the AI on this PC.
+    if crate::brain::chosen() != "local" {
+        return ep;
+    }
     let overrides = role_model_overrides();
     if let Some(m) = overrides.get(role).map(|v| v.trim()).filter(|v| !v.is_empty()) {
         ep.model = m.to_string();

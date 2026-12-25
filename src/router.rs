@@ -32,6 +32,9 @@ pub struct Endpoint {
 
 pub fn editor_endpoint(channel_profile: Option<&Value>) -> Endpoint {
     let s = load_settings();
+    if let Some(ep) = crate::brain::endpoint(&s) {
+        return ep;
+    }
     let custom_model = channel_profile.and_then(|p| p["models"]["editor_model"].as_str()).unwrap_or("").trim();
     let custom_lora = channel_profile.and_then(|p| p["models"]["editor_lora"].as_str()).unwrap_or("").trim();
     let slug = channel_profile.and_then(|p| p["slug"].as_str()).unwrap_or("").trim();
@@ -610,6 +613,13 @@ async fn antigravity_native_chat(messages: &Value, ep: &Endpoint, json_mode: boo
 
 pub async fn chat_completion(messages: Value, ep: &Endpoint, temperature: f32, json_mode: bool, openpipe_tags: Option<Value>) -> Result<String, String> {
     let max_toks = load_settings().llamacpp_max_tokens.clamp(256, 65536);
+    if ep.name.starts_with("cli-") {
+        let content = crate::brain::ask(&ep.name, &messages, json_mode).await?;
+        if let Some(tags) = openpipe_tags {
+            log_openpipe(&messages, &content, tags).await;
+        }
+        return Ok(content);
+    }
     if is_antigravity(&ep.name, &ep.base_url) {
         let content = antigravity_native_chat(&messages, ep, json_mode).await?;
         if let Some(tags) = openpipe_tags {
@@ -646,7 +656,8 @@ pub async fn chat_completion(messages: Value, ep: &Endpoint, temperature: f32, j
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    if resp.status().as_u16() == 400 && json_mode {
+    // OpenRouter says 404 when no model behind a name can promise JSON.
+    if matches!(resp.status().as_u16(), 400 | 404) && json_mode {
         if let Some(obj) = body.as_object_mut() {
             obj.remove("response_format");
         }

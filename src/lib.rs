@@ -9,6 +9,7 @@ pub mod audio_lib;
 pub mod auth;
 pub mod bench;
 pub mod board;
+pub mod brain;
 pub mod browser_publisher;
 pub mod captions;
 pub mod captions_ass;

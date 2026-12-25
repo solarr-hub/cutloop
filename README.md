@@ -29,6 +29,9 @@ Open CutLoop and paste a stream link (or drop in a video). The best moments show
 - **Good / Bad** teaches it which moments you like. Say why in your own words or tap a reason, then re-sort. "Forget what I like" starts over.
 - **Fix it** on a finished clip ("music too loud") also changes how your next clips start. Each learned change can be forgotten on its own.
 - **Watchlist** scans new streams from creators you add while CutLoop is open.
+- **Titles and first lines** come from what was said in the clip. You can also put a few words on screen for the first two seconds.
+- **Beat your usual** compares each post with that account's normal post. Type the views in or paste the link.
+- **Writing AI** picks who writes: the free AI on your PC (default), your own OpenRouter key, or a Claude Code, Codex or Antigravity CLI you already have and are signed in to. CutLoop runs the official program with its tools off and never sees your login. With anything but the local one, the clip's words are sent to that company.
 - **Voices** adds a spoken line to a clip: Microsoft voices built into Windows, Fish Audio, Microsoft Azure, ElevenLabs, or a local Kokoro/Piper server.
 - **All tools** opens the full Studio at `/studio`.
 

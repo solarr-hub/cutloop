@@ -497,6 +497,57 @@
     try { await api(`/api/wall/posting/${encodeURIComponent(f.dataset.count)}/views`, { text }); document.activeElement?.blur(); counting = ""; await load(); } finally { go.disabled = false; go.textContent = "Save"; }
   }));
 
+  // Which AI does the writing
+  const BD = $("brain"); let bs = null, bp = "";
+  const bsel = () => bs.brains.find((b) => b.id === bp);
+  const getit = {
+    claude: ["Claude Code", "https://code.claude.com/docs/en/setup", "claude"],
+    codex: ["Codex", "https://learn.chatgpt.com/docs/non-interactive-mode", "codex"],
+    antigravity: ["Antigravity CLI", "https://antigravity.google/docs/install/", "agy"],
+  };
+  function drawBrain() {
+    $("bList").innerHTML = bs.brains.map((b) => `<label class="vp"><input type="radio" name="bp" value="${esc(b.id)}"${b.id === bp ? " checked" : ""}><b>${esc(b.name)}</b><em class="${b.ready ? "" : "no"}">${b.id === "local" ? "" : b.ready ? (b.program ? "Ready" : "Connected") : b.program ? (b.installed ? "Not signed in" : "Not installed") : "Needs a key"}</em><small>${esc(b.about)}</small></label>`).join("");
+    const b = bsel(), g = getit[bp]; let s = "";
+    const out = (url, text) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>`;
+    if (g && !b.installed) s = `<p>Get it from ${out(g[1], `the ${g[0]} page`)} and sign in there. Then come back and open this again.</p>`;
+    else if (g && !b.ready) s = `<p>Open a terminal, type <b>${g[2]}</b>, and sign in. CutLoop never sees your password. Then open this again.</p>`;
+    else if (g && b.by_key) s = `<p>It's signed in with an API key, so each use costs money on that key.</p>`;
+    else if (bp === "openrouter" && !b.ready) s = `<p>Make a key at ${out("https://openrouter.ai/settings/keys", "openrouter.ai")} and paste it here. It stays on this computer.</p><input id="bKey" type="password" autocomplete="off" spellcheck="false" aria-label="OpenRouter key" placeholder="Paste your key"><button class="btn" type="button" data-b="connect">Connect</button>`;
+    else if (bp === "openrouter") s = `${b.trouble ? `<p class="err">${esc(b.trouble)}</p>` : b.today ? `<p>${b.today.used} of ${b.today.limit} free requests used today.</p>` : ""}<label for="bModel">Model</label><input id="bModel" type="text" autocomplete="off" spellcheck="false" maxlength="120" value="${esc(bs.openrouter_model)}" placeholder="Leave empty for free models"><p>If you name a paid model, it spends your OpenRouter credit.</p><p>Your key is saved on this computer only. <button class="quiet" type="button" data-b="forget">Disconnect</button></p>`;
+    $("bSetup").innerHTML = s; $("bGo").disabled = $("bTry").disabled = !b.ready;
+  }
+  const bshow = () => ($("bErr").textContent ? $("bErr") : $("bSay")).scrollIntoView({ block: "end" });
+  const bguard = (fn) => async (e) => { e?.preventDefault(); $("bErr").textContent = $("bSay").textContent = ""; try { await fn(e); } catch (x) { if (x.message !== "Locked") $("bErr").textContent = x.message; } bshow(); };
+  const bsave = (extra) => api("/api/wall/brain", { brain: bp, ...(bp === "openrouter" && $("bModel") ? { model: $("bModel").value } : {}), ...extra });
+  const bload = async () => { bs = await api("/api/wall/brain"); };
+  $("brainBtn").addEventListener("click", guard(async () => {
+    const b = $("brainBtn"); b.disabled = true;
+    try { await bload(); } finally { b.disabled = false; }
+    bp = bs.brain; $("bErr").textContent = $("bSay").textContent = ""; drawBrain(); BD.showModal(); $("bClose").focus();
+  }));
+  $("bClose").addEventListener("click", () => BD.close());
+  BD.addEventListener("click", (e) => { if (e.target === BD) BD.close(); });
+  $("bList").addEventListener("change", (e) => { bp = e.target.value; $("bErr").textContent = $("bSay").textContent = ""; drawBrain(); document.querySelector(`[name=bp][value="${bp}"]`).focus(); });
+  $("bSetup").addEventListener("click", (e) => {
+    const a = e.target.dataset.b; if (!a) return;
+    bguard(async () => {
+      if (a === "forget") { await bsave({ key: "" }); await bload(); return drawBrain(); }
+      const key = $("bKey").value.trim(); if (!key) throw new Error("Paste your key first.");
+      e.target.disabled = true;
+      try { await bsave({ key }); await bload(); drawBrain(); $("bSay").textContent = "Connected."; } finally { e.target.disabled = false; }
+    })();
+  });
+  $("bTry").addEventListener("click", bguard(async () => {
+    const b = $("bTry"), was = bs.brain; b.disabled = $("bGo").disabled = true; b.textContent = "Writing";
+    try { await bsave({}); bs.brain = bp; const d = await api("/api/wall/brain/try", {}); $("bSay").textContent = `It works. It wrote "${d.title}" in ${d.seconds} seconds, and it's now your writing AI.`; }
+    catch (x) { if (bs.brain !== was) { await api("/api/wall/brain", { brain: was }).catch(() => {}); bs.brain = was; } throw x; }
+    finally { b.textContent = "Try it"; b.disabled = $("bGo").disabled = !bsel().ready; }
+  }));
+  $("bForm").addEventListener("submit", bguard(async () => {
+    if (!bsel().ready) return;
+    $("bGo").disabled = true; try { await bsave({}); BD.close(); toast(`${bsel().name} writes from now on.`.replace("On this computer writes", "The AI on this computer writes")); } finally { $("bGo").disabled = false; }
+  }));
+
   // Titles and first lines: tap one to use it
   const chips = (list, now) => list.map((t) => `<button type="button" data-use="${esc(t)}" aria-pressed="${t === now}">${esc(t)}</button>`).join("");
   function picker(box, input, list) {

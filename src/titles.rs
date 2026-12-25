@@ -300,7 +300,7 @@ pub fn of_stream(vod: &db::VodRecord, start: f64, end: f64) -> Material {
     Material { words: harvester::said_between(vod, start, end), stream: vod.title.clone(), creator: vod.signals["creator"].as_str().unwrap_or("").to_string(), why }
 }
 
-/// Ask the writing model on this PC, and keep only what passes [`problem`].
+/// Ask the writing AI, and keep only what passes [`problem`].
 async fn write(clip: &ClipRecord, m: &Material) -> Result<Ideas, String> {
     let ep = editor_endpoint(Some(&vault::load_channel_profile(&clip.channel_slug)));
     let said: String = m.words.iter().map(|w| w.text.trim()).collect::<Vec<_>>().join(" ").chars().take(3000).collect();
@@ -339,7 +339,7 @@ struct IdeasReq {
     clip_id: String,
 }
 
-/// More ideas, written by the model on this PC when there is one.
+/// More ideas, written by whichever AI is chosen, when there is one.
 async fn api_ideas(Json(b): Json<IdeasReq>) -> Response {
     let Some(clip) = db::get_clip(&b.clip_id) else { return fail("That clip is gone.") };
     let c = clip.clone();
@@ -361,7 +361,10 @@ async fn api_ideas(Json(b): Json<IdeasReq>) -> Response {
         Ok(_) => Json(json!({"ideas": own, "written": false, "note": "The writing AI only came up with things that weren't in the clip, so I threw them out. Try once more."})).into_response(),
         Err(e) => {
             tracing::info!(error = %e, "no writing model for titles");
-            Json(json!({"ideas": own, "written": false, "note": "These are lines from the clip. For freshly written ones, set up the writing AI in Studio. It's free and runs on this PC."})).into_response()
+            if crate::brain::chosen() != "local" {
+                return Json(json!({"ideas": own, "written": false, "note": format!("{} These are lines from the clip.", crate::brain::plain(&e))})).into_response();
+            }
+            Json(json!({"ideas": own, "written": false, "note": "These are lines from the clip. For freshly written ones, pick an AI under Writing AI at the top of the page."})).into_response()
         }
     }
 }

@@ -26,6 +26,7 @@
     </a>
     <label class="who">Clipping for <select id="channel"></select></label>
     <span id="live" class="live">Connecting</span>
+    <button class="quiet" id="brainBtn" type="button">Writing AI</button>
     <button class="quiet" id="voicesBtn" type="button">Voices</button>
     <a class="quiet" href="/studio">All tools</a>
   </header>
@@ -154,6 +155,17 @@
     </div>
     <p id="oErr" class="err" role="alert"></p>
     <div class="vact"><button class="btn go" id="oGo">Line it up</button></div>
+  </form>
+</dialog>
+<dialog id="brain" class="small" aria-labelledby="bTitle">
+  <form class="vbox" id="bForm">
+    <div class="phead"><h2 id="bTitle">Writing AI</h2><button class="quiet" id="bClose" type="button">Close</button></div>
+    <p class="note">Writes titles, first lines and captions, and works out what your notes mean. Finding clips always happens on this computer.</p>
+    <fieldset class="vlist"><legend>Who writes</legend><div id="bList" class="bl"></div></fieldset>
+    <div id="bSetup" class="bs"></div>
+    <p id="bSay" class="note" role="status"></p>
+    <p id="bErr" class="err" role="alert"></p>
+    <div class="vact"><button class="btn go" id="bGo">Use this</button><button class="btn" id="bTry" type="button">Try it</button></div>
   </form>
 </dialog>
 <dialog id="namer" class="small" aria-labelledby="nTitle">
