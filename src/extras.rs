@@ -114,10 +114,10 @@ pub fn bar_filters(from: &str, to: &str, total: f64, style: &CaptionStyle) -> Ve
 /// Add the name to finished captions. On a split clip it sits on the seam.
 pub fn with_name(ass: &str, name: &str, comp: &Value, total: f64, style: &CaptionStyle) -> String {
     let y = if comp["mode"] == "split_facecam" { (1920.0 * comp["split_ratio_top"].as_f64().unwrap_or(0.44).clamp(0.2, 0.8)).round() } else { 215.0 };
-    let look = format!("Style: Name,{},46,&H00FFFFFF,&H00FFFFFF,&H50101010,&H50101010,-1,0,0,0,100,100,1,0,3,14,0,5,40,40,40,1\n\n[Events]", style.font.replace(',', " "));
+    let look = format!("Name,{},46,&H00FFFFFF,&H00FFFFFF,&H50101010,&H50101010,-1,0,0,0,100,100,1,0,3,14,0,5,40,40,40,1", style.font.replace(',', " "));
     let clean: String = name.chars().map(|c| match c { '{' => '(', '}' => ')', '\\' => '/', c => c }).collect();
     let clock = |t: f64| format!("{}:{:02}:{:05.2}", (t / 3600.0) as u32, ((t % 3600.0) / 60.0) as u32, t % 60.0);
-    let out = ass.replacen("\n[Events]", &look, 1);
+    let out = crate::captions::add_style(ass, &look);
     format!("{out}Dialogue: 4,{},{},Name,,0,0,0,,{{\\an5\\pos(540,{y})}}{clean}\n", clock(0.0), clock(total))
 }
 

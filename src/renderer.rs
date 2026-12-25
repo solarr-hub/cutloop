@@ -781,7 +781,7 @@ fn add_opener(plan: &Value, ass: Option<PathBuf>, out_mp4: &Path) -> Option<Path
         return ass;
     }
     let style = CaptionStyle::from_value(&plan["captions"]);
-    let base = ass.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| captions::build_ass(&[], &style));
+    let base = ass.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| crate::looks::with_own_font(captions::build_ass(&[], &style), &style.font));
     let path = ass.clone().unwrap_or_else(|| out_mp4.with_extension("ass"));
     match std::fs::write(&path, captions::with_opener(&base, text, num(&plan["opener"]["sec"], crate::titles::OPENER_SEC).clamp(0.5, 10.0), &style)) {
         Ok(()) => Some(path),
@@ -794,7 +794,7 @@ fn add_opener(plan: &Value, ass: Option<PathBuf>, out_mp4: &Path) -> Option<Path
 
 fn add_name(plan: &Value, name: &str, total: f64, ass: Option<PathBuf>, out_mp4: &Path) -> Option<PathBuf> {
     let style = CaptionStyle::from_value(&plan["captions"]);
-    let base = ass.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| captions::build_ass(&[], &style));
+    let base = ass.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| crate::looks::with_own_font(captions::build_ass(&[], &style), &style.font));
     let path = ass.clone().unwrap_or_else(|| out_mp4.with_extension("ass"));
     std::fs::write(&path, crate::extras::with_name(&base, name, &plan["composition"], total, &style)).ok().map(|()| path).or(ass)
 }

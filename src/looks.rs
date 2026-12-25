@@ -568,5 +568,11 @@ mod tests {
         assert!(out.contains("[Fonts]\nfontname: own_0.ttf\n!!!!````!1\n"), "{out}");
         assert!(out.ends_with("[Events]\nx"));
         assert!(embed_font("\n[Events]", &[7; 600]).lines().all(|l| l.len() <= 80));
+        // A name added afterwards must not land inside the font.
+        let st = CaptionStyle::default();
+        let both = crate::extras::with_name(&embed_font(&captions::build_ass(&[], &st), &[9; 100]), "@x", &json!({}), 5.0, &st);
+        let both = captions::with_opener(&both, "Watch this", 2.0, &st);
+        let at = |s: &str| both.find(s).unwrap_or_else(|| panic!("{s} is missing: {both}"));
+        assert!(at("[V4+ Styles]") < at("Style: Name") && at("Style: Name") < at("Style: Default") && at("Style: Opener") < at("Style: Default") && at("Style: Default") < at("[Fonts]") && at("[Fonts]") < at("[Events]"));
     }
 }

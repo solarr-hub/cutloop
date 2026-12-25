@@ -569,12 +569,18 @@ fn arrive(style: &CaptionStyle, x: f64, first: bool, ms: f64) -> String {
     s
 }
 
+/// Add one more style, next to the others. Never by the events: a packed font sits right before them,
+/// and anything put there is read as part of the font.
+pub fn add_style(ass: &str, style: &str) -> String {
+    ass.replacen("\nStyle: ", &format!("\nStyle: {style}\nStyle: "), 1)
+}
+
 /// Add the opening words to a subtitle file: a label near the top for the first `secs` seconds.
 pub fn with_opener(ass: &str, text: &str, secs: f64, style: &CaptionStyle) -> String {
     let text = text.split_whitespace().map(|w| if style.censor && is_profane(w, style) { mask_word(w) } else { w.to_string() }).collect::<Vec<_>>().join(" ");
     // Cream label, dark words, so it never reads as one more caption.
-    let look = format!("Style: Opener,{},84,&H0019102A,&H0019102A,&H00CFE3F6,&H00CFE3F6,-1,0,0,0,100,100,0,0,3,20,0,8,110,110,330,1\n\n[Events]", style.font.replace(',', " "));
-    let out = ass.replacen("\n[Events]", &look, 1);
+    let look = format!("Opener,{},84,&H0019102A,&H0019102A,&H00CFE3F6,&H00CFE3F6,-1,0,0,0,100,100,0,0,3,20,0,8,110,110,330,1", style.font.replace(',', " "));
+    let out = add_style(ass, &look);
     format!("{out}Dialogue: 5,{},{},Opener,,0,0,0,,{{\\fad(90,180)}}{}\n", ass_time(0.0), ass_time(secs), ass_escape(&text))
 }
 
