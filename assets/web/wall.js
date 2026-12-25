@@ -104,7 +104,7 @@
     $("heroTitle").textContent = v.title || "Untitled stream";
     $("heroMeta").textContent = `${time(v.duration)} long. Picked from ${from.length > 1 ? `${from.slice(0, -1).join(", ")} and ${from.at(-1)}` : from[0]}.${v.words_failed ? " Listening to the words failed this time, so try Scan again." : ""}`;
     const guess = !v.viewer_clips && !v.has_replay && !v.has_chat;
-    if (guess) $("heroMeta").textContent += " Nobody clipped or replayed this one yet, so these are guesses. Tap Good or Bad on a few and they get better.";
+    if (guess) $("heroMeta").textContent += " Nobody clipped or replayed this one yet, so these are guesses. Tap Good or Bad on a few so it learns what you like.";
     const twitch = /twitch\.tv\//i.test(v.url || "");
     $("twAsk").hidden = twitch || !$("twForm").hidden;
     $("twAsk").textContent = W.twitch ? `Twitch: ${W.twitch}` : "Was this on Twitch?";

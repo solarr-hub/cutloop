@@ -24,7 +24,7 @@ All notable changes to **CutLoop** are documented in this file.
 - Builds for Linux on ARM and Macs with Intel.
 
 ### Changed
-- **Better picks when nobody clipped anything.** One loud second no longer counts for much: CutLoop looks for stretches that stay lively, and an AI reads the best of them. Phrases like "oh my god" stopped counting, because on real streams they made the picks worse.
+- **Guesses are called guesses.** When nobody clipped or replayed a stream, CutLoop looks for stretches that stay lively, and an AI that reads what was said nudges the order. On 20 streams it had never seen, 14.5% of these picks were moments viewers had clipped. The old way got 10.5% and luck gets 5.7%, so that's not clearly better than before.
 - **The replay graph counts for real.** On YouTube, the parts viewers went back to now come before any guess. They used to be one hint among several, and on a real two-hour stream only two of ten picks used them. Now all ten do.
 - **Fewer picks, honest reasons.** Ten a stream instead of 24. A card says who clipped it, or that it's a guess. "Suddenly loud" is gone.
 - **YouTube links work again.** YouTube now makes downloaders run its own script. CutLoop fetches the small helper for that (Deno, from its official releases, checksum checked), also if you installed CutLoop before this version. If a download fails, it updates its downloader and tries once more.

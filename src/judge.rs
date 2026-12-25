@@ -100,12 +100,14 @@ fn standing(v: &[f64]) -> Vec<f64> {
     v.iter().map(|x| v.iter().map(|y| if y < x { 1.0 } else if y == x { 0.5 } else { 0.0 }).sum::<f64>() - 0.5).map(|r| r / n).collect()
 }
 
-/// Reorder scores by the marks. The same scores come back, handed out in a new order: the AI's
-/// opinion counts double, because reading what was said beats hearing how loud it was.
+/// Reorder scores by the marks. The same scores come back, handed out in a new order.
+///
+/// The AI's opinion counts half as much as what was measured. On 20 streams it had never seen, it
+/// didn't pick what viewers clipped any more often than the measurements did, so it's a nudge.
 pub fn reorder(scores: &[f64], marks: &[f64]) -> Vec<f64> {
     let (s, m) = (standing(scores), standing(marks));
     let mut order: Vec<usize> = (0..scores.len()).collect();
-    order.sort_by(|a, b| (0.5 * s[*b] + m[*b]).total_cmp(&(0.5 * s[*a] + m[*a])));
+    order.sort_by(|a, b| (s[*b] + 0.5 * m[*b]).total_cmp(&(s[*a] + 0.5 * m[*a])));
     let mut sorted = scores.to_vec();
     sorted.sort_by(|a, b| b.total_cmp(a));
     let mut out = vec![0.0; scores.len()];
@@ -203,8 +205,8 @@ mod tests {
     #[test]
     fn marks_reorder_without_inventing_scores() {
         let s = [1.0, 0.8, 0.6, 0.4];
-        let r = reorder(&s, &[1.0, 2.0, 9.0, 3.0]);
-        assert_eq!(r[2], 1.0, "the one it loved leads");
+        let r = reorder(&s, &[3.0, 1.0, 9.0, 2.0]);
+        assert_eq!(r, vec![1.0, 0.6, 0.8, 0.4], "the one it loved moves up, but doesn't jump the queue");
         let mut sorted = r.clone();
         sorted.sort_by(|a, b| b.total_cmp(a));
         assert_eq!(sorted, s);

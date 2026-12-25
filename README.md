@@ -67,7 +67,7 @@ How it finds them, best evidence first:
 
 1. **What viewers clipped.** If the stream was on Twitch, CutLoop finds the clips people made of it and works out where each one sits by its sound. This works on your own recording or a YouTube upload too: just type the Twitch name.
 2. **What viewers replayed** on YouTube, and when chat went wild.
-3. **A good guess.** With neither, it looks for stretches that stay lively, and an AI on your PC reads what was said and moves the best ones up. The card says it's a guess.
+3. **A guess.** With neither, it looks for stretches that stay lively, and an AI on your PC reads what was said and nudges the order. In a test on 20 big Twitch streams, about one guess in seven was something viewers had clipped, against one in eighteen by luck. So the card says it's a guess, and the first two are worth much more.
 
 Seen a clip you wish you'd made? Paste its link under **Clips I like** and the AI goes by it.
 

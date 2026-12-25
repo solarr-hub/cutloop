@@ -191,9 +191,9 @@ pub fn loudness_spikes(db: &[f64]) -> Vec<f64> {
 
 /// How lively each part is next to the ten minutes on either side of it, 0..1.
 ///
-/// Measured on real streams against the clips viewers made: one loud second (a dropped mic, a
-/// game explosion) says next to nothing, while a stretch that stays louder than usual means people
-/// are laughing, arguing or losing it.
+/// This is for streams nobody clipped or replayed, and it's a guess. Checked against 890 moments
+/// viewers clipped in 38 streams, about one pick in six was one of them: two to three times better
+/// than luck, and models trained on sound and words did no better.
 pub fn liveliness(db: &[f64]) -> Vec<f64> {
     const AROUND: usize = 600;
     let x: Vec<f64> = db.iter().map(|d| d.max(-60.0)).collect();
@@ -394,7 +394,7 @@ fn from_viewers(s: &Signals, back: &[Replay], start: f64, end: f64) -> bool {
 }
 
 /// Explain why a window was chosen (for the Studio UI).
-pub fn reasons_for(s: &Signals, back: &[Replay], start: f64, end: f64, words: &[Word]) -> Vec<String> {
+pub fn reasons_for(s: &Signals, back: &[Replay], start: f64, end: f64) -> Vec<String> {
     let (si, ei) = (start as usize, (end.ceil() as usize).min(s.len()));
     let mut r = Vec::new();
     if si >= ei {
@@ -413,14 +413,6 @@ pub fn reasons_for(s: &Signals, back: &[Replay], start: f64, end: f64, words: &[
     }
     if s.chat.get(si..ei.min(s.chat.len())).is_some_and(|c| c.iter().cloned().fold(0.0, f64::max) >= 0.45) {
         r.push("Chat went wild".into());
-    }
-    let lower: Vec<(f64, String)> = words.iter().filter(|w| w.start >= start && w.end <= end).map(|w| (w.start, w.text.to_lowercase())).collect();
-    let joined = lower.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" ");
-    for (phrase, _) in HOOK_PHRASES.iter().take(14) {
-        if joined.contains(phrase) {
-            r.push(format!("Someone says \u{201c}{phrase}\u{201d}"));
-            break;
-        }
     }
     if clipped(s, start, end).is_none() && again.is_none() {
         // Nobody backed this one up, so say so.
@@ -578,7 +570,7 @@ pub fn build_candidates_with(s: &Signals, words: &[Word], opts: WindowOpts, tast
             let (a, b) = (r1(a), r1(b).min((s.duration * 10.0).floor() / 10.0));
             let snippet: String = window_words(words, a, b).take(60).map(|w| w.text.trim()).collect::<Vec<_>>().join(" ");
             let alone = story::stands_alone(words, &lines, a, b);
-            let mut reasons = reasons_for(s, &back, a, b, words);
+            let mut reasons = reasons_for(s, &back, a, b);
             let mut features = features_for(s, &spikes, sc / max_score, a, b, *pk, words);
             if let Some(x) = alone {
                 features.insert("clear".into(), (x * 1000.0).round() / 1000.0);
