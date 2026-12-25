@@ -148,13 +148,37 @@ pub fn revoke_all_sessions() -> Result<(), String> {
     save_env_updates(&updates)
 }
 
+/// The key that locks saved sign-ins. It has its own file so they survive a restart and a password
+/// change; the session secret does neither. `None` if the file can't be read or made.
+fn store_key() -> Option<String> {
+    let path = crate::config::data_dir().join("saved-sign-ins.key");
+    let read = || std::fs::read_to_string(&path).ok().map(|k| k.trim().to_string()).filter(|k| k.len() == 64);
+    if let Some(k) = read() {
+        return Some(k);
+    }
+    let mut b = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    // `create_new` never replaces a key. If another thread just made it, use that one.
+    match o.open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, hex::encode(b).as_bytes())) {
+        Ok(()) => read(),
+        Err(_) => {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            read()
+        }
+    }
+}
+
 /// Authenticated symmetric encryption for stored OAuth tokens / secrets at rest in SQLite.
 /// Format: `enc1:<nonce_hex>:<ciphertext_hex>:<hmac_hex>` using SHA-256 CTR + HMAC-SHA256.
 pub fn encrypt_secret(plaintext: &str) -> String {
     if plaintext.is_empty() {
         return String::new();
     }
-    let key = effective_secret();
+    let key = store_key().unwrap_or_else(effective_secret);
     let mut nonce = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut nonce);
     let ct = xor_keystream(key.as_bytes(), &nonce, plaintext.as_bytes());
@@ -181,15 +205,17 @@ pub fn decrypt_secret(stored: &str) -> Result<String, String> {
     let nonce = hex::decode(parts[0]).map_err(|_| "Invalid nonce".to_string())?;
     let ct = hex::decode(parts[1]).map_err(|_| "Invalid ciphertext".to_string())?;
     let tag = hex::decode(parts[2]).map_err(|_| "Invalid tag".to_string())?;
-    let key = effective_secret();
-    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(|_| "HMAC key error".to_string())?;
-    mac.update(b"enc1:");
-    mac.update(&nonce);
-    mac.update(&ct);
-    let expected = mac.finalize().into_bytes();
-    if !constant_time_eq(&tag, &expected) {
-        return Err("Secret authentication failed (session secret rotated?)".into());
-    }
+    // Older versions locked these with the session secret, so try that second.
+    let opens = |key: &String| {
+        let mut mac = HmacSha256::new_from_slice(key.as_bytes()).expect("HMAC accepts any key");
+        mac.update(b"enc1:");
+        mac.update(&nonce);
+        mac.update(&ct);
+        constant_time_eq(&tag, &mac.finalize().into_bytes())
+    };
+    let Some(key) = store_key().filter(opens).or_else(|| Some(effective_secret()).filter(opens)) else {
+        return Err("This saved sign-in can't be read any more. Connect the account again.".into());
+    };
     let plain = xor_keystream(key.as_bytes(), &nonce, &ct);
     String::from_utf8(plain).map_err(|_| "Invalid UTF-8 in secret".to_string())
 }

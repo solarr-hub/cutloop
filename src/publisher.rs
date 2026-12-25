@@ -1103,7 +1103,7 @@ async fn push_instagram_account(clip: &ClipRecord, pkg: &Value, creds: &Value) -
 
 /// Schedule a clip across every enabled social account for its channel with natural spacing + jitter.
 pub fn auto_schedule_clip(clip: &ClipRecord, posts_per_day: u32, jitter_min: u32) -> Vec<db::ScheduledPost> {
-    let accounts: Vec<db::SocialAccount> = db::list_social_accounts(Some(&clip.channel_slug)).into_iter().filter(|a| a.enabled).collect();
+    let accounts: Vec<db::SocialAccount> = db::list_social_accounts(Some(&clip.channel_slug)).into_iter().filter(|a| a.enabled && a.platform != "reminder").collect();
     let existing = db::list_scheduled_posts(Some(&clip.channel_slug), 200);
     let interval_sec = (86_400.0 / (posts_per_day.max(1) as f64)).max(1800.0);
     let now = db::now_f64();
@@ -1111,7 +1111,7 @@ pub fn auto_schedule_clip(clip: &ClipRecord, posts_per_day: u32, jitter_min: u32
     for (idx, acc) in accounts.into_iter().enumerate() {
         let last_for_acc = existing
             .iter()
-            .filter(|p| p.account_id == acc.id && p.status == "scheduled")
+            .filter(|p| p.account_id == acc.id && matches!(p.status.as_str(), "scheduled" | "posting" | "handed"))
             .map(|p| p.scheduled_for)
             .fold(now, f64::max);
         let jitter = ((idx as u32 * 7 + 3) % jitter_min.max(1)) as f64 * 60.0;

@@ -352,7 +352,10 @@ async fn api_auto_schedule_clip(AxPath(clip_id): AxPath<String>, body: Option<Js
 }
 
 async fn api_delete_publish_schedule(AxPath(id): AxPath<String>) -> Response {
-    ok(json!({"ok": db::delete_scheduled_post(&id)}))
+    match crate::posting::cancel(&id).await {
+        Ok(()) => ok(json!({"ok": true})),
+        Err(e) => bad(e),
+    }
 }
 
 async fn api_get_clip_metrics(AxPath(clip_id): AxPath<String>) -> Response {

@@ -31,6 +31,7 @@
   </header>
 
   <div id="setup" class="setup" hidden></div>
+  <div id="due" class="setup" role="status" hidden></div>
 
   <section class="hero" aria-labelledby="heroTitle">
     <form id="add" class="add">
@@ -67,6 +68,7 @@
         <button class="btn go" id="resort" type="button">Re-sort my wall</button>
       </div>
       <div id="wall" class="wall"></div>
+      <div id="cal" class="cal" hidden></div>
       <p id="empty" class="empty" hidden></p>
     </div>
     <aside class="rail">
@@ -128,6 +130,49 @@
     <div class="vact"><button class="btn" id="vHear" type="button">Hear it</button><button class="btn go" id="vGo">Save</button><button class="quiet" id="vOff" type="button">Take the voice off</button></div>
     <audio id="vAudio"></audio>
   </form>
+</dialog>
+<dialog id="poster" class="small" aria-labelledby="oTitle">
+  <form class="vbox" id="oForm">
+    <div class="phead"><h2 id="oTitle">Post this clip</h2><button class="quiet" id="oClose" type="button">Close</button></div>
+    <fieldset class="vlist"><legend>Where</legend><div id="oWhere" class="plist"></div><p id="oFree" class="note">With a free reminder, CutLoop gives you the video and the words when it's time, and you tap Post.</p></fieldset>
+    <button class="quiet left" id="oMore" type="button">Connect Buffer, vidIQ or another service</button>
+    <fieldset class="layouts"><legend>When</legend>
+      <label><input type="radio" name="owhen" value="next" checked><span>Next free time</span></label>
+      <label><input type="radio" name="owhen" value="now"><span>Right now</span></label>
+      <label><input type="radio" name="owhen" value="pick"><span>Pick a time</span></label>
+    </fieldset>
+    <div id="oNext" class="vrow"><label for="oPer">Posts a day</label><select id="oPer"></select><span id="oPerNote"></span></div>
+    <div id="oPick" hidden><label for="oAt">Day and time</label><input id="oAt" type="datetime-local"></div>
+    <div><label for="oName">Title</label><input id="oName" type="text" maxlength="100" required></div>
+    <div><label for="oWords">Caption and hashtags</label><textarea id="oWords" rows="3" maxlength="2200"></textarea></div>
+    <div id="oYt" hidden><label for="oYtWho">Who can watch on YouTube</label><select id="oYtWho"><option value="public">Everyone</option><option value="private">Only me</option></select></div>
+    <div id="oTt" class="tt" hidden>
+      <label for="oTtWho">Who can watch on TikTok</label>
+      <select id="oTtWho"><option value="">Choose one</option><option value="PUBLIC_TO_EVERYONE">Everyone</option><option value="MUTUAL_FOLLOW_FRIENDS">Friends</option><option value="FOLLOWER_OF_CREATOR">Followers</option><option value="SELF_ONLY">Only me</option></select>
+      <label class="check"><input type="checkbox" id="oTtTalk"> Let people comment</label>
+      <label class="check"><input type="checkbox" id="oTtMusic"> <span>I agree to TikTok's <a href="https://www.tiktok.com/legal/page/global/music-usage-confirmation/en" target="_blank" rel="noopener noreferrer">Music Usage Confirmation</a></span></label>
+    </div>
+    <p id="oErr" class="err" role="alert"></p>
+    <div class="vact"><button class="btn go" id="oGo">Line it up</button></div>
+  </form>
+</dialog>
+<dialog id="helper" class="small" aria-labelledby="hTitle">
+  <div class="vbox">
+    <div class="phead"><h2 id="hTitle"></h2><button class="quiet" id="hClose" type="button">Close</button></div>
+    <ol class="steps">
+      <li><span>Save the video</span><span class="row"><a class="btn" id="hSave" download>Save video</a><button class="btn" id="hShare" type="button" hidden>Share it</button></span></li>
+      <li><span>Copy the words</span><span class="row"><button class="btn" id="hCopy" type="button">Copy words</button></span><p id="hWords" class="said"></p></li>
+      <li><span id="hOpenText"></span><span class="row"><a class="btn" id="hOpen" target="_blank" rel="noopener noreferrer"></a></span></li>
+    </ol>
+    <div class="vact"><button class="btn go" id="hDone" type="button">I posted it</button></div>
+  </div>
+</dialog>
+<dialog id="services" class="small" aria-labelledby="sTitle">
+  <div class="vbox">
+    <div class="phead"><h2 id="sTitle">Where clips get posted</h2><button class="quiet" id="sClose" type="button">Close</button></div>
+    <p id="sErr" class="err" role="alert"></p>
+    <div id="sList" class="slist"></div>
+  </div>
 </dialog>
 <div id="toast" class="toast" role="status" hidden></div>
 <script src="/static/wall.js"></script>

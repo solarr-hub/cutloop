@@ -1520,6 +1520,7 @@ pub fn build_router() -> Router {
         .merge(crate::server_v1::v1_routes())
         .merge(crate::wall::routes())
         .merge(crate::voices::routes())
+        .merge(crate::posting::routes())
         .layer(middleware::from_fn(guard))
         .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT))
 }

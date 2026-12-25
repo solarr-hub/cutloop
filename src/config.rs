@@ -48,6 +48,8 @@ pub struct Settings {
     pub azure_speech_region: String,
     pub azure_speech_voice: String,
     pub azure_speech_base_url: String,
+    /// Send every posting service to this address instead. Only for tests.
+    pub posting_base_url: String,
     pub system_voice: String,
     /// The service picked on the clip wall; empty until someone picks one.
     pub voice_pick: String,
@@ -365,6 +367,7 @@ pub fn settings_from_map(env_map: &HashMap<String, String>) -> Settings {
         azure_speech_region: get("AZURE_SPEECH_REGION", ""),
         azure_speech_voice: get("AZURE_SPEECH_VOICE", ""),
         azure_speech_base_url: get("AZURE_SPEECH_BASE_URL", ""),
+        posting_base_url: get("POSTING_BASE_URL", ""),
         system_voice: get("SYSTEM_VOICE", ""),
         voice_pick: get("VOICE_PICK", ""),
         stt_provider: get("STT_PROVIDER", "auto").to_lowercase(),

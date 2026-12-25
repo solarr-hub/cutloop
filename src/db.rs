@@ -62,6 +62,7 @@ const MIGRATIONS: &[Migration] = &[
     m6_board_comfy_advisor,
     m7_swarm_scheduler_kv,
     m8_taste_and_watchlist,
+    m9_posting,
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -558,6 +559,12 @@ fn m7_swarm_scheduler_kv(c: &Connection) -> rusqlite::Result<()> {
          );
          CREATE INDEX IF NOT EXISTS idx_swarm_slices_run ON swarm_slices(run_id, slice_index);",
     )
+}
+
+fn m9_posting(c: &Connection) -> rusqlite::Result<()> {
+    add_column(c, "publish_schedule", "options_json", "TEXT NOT NULL DEFAULT '{}'")?;
+    add_column(c, "publish_schedule", "next_try", "REAL NOT NULL DEFAULT 0")?;
+    c.execute_batch("CREATE TABLE IF NOT EXISTS post_services (id TEXT PRIMARY KEY, secret_enc TEXT NOT NULL, updated_at REAL NOT NULL);")
 }
 
 fn m8_taste_and_watchlist(c: &Connection) -> rusqlite::Result<()> {
@@ -1458,6 +1465,12 @@ pub struct ScheduledPost {
     pub remote_url: String,
     pub created_at: f64,
     pub updated_at: f64,
+    /// Words and choices for this one post (title, caption, who can see it).
+    #[serde(default)]
+    pub options: Value,
+    /// Don't try again before this time. The time the person picked stays in `scheduled_for`.
+    #[serde(default)]
+    pub next_try: f64,
 }
 
 pub fn create_scheduled_post(clip_id: &str, channel_slug: &str, account_id: &str, platform: &str, scheduled_for: f64) -> Result<ScheduledPost, String> {
@@ -1484,6 +1497,8 @@ pub fn create_scheduled_post(clip_id: &str, channel_slug: &str, account_id: &str
         remote_url: String::new(),
         created_at: now,
         updated_at: now,
+        options: serde_json::json!({}),
+        next_try: 0.0,
     })
 }
 
@@ -1502,12 +1517,14 @@ fn row_to_sched_post(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledPost> {
         remote_url: r.get(10)?,
         created_at: r.get(11)?,
         updated_at: r.get(12)?,
+        options: serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or(Value::Null),
+        next_try: r.get(14)?,
     })
 }
 
 pub fn list_scheduled_posts(channel: Option<&str>, limit: usize) -> Vec<ScheduledPost> {
     let c = conn();
-    let cols = "id,clip_id,channel_slug,account_id,platform,scheduled_for,status,attempts,last_error,remote_post_id,remote_url,created_at,updated_at";
+    let cols = "id,clip_id,channel_slug,account_id,platform,scheduled_for,status,attempts,last_error,remote_post_id,remote_url,created_at,updated_at,options_json,next_try";
     match channel {
         Some(ch) if !ch.is_empty() => c
             .prepare(&format!("SELECT {cols} FROM publish_schedule WHERE channel_slug=?1 ORDER BY scheduled_for ASC LIMIT ?2"))
@@ -1520,12 +1537,39 @@ pub fn list_scheduled_posts(channel: Option<&str>, limit: usize) -> Vec<Schedule
     }
 }
 
-pub fn due_scheduled_posts(now: f64, limit: usize) -> Vec<ScheduledPost> {
+/// Posts in one of these states, soonest first.
+pub fn scheduled_posts_in(states: &[&str]) -> Vec<ScheduledPost> {
+    list_scheduled_posts(None, i64::MAX as usize).into_iter().filter(|p| states.contains(&p.status.as_str())).collect()
+}
+
+pub fn get_scheduled_post(id: &str) -> Option<ScheduledPost> {
     let c = conn();
-    let cols = "id,clip_id,channel_slug,account_id,platform,scheduled_for,status,attempts,last_error,remote_post_id,remote_url,created_at,updated_at";
-    c.prepare(&format!("SELECT {cols} FROM publish_schedule WHERE status='scheduled' AND scheduled_for <= ?1 ORDER BY scheduled_for ASC LIMIT ?2"))
-        .and_then(|mut s| s.query_map(params![now, limit as i64], row_to_sched_post).map(|rows| rows.flatten().collect()))
-        .unwrap_or_default()
+    let cols = "id,clip_id,channel_slug,account_id,platform,scheduled_for,status,attempts,last_error,remote_post_id,remote_url,created_at,updated_at,options_json,next_try";
+    c.query_row(&format!("SELECT {cols} FROM publish_schedule WHERE id=?1"), params![id], row_to_sched_post).optional().ok().flatten()
+}
+
+pub fn set_post_options(id: &str, options: &Value) {
+    let _ = conn().execute("UPDATE publish_schedule SET options_json=?2 WHERE id=?1", params![id, options.to_string()]);
+}
+
+pub fn set_post_next_try(id: &str, at: f64) {
+    let _ = conn().execute("UPDATE publish_schedule SET next_try=?2 WHERE id=?1", params![id, at]);
+}
+
+/// Sign-in details of a posting service, stored encrypted.
+pub fn post_service(id: &str) -> Option<Value> {
+    let enc: String = conn().query_row("SELECT secret_enc FROM post_services WHERE id=?1", params![id], |r| r.get(0)).optional().ok().flatten()?;
+    serde_json::from_str(&crate::auth::decrypt_secret(&enc).ok()?).ok()
+}
+
+pub fn set_post_service(id: &str, v: Option<&Value>) -> Result<(), String> {
+    let c = conn();
+    match v {
+        Some(v) => c.execute("INSERT INTO post_services (id,secret_enc,updated_at) VALUES (?1,?2,?3) ON CONFLICT(id) DO UPDATE SET secret_enc=?2, updated_at=?3", params![id, crate::auth::encrypt_secret(&v.to_string()), now_f64()]),
+        None => c.execute("DELETE FROM post_services WHERE id=?1", params![id]),
+    }
+    .map(|_| ())
+    .map_err(|e| e.to_string())
 }
 
 pub fn update_scheduled_post(id: &str, status: &str, attempts: i64, last_error: &str, remote_post_id: &str, remote_url: &str, next_scheduled_for: Option<f64>) {

@@ -8,6 +8,7 @@
   const key = (m) => `${m.vod_id}|${m.start}|${m.end}`;
 
   let W = null;                       // last wall state from the server
+  let P = { services: [], accounts: [], posts: [] };  // where clips go, and when
   let tab = "new", stream = "";       // what is on screen
   let asking = new Map();             // cards showing "what was wrong?" -> {reasons, note}
   let fixing = new Map();             // clip id -> half-typed fix, kept across refreshes
@@ -40,7 +41,11 @@
   const load = guard(async () => {
     if (loading) { again = true; return; }
     loading = true;
-    try { show(await api(`/api/wall?channel=${encodeURIComponent(store.get("cl.channel") || "")}`)); }
+    try {
+      const w = await api(`/api/wall?channel=${encodeURIComponent(store.get("cl.channel") || "")}`);
+      P = await api(`/api/wall/posting?channel=${encodeURIComponent(w.channel)}`);
+      show(w);
+    }
     finally { loading = false; if (again) { again = false; setTimeout(load, 200); } }
   });
   let soonT;
@@ -61,7 +66,7 @@
     .sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.start - b.start);
 
   function draw() {
-    drawTop(); drawJobs(); drawReel(); drawTabs(); drawWall(); drawRail();
+    drawTop(); drawJobs(); drawReel(); drawTabs(); drawWall(); drawCal(); drawDue(); drawRail();
   }
 
   function drawTop() {
@@ -141,11 +146,11 @@
   reelSize.observe($("plot"));
 
   function drawTabs() {
-    const n = { new: pool("new").length, good: pool("good").length, clips: W.clips.length, bad: pool("bad").length };
-    $("tabs").innerHTML = [["new", "Fresh"], ["good", "Good"], ["clips", "Finished"], ["bad", "Bad"]].map(([id, l]) => `<button type="button" data-tab="${id}" aria-current="${tab === id}">${l}<span>${n[id]}</span></button>`).join("");
+    const n = { new: pool("new").length, good: pool("good").length, clips: W.clips.length, posts: P.posts.filter((p) => p.status !== "posted").length, bad: pool("bad").length };
+    $("tabs").innerHTML = [["new", "Fresh"], ["good", "Good"], ["clips", "Finished"], ["posts", "Schedule"], ["bad", "Bad"]].map(([id, l]) => `<button type="button" data-tab="${id}" aria-current="${tab === id}">${l}<span>${n[id]}</span></button>`).join("");
     const ready = W.vods.filter((v) => v.status === "ready");
-    $("streams").innerHTML = ready.length > 1 && tab !== "clips" ? [{ id: "", title: "All streams" }, ...ready].map((v) => `<button type="button" data-stream="${esc(v.id)}" aria-pressed="${stream === v.id}">${esc(v.title || "Untitled stream")}</button>`).join("") : "";
-    $("sortbar").hidden = !taught || tab === "clips";
+    $("streams").innerHTML = ready.length > 1 && tab !== "clips" && tab !== "posts" ? [{ id: "", title: "All streams" }, ...ready].map((v) => `<button type="button" data-stream="${esc(v.id)}" aria-pressed="${stream === v.id}">${esc(v.title || "Untitled stream")}</button>`).join("") : "";
+    $("sortbar").hidden = !taught || tab === "clips" || tab === "posts";
     $("sortmsg").textContent = `Learned from ${plural(taught, "tap")}. Ready to re-sort.`;
   }
 
@@ -168,11 +173,13 @@
     const job = [...live.values()].find((j) => j.clip_id === c.id), f = fixing.get(c.id);
     const act = f !== undefined ? `<div class="ask"><b>What should change?</b><div class="chips">${["music too loud", "captions too small", "cut off the ending", "started too late", "too long"].map((t) => `<button type="button" data-say="${t}">${t}</button>`).join("")}</div><input type="text" maxlength="500" aria-label="What should change" placeholder="Say it your way" value="${esc(f)}"><div class="row"><button class="btn" type="button" data-do="nofix">Cancel</button><button class="btn go" type="button" data-do="sendfix">Fix it</button></div></div>`
       : job ? `<p class="why">${esc(kindName[job.kind] || "Working")}, ${Math.round(job.pct || 0)}%</p>`
-      : `<div class="act"><a class="btn go" style="display:grid;place-items:center;text-decoration:none" href="${esc(c.url)}" download="${esc(c.title.replace(/[^\w\- ]+/g, "").trim() || c.id)}.mp4">Download</a><button class="btn" type="button" data-do="fix">Fix it</button>${c.status === "approved" ? `<span class="stamp">Perfect</span>` : `<button class="btn good" type="button" data-do="perfect">Perfect</button>`}<button class="btn wide" type="button" data-do="voice">${c.voice ? "Change the voice" : "Add a voice"}</button><button class="quiet wide" type="button" data-do="trash">Throw away</button></div>`;
+      : `<div class="act">${lined(c)}<button class="btn go" type="button" data-do="post">Post it</button><a class="btn" href="${esc(c.url)}" download="${esc(c.title.replace(/[^\w\- ]+/g, "").trim() || c.id)}.mp4">Download</a><button class="btn" type="button" data-do="fix">Fix it</button>${c.status === "approved" ? `<span class="stamp">Perfect</span>` : `<button class="btn good" type="button" data-do="perfect">Perfect</button>`}<button class="btn wide" type="button" data-do="voice">${c.voice ? "Change the voice" : "Add a voice"}</button><button class="quiet wide" type="button" data-do="trash">Throw away</button></div>`;
     return `<article class="card clip" data-clip="${esc(c.id)}"><div class="shot">${c.ready ? `<video controls playsinline preload="none" poster="${esc(c.thumb)}" src="${esc(c.url)}"></video>` : ""}</div><div class="body"><h3>${esc(c.title)}</h3>${act}</div></article>`;
   }
 
   function drawWall() {
+    $("wall").hidden = tab === "posts";
+    if (tab === "posts") { stopHover(); $("wall").innerHTML = ""; $("empty").hidden = true; return; }
     // Don't rebuild under someone who is typing or watching.
     const el = document.activeElement;
     if (el && $("wall").contains(el) && el.matches("input,video")) return;
@@ -275,6 +282,7 @@
       case "fix": fixing.set(id, ""); draw(); c = document.querySelector(`.card[data-clip="${CSS.escape(id)}"] input`); c?.focus(); return;
       case "nofix": fixing.delete(id); return draw();
       case "sendfix": { const t = (fixing.get(id) || "").trim(); if (!t) return toast("Say what should change first."); await say("RE_EDIT", t); fixing.delete(id); b.blur(); toast("Fixing it. New clips will start this way too."); return load(); }
+      case "post": return openPost(W.clips.find((x) => x.id === id));
       case "voice": return openVoices(W.clips.find((x) => x.id === id));
       case "perfect": await say("APPROVE"); return load();
       case "trash": await say("TRASH"); toast("Thrown away."); return load();
@@ -412,6 +420,159 @@
   }));
   $("vOff").addEventListener("click", vguard(async () => { await api("/api/wall/voice", { clip_id: vclip.id, provider: vp, text: "" }); VD.close(); toast("Taking the voice off."); load(); }));
 
+  // ------------------------------------------------------------ posting: line up a clip, see the schedule, connect services
+  const places = { youtube: "YouTube", tiktok: "TikTok", instagram: "Instagram" };
+  const uploads = { youtube: "https://www.youtube.com/upload", tiktok: "https://www.tiktok.com/upload", instagram: "https://www.instagram.com/" };
+  const day = (t) => { const d = new Date(t * 1000), n = new Date(), o = Math.round((new Date(d).setHours(0, 0, 0, 0) - n.setHours(0, 0, 0, 0)) / 864e5); return o === 0 ? "Today" : o === 1 ? "Tomorrow" : o === -1 ? "Yesterday" : d.toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" }); };
+  const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const lined = (c) => { const p = P.posts.filter((x) => x.clip_id === c.id && x.status !== "failed").sort((x, y) => y.when - x.when)[0]; return p ? `<span class="stamp wide">${p.status === "posted" ? `Posted to ${esc(places[p.platform] || p.account)}` : p.status === "ready" ? `Ready for ${esc(places[p.platform] || p.account)}` : `${esc(day(p.when))}, ${esc(clock(p.when))}`}</span>` : ""; };
+  const via = (p) => (p.service === "reminder" ? `${places[p.platform]}, you tap Post` : `${places[p.platform] || p.account}: ${p.account}${p.service_name ? `, by ${p.service_name}` : ""}`);
+
+  function status(p) {
+    const s = { scheduled: p.note ? ["", p.note] : p.service === "reminder" ? ["", "CutLoop will remind you"] : ["", "Waiting its turn"], posting: ["", "Sending it now"], handed: ["good", `${p.service_name || "The service"} has it${p.note ? `. ${p.note}` : p.when * 1000 > Date.now() ? " and will post it, even with this PC off" : ". Checking that it went out"}`], ready: ["good", "Ready for you to post"], posted: ["good", p.note || "Posted"], failed: ["bad", p.note], unknown: ["bad", p.note] }[p.status] || ["", p.status];
+    return `<span class="st ${s[0]}">${esc(s[1])}</span>`;
+  }
+  function postRow(p) {
+    const b = (what, label, c = "quiet") => `<button class="${c}" type="button" data-post="${what}">${label}</button>`;
+    const act = { scheduled: b("cancel", "Cancel"), handed: b("cancel", "Cancel"), ready: b("help", "Post it", "btn go") + b("cancel", "Skip"), failed: b("again", "Try again") + b("cancel", "Remove"), unknown: b("done", "It's posted") + b("again", "Try again") + b("cancel", "Remove"), posted: /^https:/.test(p.url) ? `<a class="quiet" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">Watch it</a>` : "" }[p.status] || "";
+    return `<li class="post" data-id="${esc(p.id)}"><time>${esc(clock(p.when))}</time>${p.thumb ? `<img loading="lazy" alt="" src="${esc(p.thumb)}">` : "<span></span>"}<div><b>${esc(p.title || p.clip_title || "A clip that was deleted")}</b><small>${esc(via(p))}</small>${status(p)}</div><div class="do">${act}</div></li>`;
+  }
+  function drawCal() {
+    $("cal").hidden = tab !== "posts"; if (tab !== "posts") return;
+    const open = P.posts.filter((p) => p.status !== "posted").sort((x, y) => x.when - y.when), done = P.posts.filter((p) => p.status === "posted").sort((x, y) => y.when - x.when);
+    const days = []; for (const p of open) { const d = day(p.when); if (days.at(-1)?.[0] !== d) days.push([d, []]); days.at(-1)[1].push(p); }
+    const on = P.services.filter((s) => s.connected && s.id !== "reminder").map((s) => s.name);
+    $("cal").innerHTML = `<div class="top2"><span>${on.length ? `Posting with ${esc(on.join(", "))} and free reminders.` : "Using free reminders. Connect a service to have clips post by themselves."}</span><button class="btn" type="button" id="calServices">Connect services</button></div>`
+      + (days.map(([d, l]) => `<section><h3>${esc(d)}</h3><ul>${l.map(postRow).join("")}</ul></section>`).join("") || `<p class="empty">Nothing lined up. Tap Post it on a finished clip.</p>`)
+      + (done.length ? `<section><h3>Posted</h3><ul>${done.slice(0, 40).map(postRow).join("")}</ul></section>` : "");
+  }
+  let told = new Set();
+  function drawDue() {
+    const l = P.posts.filter((p) => p.status === "ready");
+    $("due").hidden = !l.length;
+    if (!l.length) return;
+    const can = "Notification" in window && isSecureContext, p = l[0];
+    $("due").innerHTML = `<span><b>${esc(p.title)}</b> is ready for ${esc(places[p.platform])}${l.length > 1 ? `, and ${plural(l.length - 1, "more")}` : ""}.</span><button class="btn" type="button" data-help="${esc(p.id)}">Post it</button>${can && Notification.permission === "default" ? `<button class="quiet" type="button" data-allow="1">Pop up when it's time</button>` : ""}`;
+    if (can && Notification.permission === "granted") for (const x of l) if (!told.has(x.id)) { try { const n = new Notification("Time to post", { body: `${x.title} is ready for ${places[x.platform]}.`, icon: "/static/icon.svg", tag: x.id }); n.onclick = () => { window.focus(); openHelp(x.id); }; } catch { /* some phones don't allow it */ } }
+    told = new Set(l.map((x) => x.id));
+  }
+  $("due").addEventListener("click", guard(async (e) => { const d = e.target.dataset; if (d.help) openHelp(d.help); else if (d.allow) { await Notification.requestPermission(); drawDue(); } }));
+  $("cal").addEventListener("click", guard(async (e) => {
+    if (e.target.id === "calServices") return openServices();
+    const b = e.target.closest("[data-post]"); if (!b) return;
+    const id = b.closest(".post").dataset.id, what = b.dataset.post, p = P.posts.find((x) => x.id === id);
+    if (what === "help") return openHelp(id);
+    if (what === "again" && /may have gone out|before you try again|never said/.test(p.note) && !confirm("This might already be posted. Did you check? Sending it again could post it twice.")) return;
+    b.disabled = true;
+    try { await api(`/api/wall/posting/${encodeURIComponent(id)}/${what}`, {}); } finally { b.disabled = false; }
+    load();
+  }));
+
+  // One clip
+  const O = $("poster"); let oclip = null;
+  $("oPer").innerHTML = [1, 2, 3, 4, 5, 6, 8, 10, 12].map((n) => `<option>${n}</option>`).join("");
+  const picked = () => [...document.querySelectorAll("[name=owhere]:checked")].map((x) => P.accounts.find((y) => y.id === x.value)).filter(Boolean);
+  async function openPost(clip) {
+    oclip = clip; $("oErr").textContent = "";
+    P = await api(`/api/wall/posting?channel=${encodeURIComponent(W.channel)}&clip=${encodeURIComponent(clip.id)}`);
+    $("oName").value = P.draft?.title || clip.title; $("oWords").value = P.draft?.caption || ""; $("oPer").value = store.get("cl.perday") || "2";
+    document.querySelector('[name=owhen][value="next"]').checked = true;
+    $("oTtWho").value = ""; $("oTtTalk").checked = $("oTtMusic").checked = false; $("oYtWho").value = "public";
+    const d = new Date(Date.now() + 36e5); $("oAt").value = new Date(d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
+    drawWhere((store.get("cl.where") || "").split(",")); if (!O.open) O.showModal(); $("oName").focus();
+  }
+  function drawWhere(on) {
+    const list = [...P.accounts].sort((x, y) => y.auto - x.auto);
+    $("oWhere").innerHTML = list.map((x) => `<label class="vp"><input type="checkbox" name="owhere" value="${esc(x.id)}"${on.includes(x.id) ? " checked" : ""}><b>${esc(places[x.platform] || x.name)}${x.auto ? `: ${esc(x.name)}` : ""}</b><em class="${x.auto ? "" : "no"}">${esc(x.auto ? `By itself, with ${x.service_name}` : "Free reminder")}</em></label>`).join("");
+    whereChanged();
+  }
+  function whereChanged() {
+    const l = picked(), w = document.querySelector("[name=owhen]:checked").value;
+    $("oTt").hidden = !l.some((x) => x.tiktok_choices); $("oYt").hidden = !l.some((x) => x.auto && x.platform === "youtube");
+    $("oFree").hidden = l.length > 0 && l.every((x) => x.auto); $("oNext").hidden = w !== "next"; $("oPick").hidden = w !== "pick";
+    $("oPerNote").textContent = +$("oPer").value > 5 ? "That's a lot. Platforms have their own daily limits." : "";
+    $("oGo").textContent = w === "now" ? "Post it now" : "Line it up";
+  }
+  O.addEventListener("change", whereChanged);
+  O.addEventListener("click", (e) => { if (e.target === O) O.close(); });
+  $("oClose").addEventListener("click", () => O.close());
+  $("oMore").addEventListener("click", () => openServices());
+  $("oForm").addEventListener("submit", async (e) => {
+    e.preventDefault(); const err = (m) => { $("oErr").textContent = m; };
+    err(""); const l = picked(), w = document.querySelector("[name=owhen]:checked").value;
+    if (!l.length) return err("Pick at least one place to post it.");
+    const at = w === "pick" ? new Date($("oAt").value).getTime() / 1000 : w; if (w === "pick" && !(at > 0)) return err("Pick a day and time.");
+    $("oGo").disabled = true;
+    try {
+      const d = await api("/api/wall/posting", { clip_id: oclip.id, accounts: l.map((x) => x.id), when: at, per_day: +$("oPer").value, title: $("oName").value, caption: $("oWords").value, youtube_privacy: $("oYtWho").value, tiktok_privacy: $("oTtWho").value, tiktok_comments: $("oTtTalk").checked, tiktok_music: $("oTtMusic").checked });
+      store.set("cl.where", l.map((x) => x.id).join(",")); store.set("cl.perday", $("oPer").value);
+      O.close(); toast(w === "now" ? "On its way. See Schedule for how it goes." : `Lined up for ${day(d.at).toLowerCase().replace(/^(?!today|tomorrow)./, (c) => c.toUpperCase())}, ${clock(d.at)}.`); load();
+    } catch (x) { if (x.message !== "Locked") err(x.message); else O.close(); } finally { $("oGo").disabled = false; }
+  });
+
+  // The free way: hand over the video and the words
+  const H = $("helper"); let hp = null;
+  function openHelp(id) {
+    hp = P.posts.find((p) => p.id === id); if (!hp) return;
+    const n = places[hp.platform], words = hp.platform === "youtube" ? `${hp.title}\n\n${hp.caption}` : hp.caption;
+    $("hTitle").textContent = `Post to ${n}`; $("hWords").textContent = words;
+    $("hSave").href = hp.video; $("hSave").download = `${(hp.title || "clip").replace(/[^\w\- ]+/g, "").trim() || "clip"}.mp4`;
+    $("hOpenText").textContent = `Add the video on ${n}, paste the words, and post`; $("hOpen").textContent = `Open ${n}`; $("hOpen").href = uploads[hp.platform];
+    $("hShare").hidden = !(navigator.canShare && navigator.canShare({ files: [new File([""], "a.mp4", { type: "video/mp4" })] }));
+    if (!H.open) H.showModal();
+  }
+  $("hClose").addEventListener("click", () => H.close());
+  H.addEventListener("click", (e) => { if (e.target === H) H.close(); });
+  $("hCopy").addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText($("hWords").textContent); $("hCopy").textContent = "Copied"; setTimeout(() => { $("hCopy").textContent = "Copy words"; }, 1800); }
+    catch { getSelection().selectAllChildren($("hWords")); toast("Press Ctrl+C to copy the words."); }
+  });
+  $("hShare").addEventListener("click", guard(async () => {
+    const f = new File([await (await fetch(hp.video)).blob()], $("hSave").download, { type: "video/mp4" });
+    try { await navigator.share({ files: [f], text: $("hWords").textContent }); } catch (e) { if (e.name !== "AbortError") throw new Error("Sharing didn't work here. Save the video instead."); }
+  }));
+  $("hDone").addEventListener("click", guard(async () => { await api(`/api/wall/posting/${encodeURIComponent(hp.id)}/done`, {}); H.close(); toast("Nice. Marked as posted."); load(); }));
+
+  // Services
+  const S = $("services"); let sopen = "";
+  async function openServices() { P = { ...P, ...(await api(`/api/wall/posting?channel=${encodeURIComponent(W.channel)}`)) }; sopen = ""; $("sErr").textContent = ""; drawServices(); if (!S.open) S.showModal(); }
+  function drawServices() {
+    const need = { key: "Connect", login: "Connect", google: "Set up" };
+    $("sList").innerHTML = P.services.map((s) => {
+      const n = P.accounts.filter((x) => x.service === s.id), who = n.map((x) => `${places[x.platform] || ""}: ${x.name}`).join(", ");
+      let f = "";
+      if (sopen === s.id && s.connect === "key") f = `<form data-form="${s.id}"><p>Make a key at <a href="${esc(s.key_page)}" target="_blank" rel="noopener noreferrer">${esc(s.key_page.replace("https://", ""))}</a>${s.id === "buffer" ? ", with uploading (assets) allowed," : ""} and paste it here. It stays on this computer.</p><input name="key" type="password" autocomplete="off" spellcheck="false" aria-label="${esc(s.name)} key" placeholder="Paste your key">${s.id === "postiz" ? `<input name="url" type="text" autocomplete="off" spellcheck="false" aria-label="Postiz address" placeholder="Your own Postiz address, or leave empty">` : ""}<div class="row"><button class="btn go">Connect</button><button class="quiet" type="button" data-s="fold">Cancel</button></div></form>`;
+      if (sopen === s.id && s.connect === "google") f = `<form data-form="youtube"><p>In <a href="${esc(s.key_page)}" target="_blank" rel="noopener noreferrer">Google Cloud</a>, turn on the YouTube Data API, make an OAuth client of the type "Desktop app", and paste both parts here. A parent may need to do this with you.</p>${s.has_project ? `<p>Your project is saved. Leave these empty to use it.</p>` : ""}<input name="client_id" type="text" autocomplete="off" spellcheck="false" aria-label="Client ID" placeholder="Client ID"><input name="client_secret" type="password" autocomplete="off" aria-label="Client secret" placeholder="Client secret"><div class="row"><button class="btn go">Next</button><button class="quiet" type="button" data-s="fold">Cancel</button></div></form>`;
+      if (sopen === `${s.id}>`) f = `<p>Sign in on ${s.id === "youtube" ? "Google" : esc(s.name)}, then come back here.</p><div class="row"><a class="btn go" href="${esc(slink)}" target="_blank" rel="noopener noreferrer">Open the sign-in page</a></div>`;
+      const act = f || (s.id === "reminder" ? "" : s.connected ? `<div class="row">${s.id === "youtube" ? "" : `<button class="quiet" type="button" data-s="refresh" data-id="${s.id}">Look for accounts again</button>`}<button class="quiet" type="button" data-s="off" data-id="${s.id}">Disconnect</button></div>` : `<div class="row"><button class="btn" type="button" data-s="on" data-id="${s.id}">${need[s.connect]}</button></div>`);
+      return `<section class="svc"><header><h3>${esc(s.name)}</h3>${s.connected ? `<em>${s.id === "reminder" ? "Always on" : "Connected"}</em>` : ""}</header><p>${esc(s.about)}</p>${s.connected && s.id !== "reminder" ? `<p>${who ? esc(who) : "No YouTube, TikTok or Instagram account found there for this channel yet."}</p>` : ""}${act}</section>`;
+    }).join("");
+  }
+  let slink = "";
+  const sguard = (fn) => async (e) => { e.preventDefault?.(); $("sErr").textContent = ""; try { await fn(e); } catch (x) { if (x.message === "Locked") return S.close(); $("sErr").textContent = x.message; $("sErr").scrollIntoView({ block: "nearest" }); } };
+  function sdone(d) { P = { ...P, ...d }; drawServices(); if (O.open) drawWhere(picked().map((x) => x.id)); draw(); }
+  const signin = async (id, extra = {}) => { slink = (await api("/api/wall/posting/connect", { service: id, channel: W.channel, ...extra })).open; sopen = `${id}>`; drawServices(); S.querySelector("a.btn.go")?.focus(); };
+  $("sClose").addEventListener("click", () => S.close());
+  $("sList").addEventListener("click", (e) => {
+    const d = e.target.dataset; if (!d.s) return;
+    sguard(async () => {
+      const id = d.id, s = P.services.find((x) => x.id === id);
+      if (d.s === "fold") { sopen = ""; return drawServices(); }
+      if (d.s === "on") { if (s.connect === "login") return signin(id); sopen = id; drawServices(); return S.querySelector("form input")?.focus(); }
+      e.target.disabled = true;
+      try {
+        if (d.s === "refresh") sdone(await api("/api/wall/posting/refresh", { service: id, channel: W.channel }));
+        if (d.s === "off") { if (!confirm(`Disconnect ${s.name}? Posts it already has will still go out, but CutLoop can't check on them.`)) return; sdone(await api("/api/wall/posting/disconnect", { service: id, channel: W.channel })); }
+      } finally { e.target.disabled = false; }
+    })(e);
+  });
+  $("sList").addEventListener("submit", sguard(async (e) => {
+    const f = e.target, id = f.dataset.form, v = Object.fromEntries(new FormData(f)), b = f.querySelector(".go");
+    if (id !== "youtube" && !v.key.trim()) throw new Error("Paste your key first.");
+    b.disabled = true;
+    try { if (id === "youtube") await signin(id, v); else { sdone(await api("/api/wall/posting/connect", { service: id, channel: W.channel, ...v })); sopen = ""; drawServices(); toast("Connected."); } } finally { b.disabled = false; }
+  }));
+
   // ------------------------------------------------------------ everything else on the page
   $("add").addEventListener("submit", guard(async (e) => {
     e.preventDefault();
@@ -488,7 +649,9 @@
       if (d.status === "done" && d.kind === "import_render") toast("Clip finished. It's under Finished.");
       soon();
     });
-    for (const k of ["vod", "clip", "watch", "lagged"]) ES.addEventListener(k, soon);
+    for (const k of ["vod", "clip", "watch", "posting", "lagged"]) ES.addEventListener(k, soon);
+    // Came back from signing in: show the accounts right away.
+    ES.addEventListener("posting", guard(async (e) => { if (JSON.parse(e.data).data?.status === "connected" && S.open) { await openServices(); if (O.open) drawWhere(picked().map((x) => x.id)); } }));
   }
   async function start() {
     const st = await fetch("/api/auth/status").then((r) => r.json()).catch(() => null);
