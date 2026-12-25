@@ -409,7 +409,7 @@ fn arch_is_arm() -> bool {
 // Components
 // ---------------------------------------------------------------------------
 
-pub const COMPONENTS: &[&str] = &["ffmpeg", "yt_dlp", "ollama", "whisper", "models", "cloudflared"];
+pub const COMPONENTS: &[&str] = &["ffmpeg", "yt_dlp", "ollama", "whisper", "models", "cloudflared", "obsidian"];
 
 fn winget_available() -> bool {
     crate::util::cmd("winget").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
@@ -448,6 +448,9 @@ pub async fn component_report() -> Value {
         json!({"id": "models", "name": format!("AI models: {editor} (editor) + {vision} (VL Eyes)"), "required": true, "installed": has(&editor) && has(&vision),
                "editor_model": editor, "vision_model": vision, "approx_mb": (models_gb * 1000.0) as u64, "supported": true}),
         json!({"id": "cloudflared", "name": "Cloudflare Tunnel (optional — phone access outside Wi-Fi)", "required": false, "optional": true, "installed": find_tool("cloudflared").is_some(), "approx_mb": 40, "supported": true}),
+        json!({"id": "obsidian", "name": "Obsidian (optional — a nice way to read CutLoop's notes)", "required": false, "optional": true, "installed": crate::library::obsidian_app().is_some(), "approx_mb": 340,
+               "supported": (cfg!(windows) && winget_available()) || (cfg!(target_os = "macos") && brew_available()) || (cfg!(target_os = "linux") && find_tool("flatpak").is_some()),
+               "note": "From Obsidian's own site: https://obsidian.md/download"}),
     ];
     let missing_mb: u64 = comps
         .iter()
@@ -540,6 +543,28 @@ async fn install_ytdlp(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Strin
     download(ctx, "yt-dlp", &asset.url, &dst, sha.as_deref(), from, to).await?;
     make_executable(&dst);
     Ok(format!("installed to {}", dst.display()))
+}
+
+/// Obsidian through the system's own package manager, so it comes from its maker and updates itself.
+async fn install_obsidian(ctx: &JobCtx) -> Result<String, String> {
+    ctx.step("Obsidian: installing (this can take a few minutes)...");
+    let (bin, args): (&str, &[&str]) = if cfg!(windows) {
+        ("winget", &["install", "--id", "Obsidian.Obsidian", "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"])
+    } else if cfg!(target_os = "macos") {
+        ("brew", &["install", "--cask", "obsidian"])
+    } else {
+        ("flatpak", &["install", "--user", "--noninteractive", "flathub", "md.obsidian.Obsidian"])
+    };
+    if cfg!(target_os = "linux") {
+        let _ = crate::util::tokio_cmd("flatpak").args(["remote-add", "--user", "--if-not-exists", "flathub", "https://dl.flathub.org/repo/flathub.flatpakrepo"]).output().await;
+    }
+    let run = crate::util::tokio_cmd(bin).args(args).stdin(Stdio::null()).kill_on_drop(true).output();
+    let out = tokio::time::timeout(Duration::from_secs(1200), run).await.map_err(|_| "It took too long".to_string())?.map_err(|e| e.to_string())?;
+    if crate::library::obsidian_app().is_some() {
+        return Ok("installed".into());
+    }
+    tracing::warn!(code = ?out.status.code(), "Obsidian didn't install");
+    Err("That didn't work. Get it from https://obsidian.md/download instead".into())
 }
 
 async fn install_cloudflared(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
@@ -843,7 +868,7 @@ pub async fn install(ctx: &JobCtx, requested: &[String], editor: Option<&str>, v
         ctx.progress(100.0, "Everything is already installed");
         return Ok(json!({"installed": [], "failed": [], "skipped": [], "summary": "Everything is already installed"}));
     }
-    let weights: HashMap<&str, f64> = [("ffmpeg", 10.0), ("yt_dlp", 3.0), ("ollama", 20.0), ("whisper", 7.0), ("models", 55.0), ("cloudflared", 3.0)].into_iter().collect();
+    let weights: HashMap<&str, f64> = [("ffmpeg", 10.0), ("yt_dlp", 3.0), ("ollama", 20.0), ("whisper", 7.0), ("models", 55.0), ("cloudflared", 3.0), ("obsidian", 8.0)].into_iter().collect();
     let total: f64 = order.iter().map(|c| weights[c]).sum();
     let mut at = 0.0;
     let (mut installed, mut failed) = (Vec::new(), Vec::new());
@@ -858,6 +883,7 @@ pub async fn install(ctx: &JobCtx, requested: &[String], editor: Option<&str>, v
             "ollama" => install_ollama(ctx, from, to).await,
             "whisper" => install_whisper(ctx, from, to).await,
             "cloudflared" => install_cloudflared(ctx, from, to).await,
+            "obsidian" => install_obsidian(ctx).await,
             "models" => match install_models(ctx, &editor, &vision, from, to).await {
                 Ok((e, v)) => {
                     let mut env = HashMap::new();

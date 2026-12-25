@@ -350,7 +350,7 @@ async fn setup_installer_endpoints_validate_and_dedupe() {
     let app = init();
     let rep = body_json(send(&app, get("/api/setup/components")).await).await;
     let ids: Vec<&str> = rep["components"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, vec!["ffmpeg", "yt_dlp", "ollama", "whisper", "models", "cloudflared"]);
+    assert_eq!(ids, vec!["ffmpeg", "yt_dlp", "ollama", "whisper", "models", "cloudflared", "obsidian"]);
     assert!(rep["free_disk_gb"].is_number() && rep["missing_download_gb"].is_number());
     let r = send(&app, json_req("POST", "/api/setup/install", &json!({"components": ["rm -rf /"]}))).await;
     assert_eq!(r.status(), StatusCode::BAD_REQUEST, "unknown components rejected");

@@ -87,10 +87,12 @@ fn accepted(v: Value) -> ApiResult {
 // Middleware
 // ---------------------------------------------------------------------------
 
+/// Empty page shells. They hold nothing until the person has unlocked CutLoop.
+const PAGES: &[&str] = &["/", "/studio", "/start", "/numbers", "/notes", "/address"];
+
 /// Routes reachable without a session.
 pub fn is_public_path(path: &str) -> bool {
-    path == "/"
-        || path == "/studio"
+    PAGES.contains(&path)
         || path == "/sw.js"
         || path == "/health"
         || path == "/api/auth/status"
@@ -160,7 +162,7 @@ async fn guard(mut req: Request, next: Next) -> Response {
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
     h.insert("referrer-policy", HeaderValue::from_static("same-origin"));
-    if path == "/" || path == "/studio" {
+    if PAGES.contains(&path.as_str()) {
         h.insert(
             "content-security-policy",
             HeaderValue::from_static(
@@ -178,6 +180,11 @@ async fn guard(mut req: Request, next: Next) -> Response {
 /// The clip wall: the default, simple dashboard.
 async fn index_html() -> Response {
     embedded_page("wall.html")
+}
+
+/// Setup, Numbers, Notes and Web address share one shell.
+async fn hub_html() -> Response {
+    embedded_page("hub.html")
 }
 
 /// The full Studio with every advanced tool.
@@ -1462,6 +1469,10 @@ pub fn build_router() -> Router {
         .route("/studio", get(studio_html))
         .route("/static/{*path}", get(static_asset))
         .route("/health", get(health))
+        .route("/start", get(hub_html))
+        .route("/numbers", get(hub_html))
+        .route("/notes", get(hub_html))
+        .route("/address", get(hub_html))
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/logout", post(auth_logout))
@@ -1524,6 +1535,11 @@ pub fn build_router() -> Router {
         .merge(crate::brain::routes())
         .merge(crate::titles::routes())
         .merge(crate::views::routes())
+        .merge(crate::library::routes())
+        .merge(crate::study::routes())
+        .merge(crate::starter::routes())
+        .merge(crate::stats::routes())
+        .merge(crate::domain::routes())
         .layer(middleware::from_fn(guard))
         .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT))
 }

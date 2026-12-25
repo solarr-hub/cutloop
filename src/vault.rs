@@ -33,7 +33,7 @@ pub fn channel_dir(slug: &str) -> PathBuf {
     vault_dir().join("channels").join(slugify(slug))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VaultNote {
     pub rel_path: String,
     pub id: String,

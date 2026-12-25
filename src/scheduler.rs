@@ -18,6 +18,8 @@ pub fn spawn_scheduler() {
             tick_schedules().await;
             crate::posting::kick();
             crate::views::tick();
+            crate::stats::tick();
+            let _ = tokio::task::spawn_blocking(crate::domain::tick).await;
             crate::watchlist::tick();
             tokio::select! {
                 _ = shutdown.changed() => break,

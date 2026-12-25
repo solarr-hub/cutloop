@@ -72,6 +72,9 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
 futures-util = "0.3"
 
+# The full-screen terminal view (`cutloop ui`)
+ratatui = "0.30"
+
 # Real native OS desktop app window (WebView2 on Windows, WKWebView on macOS) — zero browser chrome!
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 tao = "0.30"

@@ -568,6 +568,30 @@ pub async fn ytdlp_info(url: &str) -> Result<Value, String> {
     serde_json::from_slice(&out.stdout).map_err(|e| format!("yt-dlp JSON parse failed: {e}"))
 }
 
+/// A public list (a search, a channel's uploads) without opening each video. No login, no cookies.
+pub async fn ytdlp_list(what: &str, most: usize) -> Result<Value, String> {
+    let what = if what.starts_with("ytsearch") { what.to_string() } else { crate::util::validate_remote_media_url(what)? };
+    let bin = crate::installer::find_tool("yt-dlp").ok_or("This needs the free link downloader (yt-dlp). Install it on the setup page first.")?;
+    let run = crate::util::tokio_cmd(bin)
+        .args(["-J", "--flat-playlist", "--no-warnings", "--ignore-config", "--extractor-args", "youtubetab:approximate_date", "--playlist-end", &most.to_string(), "--", &what])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(75), run).await.map_err(|_| "That took too long. Try again in a minute.".to_string())?.map_err(|e| format!("Couldn't start yt-dlp: {e}"))?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        tracing::info!(why = %why.chars().take(300).collect::<String>(), "couldn't read a public list");
+        return Err(if why.contains("Sign in") || why.contains("429") {
+            "The site is asking this computer to slow down. Try again later.".into()
+        } else if why.contains("getaddrinfo") || why.contains("resolve") || why.contains("Temporary failure") {
+            "I couldn't get online.".into()
+        } else {
+            "That page couldn't be read. Check the link opens in a private window.".into()
+        });
+    }
+    serde_json::from_slice(&out.stdout).map_err(|_| "That page couldn't be read.".to_string())
+}
+
 async fn ytdlp_download_vod(ctx: &JobCtx, url: &str, dest: &Path) -> Result<(), String> {
     let mut child = crate::util::tokio_cmd("yt-dlp")
         .args(["--newline", "--no-playlist", "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080]/b", "--merge-output-format", "mp4", "-o"])

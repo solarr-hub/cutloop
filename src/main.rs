@@ -1,5 +1,3 @@
-#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
-
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -9,32 +7,46 @@ use std::net::SocketAddr;
 use std::process::Command;
 use tracing_subscriber::EnvFilter;
 
-#[cfg(all(target_os = "windows", not(debug_assertions)))]
-fn attach_parent_console_if_cli() {
-    // Re-attach stdout/stderr when launched from PowerShell/CMD so CLI subcommands & --server
-    // still print cleanly, while double-clicking cutloop.exe in Explorer shows ZERO black terminal!
+/// Double-clicked on a Windows that opened a black window just for us? Close it. Newer versions
+/// don't open one (see `build.rs`). A terminal the person is using is never touched.
+#[cfg(target_os = "windows")]
+fn close_our_own_console() {
+    #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
     }
-    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    let mut ids = [0u32; 2];
     unsafe {
-        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        if GetConsoleProcessList(ids.as_mut_ptr(), 2) == 1 {
+            FreeConsole();
+        }
     }
 }
 
-#[cfg(not(all(target_os = "windows", not(debug_assertions))))]
-fn attach_parent_console_if_cli() {}
+#[cfg(not(target_os = "windows"))]
+fn close_our_own_console() {}
 
 const HELP: &str = "\
-CutLoop — native Rust AI Video Studio
+CutLoop
 
-USAGE:
+  cutloop                    Open CutLoop
+  cutloop ui                 Use it right here in the terminal
+  cutloop start              Plan a new channel in five questions
+  cutloop status             Your views, what stands out, and what to do next
+  cutloop track <link>       Follow a YouTube or TikTok channel (--watch if it isn't yours)
+  cutloop study <topic>      See how a niche is doing on YouTube
+  cutloop tell <words>       Tell it what you think
+  cutloop notes [words]      Read what it knows
+  cutloop address <address>  Put your dashboard on your own domain, through Cloudflare
+
+MORE:
   cutloop [--host <ip>] [--port <n>] [--desktop]   Start Web Studio (--desktop opens native app window)
   cutloop worker [--hub <url>] [--token <key>]     Headless worker node (Redis queue + optional HTTP hub heartbeat)
   cutloop version                      Print version + hardware encoder
   cutloop check-update                 Check GitHub Releases
   cutloop update [--force]             Download, SHA-256 verify and install the latest release
-  cutloop set-password <password>      Lock the Studio (PBKDF2-SHA256, min 8 chars)
+  cutloop set-password                 Lock CutLoop with a password (it asks you)
   cutloop backup                       Write a SQLite backup to data/backups/ now
   cutloop setup [--yes] [--with-remote] Auto-install FFmpeg, yt-dlp, Ollama, Whisper + AI models
   cutloop bench <links.txt> <folder> [--words] [--hours <n>]
@@ -46,10 +58,10 @@ ENV:
   LOG_FORMAT=json                        Structured JSON logs for servers
 ";
 
-fn init_tracing() {
+fn init_tracing(usual: &str) {
     let filter = EnvFilter::try_from_env("CUTLOOP_LOG")
         .or_else(|_| EnvFilter::try_from_default_env())
-        .unwrap_or_else(|_| EnvFilter::new("info"));
+        .unwrap_or_else(|_| EnvFilter::new(usual));
     let json = std::env::var("LOG_FORMAT").map(|v| v.eq_ignore_ascii_case("json")).unwrap_or(false);
     let builder = tracing_subscriber::fmt().with_env_filter(filter).with_target(false);
     if json {
@@ -82,23 +94,36 @@ async fn shutdown_signal() {
 }
 
 fn main() {
-    attach_parent_console_if_cli();
+    let args: Vec<String> = std::env::args().collect();
+    let command = args.get(1).map(String::as_str).filter(|c| cutloop::terminal::COMMANDS.contains(c));
     // Make tools installed by the Setup Wizard (CUTLOOP_HOME/tools, winget, Homebrew) visible to
     // every subprocess — must run before any thread exists.
     cutloop::installer::prepare_tool_path();
-    init_tracing();
+    // Log lines would only get in the way of a command someone typed.
+    init_tracing(match command {
+        Some("ui") => "off",
+        Some(_) => "error",
+        None => "info",
+    });
     updater::cleanup_old_binary();
     ensure_runtime_dirs();
     db::init();
     agents::ensure_agent_vault();
+    cutloop::library::install();
     cutloop::workflows::ensure_default_workflow();
 
-    let args: Vec<String> = std::env::args().collect();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
 
+    if let Some(c) = command {
+        if let Err(e) = cutloop::terminal::run(&rt, c, &args[2..]) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     match args.get(1).map(|s| s.as_str()) {
         Some("help") | Some("--help") | Some("-h") => {
             print!("{HELP}");
@@ -151,12 +176,9 @@ fn main() {
             return;
         }
         Some("set-password") => {
-            let Some(pw) = args.get(2) else {
-                eprintln!("Usage: cutloop set-password <password_min_8_chars>");
-                std::process::exit(1);
-            };
-            match auth::set_password(pw) {
-                Ok(()) => println!("CutLoop Studio password updated cleanly in .env"),
+            // Typing it on the command line still works, but leaves it in the terminal's history.
+            match args.get(2).map(|pw| auth::set_password(pw)).unwrap_or_else(cutloop::terminal::new_password) {
+                Ok(()) => println!("Password set."),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     std::process::exit(1);
@@ -168,7 +190,7 @@ fn main() {
             let yes = args.iter().any(|a| a == "--yes" || a == "-y");
             let mut comps: Vec<String> = Vec::new();
             if args.iter().any(|a| a == "--with-remote") {
-                comps = cutloop::installer::COMPONENTS.iter().map(|s| s.to_string()).collect();
+                comps = cutloop::installer::COMPONENTS.iter().filter(|c| **c != "obsidian").map(|s| s.to_string()).collect();
             }
             rt.block_on(async {
                 let rep = cutloop::installer::component_report().await;
@@ -289,6 +311,9 @@ Run `cutloop setup --yes` to install everything missing (add --with-remote for c
         }
     }
     let use_native_window = !headless || explicit_desktop;
+    if use_native_window {
+        close_our_own_console();
+    }
     let addr: SocketAddr = format!("{host}:{port}").parse().unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], port)));
 
     println!();
@@ -322,6 +347,7 @@ Run `cutloop setup --yes` to install everything missing (add --with-remote for c
                 }
             };
             let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(addr.port());
+            cutloop::remote::set_port(bound_port);
             let _ = ready_tx.send(Ok(bound_port));
 
             tokio::spawn(async {

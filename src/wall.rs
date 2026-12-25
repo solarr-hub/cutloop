@@ -160,6 +160,7 @@ fn wall_state(ch: &str) -> Value {
         .collect();
     json!({
         "channel": ch,
+        "first_time": vods.is_empty() && clips.is_empty() && !crate::config::load_settings().onboarding_completed && vault::list_channels().is_empty(),
         "channels": vault::list_channels().iter().map(|c| json!({"slug": c["slug"], "name": c["display_name"]})).collect::<Vec<_>>(),
         "vods": vods.iter().map(vod_card).collect::<Vec<_>>(),
         "moments": moments,

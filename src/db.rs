@@ -63,6 +63,7 @@ const MIGRATIONS: &[Migration] = &[
     m7_swarm_scheduler_kv,
     m8_taste_and_watchlist,
     m9_posting,
+    m10_numbers,
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -565,6 +566,18 @@ fn m9_posting(c: &Connection) -> rusqlite::Result<()> {
     add_column(c, "publish_schedule", "options_json", "TEXT NOT NULL DEFAULT '{}'")?;
     add_column(c, "publish_schedule", "next_try", "REAL NOT NULL DEFAULT 0")?;
     c.execute_batch("CREATE TABLE IF NOT EXISTS post_services (id TEXT PRIMARY KEY, secret_enc TEXT NOT NULL, updated_at REAL NOT NULL);")
+}
+
+fn m10_numbers(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS tracked (id TEXT PRIMARY KEY, slug TEXT NOT NULL, data_json TEXT NOT NULL, created REAL NOT NULL);
+         CREATE TABLE IF NOT EXISTS tracked_videos (
+             of TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL, seconds REAL NOT NULL,
+             posted REAL NOT NULL, exact INTEGER NOT NULL, views INTEGER NOT NULL, seen REAL NOT NULL, PRIMARY KEY (of, id)
+         );
+         CREATE TABLE IF NOT EXISTS tracked_days (of TEXT NOT NULL, day TEXT NOT NULL, views INTEGER NOT NULL, PRIMARY KEY (of, day));
+         CREATE TABLE IF NOT EXISTS talk (n INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, who TEXT NOT NULL, words TEXT NOT NULL, at REAL NOT NULL);",
+    )
 }
 
 fn m8_taste_and_watchlist(c: &Connection) -> rusqlite::Result<()> {
@@ -1535,6 +1548,91 @@ pub fn list_scheduled_posts(channel: Option<&str>, limit: usize) -> Vec<Schedule
             .and_then(|mut s| s.query_map(params![limit as i64], row_to_sched_post).map(|rows| rows.flatten().collect()))
             .unwrap_or_default(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// The Numbers page
+// ---------------------------------------------------------------------------
+
+use crate::stats::{Row as StatRow, Tracked};
+
+pub fn save_tracked(t: &Tracked) -> Result<(), String> {
+    let j = serde_json::to_string(t).map_err(|e| e.to_string())?;
+    conn()
+        .execute("INSERT INTO tracked (id, slug, data_json, created) VALUES (?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET slug=?2, data_json=?3", params![t.id, t.slug, j, t.created])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+pub fn list_tracked(slug: Option<&str>) -> Vec<Tracked> {
+    let c = conn();
+    c.prepare("SELECT data_json FROM tracked WHERE ?1 IS NULL OR slug=?1 ORDER BY created")
+        .and_then(|mut s| s.query_map(params![slug], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().filter_map(|j| serde_json::from_str(&j).ok()).collect()))
+        .unwrap_or_default()
+}
+
+pub fn get_tracked(id: &str) -> Option<Tracked> {
+    list_tracked(None).into_iter().find(|t| t.id == id)
+}
+
+pub fn drop_tracked(id: &str) -> bool {
+    let c = conn();
+    let _ = c.execute("DELETE FROM tracked_videos WHERE of=?1", params![id]);
+    let _ = c.execute("DELETE FROM tracked_days WHERE of=?1", params![id]);
+    c.execute("DELETE FROM tracked WHERE id=?1", params![id]).is_ok_and(|n| n > 0)
+}
+
+/// An exact date, once known, is never replaced by a rough one.
+pub fn save_tracked_rows(of: &str, rows: &[StatRow], now: f64) -> Result<(), String> {
+    let mut c = conn();
+    let tx = c.transaction().map_err(|e| e.to_string())?;
+    for r in rows {
+        tx.execute(
+            "INSERT INTO tracked_videos (of,id,title,url,seconds,posted,exact,views,seen) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(of,id) DO UPDATE SET title=?3, url=?4, seconds=?5, views=?8, seen=?9,
+                 posted=CASE WHEN exact=1 AND ?7=0 THEN posted ELSE ?6 END, exact=MAX(exact, ?7)",
+            params![of, r.id, r.title, r.url, r.seconds, r.posted, r.exact as i64, r.views, now],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// Newest first.
+pub fn tracked_rows(of: &str) -> Vec<StatRow> {
+    let c = conn();
+    c.prepare("SELECT id,title,url,seconds,posted,exact,views FROM tracked_videos WHERE of=?1 ORDER BY posted DESC")
+        .and_then(|mut s| {
+            s.query_map(params![of], |r| Ok(StatRow { id: r.get(0)?, title: r.get(1)?, url: r.get(2)?, seconds: r.get(3)?, posted: r.get(4)?, exact: r.get::<_, i64>(5)? != 0, views: r.get(6)? })).map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default()
+}
+
+pub fn keep_day(of: &str, day: &str) -> Result<(), String> {
+    conn()
+        .execute("INSERT INTO tracked_days (of,day,views) SELECT ?1,?2,COALESCE(SUM(views),0) FROM tracked_videos WHERE of=?1 ON CONFLICT(of,day) DO UPDATE SET views=excluded.views", params![of, day])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+pub fn tracked_days(of: &str) -> Vec<(String, i64)> {
+    let c = conn();
+    c.prepare("SELECT day,views FROM tracked_days WHERE of=?1 ORDER BY day").and_then(|mut s| s.query_map(params![of], |r| Ok((r.get(0)?, r.get(1)?))).map(|rows| rows.flatten().collect())).unwrap_or_default()
+}
+
+pub fn add_talk(slug: &str, who: &str, words: &str) -> Result<(), String> {
+    conn().execute("INSERT INTO talk (slug,who,words,at) VALUES (?1,?2,?3,?4)", params![slug, who, words, now_f64()]).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// The latest lines, oldest first.
+pub fn list_talk(slug: &str, most: usize) -> Vec<Value> {
+    let c = conn();
+    let mut v: Vec<Value> = c
+        .prepare("SELECT who,words,at FROM talk WHERE slug=?1 ORDER BY n DESC LIMIT ?2")
+        .and_then(|mut s| s.query_map(params![slug, most as i64], |r| Ok(serde_json::json!({"who": r.get::<_, String>(0)?, "words": r.get::<_, String>(1)?, "at": r.get::<_, f64>(2)?}))).map(|rows| rows.flatten().collect()))
+        .unwrap_or_default();
+    v.reverse();
+    v
 }
 
 /// Posts in one of these states, soonest first.

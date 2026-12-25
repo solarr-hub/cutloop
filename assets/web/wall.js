@@ -43,6 +43,7 @@
     loading = true;
     try {
       const w = await api(`/api/wall?channel=${encodeURIComponent(store.get("cl.channel") || "")}`);
+      if (w.first_time) return location.replace("/start");
       P = await api(`/api/wall/posting?channel=${encodeURIComponent(w.channel)}`);
       show(w);
     }
@@ -717,7 +718,7 @@
   }));
   $("channel").addEventListener("change", (e) => {
     let c = e.target.value;
-    if (c === "+") { c = (prompt("Name for the new channel") || "").trim(); if (!c) return draw(); }
+    if (c === "+") return location.assign("/start");
     store.set("cl.channel", c); stream = ""; taught = 0; asking.clear(); load();
   });
   $("setup").addEventListener("click", guard(async (e) => { const b = e.target.closest("[data-install]"); if (!b) return; b.disabled = true; await api("/api/setup/install", { components: [b.dataset.install] }); toast("Installing. Progress is shown above the wall."); load(); }));
