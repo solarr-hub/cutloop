@@ -244,6 +244,25 @@ pub fn stop_tunnel() {
     g.public_url = None;
 }
 
+/// Is there already a CutLoop on this port of this computer?
+pub fn already_open(port: u16) -> bool {
+    use std::io::{Read, Write};
+    let wait = std::time::Duration::from_millis(700);
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), wait) else { return false };
+    let _ = s.set_read_timeout(Some(wait));
+    if write!(s, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").is_err() {
+        return false;
+    }
+    let mut said = Vec::new();
+    let _ = s.take(4096).read_to_end(&mut said);
+    String::from_utf8_lossy(&said).contains("\"cutloop-rust\"")
+}
+
+/// This port, or the next one nothing else is using.
+pub fn free_port(host: std::net::IpAddr, port: u16) -> u16 {
+    (port..port.saturating_add(20)).find(|p| std::net::TcpListener::bind((host, *p)).is_ok()).unwrap_or(port)
+}
+
 /// Launch CutLoop in a clean chromeless Desktop App window (Edge/Chrome `--app=URL`, or default browser).
 pub fn launch_desktop_window(url: &str) {
     #[cfg(windows)]
@@ -277,6 +296,29 @@ pub fn launch_desktop_window(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_port_is_told_apart_from_an_open_cutloop() {
+        use std::io::{Read, Write};
+        let answer = |body: &'static str| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for mut s in l.incoming().flatten() {
+                    let _ = s.read(&mut [0; 512]);
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+            });
+            port
+        };
+        let (ours, other) = (answer(r#"{"ok":true,"service":"cutloop-rust"}"#), answer("hello"));
+        assert!(already_open(ours));
+        assert!(!already_open(other));
+        assert_ne!(free_port([127, 0, 0, 1].into(), other), other);
+        let quiet = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(!already_open(quiet));
+        assert_eq!(free_port([127, 0, 0, 1].into(), quiet), quiet);
+    }
 
     #[test]
     fn generates_valid_svg_qr_code() {

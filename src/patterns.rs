@@ -48,6 +48,11 @@ pub struct Pattern {
     pub luck: f64,
 }
 
+/// "3.1 times the views of longer ones", or "about 40% of the views of longer ones".
+pub fn against(times: f64, than: &str) -> String {
+    if times >= 1.0 { format!("{times:.1} times the views of {than}") } else { format!("about {:.0}% of the views of {than}", times * 100.0) }
+}
+
 fn middle(v: &[f64]) -> f64 {
     let mut v = v.to_vec();
     v.sort_by(f64::total_cmp);

@@ -1,93 +1,76 @@
-﻿<#
-.SYNOPSIS
-    CutLoop — One-Command Windows Installer & Launcher (Native Rust Binary)
-.DESCRIPTION
-    Builds or downloads the standalone native cutloop.exe binary, checks FFmpeg & GPU,
-    bootstraps .env, and launches CutLoop Studio (zero Python required!).
-.EXAMPLE
-    .\scripts\install.ps1
-    .\scripts\install.ps1 -NoLaunch
-#>
-param(
-    [switch]$NoLaunch,
-    [switch]$Desktop,
-    [switch]$CreateShortcut,
-    [int]$Port = 8420
-)
+﻿# Install CutLoop on Windows, for you only. No admin needed.
+#   irm https://raw.githubusercontent.com/solarr-hub/cutloop/main/scripts/install.ps1 | iex
+#
+# On Windows Server, from an admin PowerShell. It starts with the computer and sets a password:
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/solarr-hub/cutloop/main/scripts/install.ps1))) -Server
+param([switch]$Server, [switch]$NoLaunch, [int]$Port = 8420, [string]$Repo = 'solarr-hub/cutloop')
 
-$ErrorActionPreference = "Stop"
-$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
-Set-Location $RepoRoot
-
-Write-Host ""
-Write-Host "======================================================" -ForegroundColor Cyan
-Write-Host "   CutLoop v1.0 — Native Rust AI Video Studio Setup"   -ForegroundColor Cyan
-Write-Host "======================================================" -ForegroundColor Cyan
-
-# 1. Check FFmpeg
-if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
-    Write-Host "[*] FFmpeg not found — installing via winget..." -ForegroundColor Yellow
-    if (Get-Command winget -ErrorAction SilentlyContinue) {
-        winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements
-    } else {
-        Write-Host "[!] Install FFmpeg (https://ffmpeg.org/download.html) and re-run." -ForegroundColor Red
-        exit 1
+function Install-CutLoop {
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'   # Windows PowerShell downloads far slower with the bar on
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    if (-not [Environment]::Is64BitOperatingSystem) { throw 'CutLoop needs 64-bit Windows.' }
+    if ($Server) {
+        $me = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Open PowerShell as administrator for -Server, then run this again.' }
     }
-} else {
-    Write-Host "[OK] FFmpeg detected" -ForegroundColor Green
-}
 
-# 2. Detect GPU (optional — CPU+RAM mode works too!)
-if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
-    $gpu = & nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>$null
-    Write-Host "[OK] GPU: $gpu (NVENC hardware acceleration ready)" -ForegroundColor Green
-} else {
-    Write-Host "[i] No NVIDIA GPU detected — CPU+RAM mode (libx264 + Ollama/llama.cpp CPU) ready." -ForegroundColor Yellow
-}
+    $file = 'cutloop-windows-x86_64.exe'
+    $from = "https://github.com/$Repo/releases/latest/download"
+    $dir = Join-Path $env:LOCALAPPDATA 'Programs\CutLoop'
+    $exe = Join-Path $dir 'cutloop.exe'
+    $new = Join-Path $dir 'cutloop.new.exe'
+    New-Item -ItemType Directory -Force $dir | Out-Null
 
-# 3. Locate or build native cutloop.exe
-$binPath = Join-Path $RepoRoot "target\release\cutloop.exe"
-if (-not (Test-Path $binPath)) {
-    $env:Path = "$env:USERPROFILE\.cargo\bin;" + [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-        Write-Host "[!] Rust cargo not found. Download prebuilt cutloop.exe from GitHub Releases or install Rust from https://rustup.rs" -ForegroundColor Red
-        exit 1
+    Write-Host 'Downloading CutLoop...'
+    Invoke-WebRequest "$from/$file" -OutFile $new -UseBasicParsing
+    $sums = (Invoke-WebRequest "$from/SHA256SUMS.txt" -UseBasicParsing).Content
+    if ($sums -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($sums) }
+    $line = $sums -split "`n" | Where-Object { $_ -match "^([0-9a-fA-F]{64})\s+\*?$([regex]::Escape($file))\s*$" } | Select-Object -First 1
+    if (-not $line -or $line.Substring(0, 64) -ne (Get-FileHash $new -Algorithm SHA256).Hash) {
+        Remove-Item $new
+        throw "The download doesn't match its checksum, so I didn't install it. Try again."
     }
-    Write-Host "[*] Compiling max-optimized native Rust binary (opt-level=3, fat LTO, mimalloc)..." -ForegroundColor Cyan
-    & cargo build --release
-    if ($LASTEXITCODE -ne 0) { throw "Cargo release build failed" }
-}
-Write-Host "[OK] Native binary ready: $binPath" -ForegroundColor Green
+    if ($Server) { Stop-ScheduledTask -TaskName CutLoop -ErrorAction SilentlyContinue; Start-Sleep 2 }
+    try { Move-Item $new $exe -Force } catch { throw 'CutLoop is open. Close it, then run this again.' }
 
-# 4. Bootstrap .env
-$envFile = Join-Path $RepoRoot ".env"
-if (-not (Test-Path $envFile)) {
-    Copy-Item (Join-Path $RepoRoot ".env.example") $envFile
-    Write-Host "[OK] Created .env from .env.example" -ForegroundColor Green
-}
+    # So "cutloop" works in any new terminal.
+    $path = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (($path -split ';') -notcontains $dir) { [Environment]::SetEnvironmentVariable('Path', (@($path, $dir) | Where-Object { $_ }) -join ';', 'User') }
 
-if ($CreateShortcut) {
-    $ws = New-Object -ComObject WScript.Shell
-    $desk = [Environment]::GetFolderPath("Desktop")
-    $lnk = $ws.CreateShortcut((Join-Path $desk "CutLoop Studio.lnk"))
-    $lnk.TargetPath = $binPath
-    $lnk.Arguments = "--desktop --port $Port"
-    $lnk.WorkingDirectory = $RepoRoot.Path
-    $lnk.Description = "CutLoop — Native Rust AI Video Studio"
-    $lnk.Save()
-    Write-Host "[OK] Created Desktop shortcut: CutLoop Studio.lnk" -ForegroundColor Green
-}
-
-Write-Host ""
-Write-Host "[OK] CutLoop ready!" -ForegroundColor Green
-Write-Host "     Studio URL : http://127.0.0.1:$Port" -ForegroundColor White
-Write-Host "     Desktop App: .\target\release\cutloop.exe --desktop --port $Port" -ForegroundColor Gray
-Write-Host ""
-
-if (-not $NoLaunch) {
-    if ($Desktop) {
-        & $binPath --desktop --port $Port
-    } else {
-        & $binPath --port $Port
+    if ($Server) {
+        # Letters that are easy to tell apart.
+        $abc = 'abcdefghjkmnpqrstuvwxyz23456789'.ToCharArray()
+        $raw = New-Object byte[] 16
+        (New-Object Security.Cryptography.RNGCryptoServiceProvider).GetBytes($raw)
+        $pass = -join ($raw | ForEach-Object { $abc[$_ % $abc.Length] })
+        $envFile = Join-Path $env:LOCALAPPDATA 'CutLoop\.env'
+        $locked = (Test-Path $envFile) -and (Select-String -Path $envFile -Pattern '^CUTLOOP_PASSWORD_HASH=.+' -Quiet)
+        if (-not $locked) {
+            & $exe set-password $pass | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "I couldn't set a password, so I'm not putting this on your network." }
+        }
+        $act = New-ScheduledTaskAction -Execute $exe -Argument "--server --host 0.0.0.0 --port $Port" -WorkingDirectory $dir
+        $who = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U
+        $set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 99 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        Register-ScheduledTask -TaskName CutLoop -Action $act -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal $who -Settings $set -Force | Out-Null
+        Start-ScheduledTask -TaskName CutLoop
+        $shown = if ($locked) { 'the one you already set' } else { "$pass   (write this down)" }
+        Write-Host "`nCutLoop is running, and starts with this computer."
+        Write-Host "  Here:     http://127.0.0.1:$Port"
+        Write-Host "  Password: $shown"
+        Write-Host "`nTo open it from other computers on your network, allow the port once:"
+        Write-Host "  New-NetFirewallRule -DisplayName CutLoop -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow -Profile Private,Domain"
+        return
     }
+
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($place in 'Desktop', 'Programs') {
+        $l = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath($place)) 'CutLoop.lnk'))
+        $l.TargetPath = $exe; $l.WorkingDirectory = $dir; $l.Description = 'CutLoop'; $l.Save()
+    }
+    Write-Host 'Installed. CutLoop is on your desktop.'
+    if (-not $NoLaunch) { Start-Process $exe }
 }
+
+Install-CutLoop

@@ -1,9 +1,8 @@
-name: Release Binaries (Windows / Linux / macOS)
+name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -15,36 +14,31 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            bin_name: cutloop.exe
-            asset_name: cutloop-windows-x86_64.exe
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            bin_name: cutloop
-            asset_name: cutloop-linux-x86_64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            bin_name: cutloop
-            asset_name: cutloop-macos-arm64
-
+          - { os: windows-2022, target: x86_64-pc-windows-msvc, bin: cutloop.exe, asset: cutloop-windows-x86_64.exe }
+          # The older Ubuntu, so it also runs on older Linux and on Debian and Proxmox.
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, bin: cutloop, asset: cutloop-linux-x86_64 }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, bin: cutloop, asset: cutloop-linux-arm64 }
+          - { os: macos-15, target: aarch64-apple-darwin, bin: cutloop, asset: cutloop-macos-arm64 }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, bin: cutloop, asset: cutloop-macos-x86_64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
-      - name: Stage artifact
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Does it start?
         shell: bash
         run: |
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/${{ matrix.asset_name }}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+          export CUTLOOP_HOME="$RUNNER_TEMP/home"
+          "dist/${{ matrix.asset }}" version
+          "dist/${{ matrix.asset }}" notes loops
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset_name }}
-          path: dist/${{ matrix.asset_name }}
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
 
   release:
     needs: build
@@ -55,14 +49,9 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Generate SHA256SUMS.txt
-        shell: bash
-        run: |
-          cd dist
-          sha256sum cutloop-* > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Write the checksums that every install and update is checked against
+        run: cd dist && sha256sum cutloop-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: dist/*

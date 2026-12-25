@@ -276,6 +276,10 @@ Run `cutloop setup --yes` to install everything missing (add --with-remote for c
             });
             return;
         }
+        Some(other) if !other.starts_with('-') => {
+            eprintln!("I don't know the command {other}. See them all with: cutloop help");
+            std::process::exit(2);
+        }
         _ => {}
     }
 
@@ -287,7 +291,9 @@ Run `cutloop setup --yes` to install everything missing (add --with-remote for c
         .unwrap_or(false);
     // On Windows & macOS, double-clicking cutloop opens the REAL native desktop window by default!
     // Pass --server / --headless / --no-browser (or set CUTLOOP_NO_BROWSER=1) for headless server mode.
-    let mut headless = env_no_browser || !cfg!(any(target_os = "windows", target_os = "macos"));
+    // A Linux with a screen opens the browser instead.
+    let screen = cfg!(any(target_os = "windows", target_os = "macos")) || ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+    let mut headless = env_no_browser || !screen;
     let mut explicit_desktop = false;
     let mut i = 1;
     while i < args.len() {
@@ -314,17 +320,28 @@ Run `cutloop setup --yes` to install everything missing (add --with-remote for c
     if use_native_window {
         close_our_own_console();
     }
+    if use_native_window {
+        // Opened twice: show the one that's already running.
+        if cutloop::remote::already_open(port) {
+            desktop::run_native_window(format!("http://127.0.0.1:{port}"), || {});
+            return;
+        }
+        if let Ok(ip) = host.parse() {
+            port = cutloop::remote::free_port(ip, port);
+        }
+    }
     let addr: SocketAddr = format!("{host}:{port}").parse().unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], port)));
 
     println!();
-    println!("======================================================");
-    println!("   CutLoop v{} (100% Native Rust + mimalloc)", updater::CURRENT_VERSION);
-    println!("   Web Studio : http://{addr}");
-    println!("   App Window : {}", if use_native_window { "Native Desktop App (WebView2/WKWebView)" } else { "Headless Server Mode" });
-    println!("   Encoder    : {}", renderer::encoder_name());
-    println!("   Workers    : {} ({} queue)", settings.max_concurrent_workers, settings.queue_backend);
-    println!("   Password   : {}", if auth::is_password_enabled() { "LOCKED (PBKDF2)" } else { "Open (local mode)" });
-    println!("======================================================");
+    println!("  CutLoop {}", updater::CURRENT_VERSION);
+    println!("  Open       http://{}", if addr.ip().is_unspecified() { format!("127.0.0.1:{}", addr.port()) } else { addr.to_string() });
+    println!("  Encoder    {}", renderer::encoder_name());
+    println!("  Password   {}", if auth::is_password_enabled() { "on" } else { "off" });
+    if !addr.ip().is_loopback() && !auth::is_password_enabled() {
+        println!();
+        println!("  Anybody on your network can use this CutLoop. Lock it: cutloop set-password");
+    }
+    println!("  Stop it with Ctrl+C");
     println!();
 
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u16, String>>();

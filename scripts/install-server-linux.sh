@@ -1,92 +1,121 @@
 #!/usr/bin/env bash
-# CutLoop — 1-Command Linux Server Installer (systemd + Auto-Update Ready!)
-# Designed for headless Linux servers (e.g. 64-128 GB RAM CPU servers or multi-GPU rigs).
+# Put CutLoop on a Linux server. It starts with the computer and is locked with a password.
+#   curl -fsSL https://raw.githubusercontent.com/solarr-hub/cutloop/main/scripts/install-server-linux.sh | bash
+# Change things with: CUTLOOP_PORT, CUTLOOP_DIR, AUTO_UPDATE=false
 set -euo pipefail
 
-REPO="${CUTLOOP_REPO:-solarr-hub/cutloop}"
-INSTALL_DIR="${CUTLOOP_DIR:-/opt/cutloop}"
-PORT="${CUTLOOP_PORT:-8420}"
-AUTO_UPDATE_VAL="${AUTO_UPDATE:-true}"
-BIN_PATH="$INSTALL_DIR/cutloop"
+root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi; }
 
-echo ""
-echo "=========================================================="
-echo "   CutLoop Linux Server Setup (Prebuilt Rust + Auto-Update)"
-echo "=========================================================="
+main() {
+  local repo="${CUTLOOP_REPO:-solarr-hub/cutloop}" dir="${CUTLOOP_DIR:-/opt/cutloop}" port="${CUTLOOP_PORT:-8420}"
+  local me group home file tmp want got from pass="" shown="the one you already set"
+  [ "$(uname -s)" = Linux ] || { echo "This one is for Linux. On a Mac, use install.sh." >&2; exit 1; }
+  command -v systemctl >/dev/null || { echo "This needs systemd. Without it, use install.sh and start CutLoop yourself." >&2; exit 1; }
+  case "$(uname -m)" in
+    x86_64) file=cutloop-linux-x86_64 ;;
+    aarch64 | arm64) file=cutloop-linux-arm64 ;;
+    *) echo "Sorry, CutLoop doesn't run on $(uname -m)." >&2; exit 1 ;;
+  esac
 
-if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
-  echo "[!] This script downloads cutloop-linux-x86_64. For other OS/arch, use scripts/install.sh." >&2
-  exit 1
-fi
+  if [ "$(id -u)" = 0 ]; then
+    # Never run it as root.
+    me=cutloop
+    home="$dir"
+    id "$me" >/dev/null 2>&1 || useradd --system --user-group --home-dir "$dir" --shell /usr/sbin/nologin "$me"
+  else
+    command -v sudo >/dev/null || { echo "Run this as root, or install sudo." >&2; exit 1; }
+    me="$(id -un)"
+    home="$HOME"
+  fi
+  group="$(id -gn "$me")"
 
-if ! command -v ffmpeg >/dev/null 2>&1; then
-  echo "[*] FFmpeg not found. Install it with: sudo apt update && sudo apt install -y ffmpeg"
-fi
+  if ! command -v ffmpeg >/dev/null || ! command -v curl >/dev/null; then
+    echo "Installing FFmpeg..."
+    if command -v apt-get >/dev/null; then
+      root apt-get update -q
+      root apt-get install -yq ffmpeg curl ca-certificates
+    elif command -v pacman >/dev/null; then
+      root pacman -S --needed --noconfirm ffmpeg curl
+    else
+      echo "I can't install FFmpeg on this Linux. CutLoop's own setup can fetch it instead."
+    fi
+  fi
 
-sudo mkdir -p "$INSTALL_DIR"
-sudo chown -R "$(id -u):$(id -g)" "$INSTALL_DIR"
+  echo "Downloading CutLoop..."
+  tmp="$(mktemp -d)"
+  # shellcheck disable=SC2064  # the folder is known now
+  trap "rm -rf '$tmp'" EXIT
+  from="https://github.com/$repo/releases/latest/download"
+  curl -fL --progress-bar "$from/$file" -o "$tmp/$file"
+  curl -fsSL "$from/SHA256SUMS.txt" -o "$tmp/sums"
+  want="$(awk -v f="$file" '$2 == f || $2 == "*" f { print $1 }' "$tmp/sums")"
+  got="$(sha256sum "$tmp/$file" | cut -d' ' -f1)"
+  if [ -z "$want" ] || [ "$want" != "$got" ]; then
+    echo "The download doesn't match its checksum, so I didn't install it. Try again." >&2
+    exit 1
+  fi
 
-echo "[*] Downloading latest CutLoop release from github.com/$REPO..."
-URL="https://github.com/$REPO/releases/latest/download/cutloop-linux-x86_64"
-curl -fL "$URL" -o "$BIN_PATH.tmp"
-chmod +x "$BIN_PATH.tmp"
-mv "$BIN_PATH.tmp" "$BIN_PATH"
+  root mkdir -p "$dir"
+  root chown "$me:$group" "$dir"
+  root systemctl stop cutloop.service 2>/dev/null || true
+  # Owned by the account it runs as, so it can update itself.
+  root install -o "$me" -g "$group" -m 755 "$tmp/$file" "$dir/cutloop"
 
-# Bootstrap .env if missing
-if [ ! -f "$INSTALL_DIR/.env" ]; then
-  cat > "$INSTALL_DIR/.env" <<EOF
-CUTLOOP_HOST=0.0.0.0
-CUTLOOP_PORT=$PORT
-EDITOR_PROVIDER=ollama
-EDITOR_BASE_URL=http://127.0.0.1:11434/v1
-EDITOR_API_KEY=ollama
-EDITOR_MODEL=qwen3:30b-a3b
-VISION_PROVIDER=ollama
-VISION_BASE_URL=http://127.0.0.1:11434/v1
-VISION_API_KEY=ollama
-VISION_MODEL=qwen2.5vl:7b
-TEACHER_ENABLED=false
-TTS_PROVIDER=kokoro
-QUEUE_BACKEND=sqlite
-MAX_CONCURRENT_WORKERS=2
-VIDEO_ENCODER=auto
-UPDATE_CHECK_ENABLED=true
-AUTO_UPDATE=$AUTO_UPDATE_VAL
-UPDATE_CHECK_INTERVAL_MIN=360
-UPDATE_REPO=$REPO
-EOF
-  echo "[OK] Created server .env at $INSTALL_DIR/.env (AUTO_UPDATE=$AUTO_UPDATE_VAL)"
-fi
+  if ! root test -f "$dir/.env"; then
+    printf 'CUTLOOP_HOST=0.0.0.0\nCUTLOOP_PORT=%s\nUPDATE_CHECK_ENABLED=true\nAUTO_UPDATE=%s\nUPDATE_REPO=%s\n' "$port" "${AUTO_UPDATE:-true}" "$repo" > "$tmp/env"
+    root install -o "$me" -g "$group" -m 600 "$tmp/env" "$dir/.env"
+  fi
 
-# Install systemd service with Restart=always + CUTLOOP_SUPERVISED=1
-SERVICE_FILE="/etc/systemd/system/cutloop.service"
-sudo tee "$SERVICE_FILE" >/dev/null <<EOF
+  # `cutloop status` and the rest work from any folder, on the same data as the service.
+  cat > "$tmp/run" <<RUN
+#!/bin/sh
+if [ "\$(id -un)" = "$me" ]; then exec env CUTLOOP_HOME="$dir" "$dir/cutloop" "\$@"; fi
+if [ "\$(id -u)" = 0 ]; then exec setpriv --reuid "$me" --regid "$group" --init-groups env HOME="$home" CUTLOOP_HOME="$dir" "$dir/cutloop" "\$@"; fi
+exec sudo -u "$me" env HOME="$home" CUTLOOP_HOME="$dir" "$dir/cutloop" "\$@"
+RUN
+  root install -m 755 "$tmp/run" /usr/local/bin/cutloop
+
+  # It's about to be on your network, so it gets a password before it starts.
+  if ! root grep -q '^CUTLOOP_PASSWORD_HASH=.' "$dir/.env"; then
+    pass="$(od -An -N10 -tx1 /dev/urandom | tr -d ' \n')"
+    if ! printf '%s\n%s\n' "$pass" "$pass" | /usr/local/bin/cutloop set-password >/dev/null; then
+      echo "I couldn't set a password, so I'm not putting this on your network." >&2
+      exit 1
+    fi
+    shown="$pass   (write this down)"
+  fi
+
+  cat > "$tmp/unit" <<UNIT
 [Unit]
-Description=CutLoop Native Rust AI Video Studio
+Description=CutLoop
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
-User=$(whoami)
-WorkingDirectory=$INSTALL_DIR
-Environment=CUTLOOP_HOME=$INSTALL_DIR
+User=$me
+WorkingDirectory=$dir
+Environment=HOME=$home
+Environment=CUTLOOP_HOME=$dir
 Environment=CUTLOOP_SUPERVISED=1
-ExecStart=$BIN_PATH --host 0.0.0.0 --port $PORT
+ExecStart=$dir/cutloop --server --host 0.0.0.0 --port $port
 Restart=always
 RestartSec=2
+NoNewPrivileges=true
 
 [Install]
 WantedBy=multi-user.target
-EOF
+UNIT
+  root install -m 644 "$tmp/unit" /etc/systemd/system/cutloop.service
+  root systemctl daemon-reload
+  root systemctl enable --now cutloop.service
 
-sudo systemctl daemon-reload
-sudo systemctl enable --now cutloop.service
+  echo
+  echo "CutLoop is running, and starts with this computer."
+  echo "  Open:     http://$(hostname -I 2>/dev/null | awk '{ print $1 }'):$port"
+  echo "  Password: $shown"
+  echo "  Your own web address: press Go online on the dashboard"
+  echo "  If something's wrong: journalctl -u cutloop -n 50"
+}
 
-echo ""
-echo "[OK] CutLoop Server is LIVE and auto-updating!"
-echo "     Studio URL : http://$(hostname -I | awk '{print $1}'):$PORT"
-echo "     Set Password: $BIN_PATH set-password 'YourStrongPassword' && sudo systemctl restart cutloop"
-echo "     Manual Update: $BIN_PATH update && sudo systemctl restart cutloop"
-echo "     Live Logs  : journalctl -u cutloop -f"
-echo ""
+# In a function, so a download that's cut off halfway runs nothing.
+main "$@"

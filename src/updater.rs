@@ -97,7 +97,9 @@ pub fn target_asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Some("cutloop-windows-x86_64.exe"),
         ("linux", "x86_64") => Some("cutloop-linux-x86_64"),
+        ("linux", "aarch64") => Some("cutloop-linux-arm64"),
         ("macos", "aarch64") => Some("cutloop-macos-arm64"),
+        ("macos", "x86_64") => Some("cutloop-macos-x86_64"),
         _ => None,
     }
 }
@@ -429,7 +431,7 @@ mod tests {
     #[test]
     fn asset_names_match_release_workflow() {
         let wf = include_str!("../.github/workflows/release.yml");
-        for name in ["cutloop-windows-x86_64.exe", "cutloop-linux-x86_64", "cutloop-macos-arm64"] {
+        for name in ["cutloop-windows-x86_64.exe", "cutloop-linux-x86_64", "cutloop-linux-arm64", "cutloop-macos-arm64", "cutloop-macos-x86_64"] {
             assert!(wf.contains(name), "release.yml must publish {name}");
         }
         assert!(wf.contains("SHA256SUMS.txt"));

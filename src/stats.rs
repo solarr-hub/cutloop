@@ -236,9 +236,8 @@ pub fn advice(name: &str, rows: &[Row], found: &[Pattern], now: f64) -> Vec<Advi
         out.push(tip(format!("Post something on {name}"), format!("It's been {} since the last one. You normally leave about {}.", days(since), days(gap))));
     }
     for p in found.iter().take(2) {
-        let (what, times) = if p.times >= 1.0 { (format!("Do more of this on {name}: {}", lower(&p.what)), p.times) } else { (format!("Try less of this on {name}: {}", lower(&p.what)), 1.0 / p.times) };
-        let more = if p.times >= 1.0 { "more" } else { "fewer" };
-        out.push(tip(what, format!("They typically got {times:.1} times {more} views than {}, across {} and {} videos. That goes with the views. It doesn't prove it caused them.", p.than, p.with, p.without)));
+        let what = format!("{} of this on {name}: {}", if p.times >= 1.0 { "Do more" } else { "Try less" }, lower(&p.what));
+        out.push(tip(what, format!("They typically got {}, across {} and {} videos. That goes with the views. It doesn't prove it caused them.", patterns::against(p.times, &p.than), p.with, p.without)));
     }
     if let Some(b) = rows.iter().filter(|r| now - r.posted < 90.0 * DAY && r.views as f64 >= 3.0 * u.max(1.0) && r.views >= 100).max_by_key(|r| r.views) {
         out.push(tip(format!("Make a follow-up to \"{}\"", short(&b.title)), format!("It got about {}, {:.1} times what's normal on {name}.", say(b.views as f64), b.views as f64 / u.max(1.0))));
@@ -255,6 +254,9 @@ pub fn advice(name: &str, rows: &[Row], found: &[Pattern], now: f64) -> Vec<Advi
 }
 
 fn lower(s: &str) -> String {
+    if s.starts_with("Shorts") {
+        return s.into();
+    }
     let mut c = s.chars();
     c.next().map(|f| f.to_lowercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }

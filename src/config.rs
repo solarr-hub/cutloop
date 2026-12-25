@@ -171,11 +171,70 @@ pub fn root_dir() -> PathBuf {
         }
     if let Ok(custom) = std::env::var("CUTLOOP_HOME") {
         let p = PathBuf::from(custom);
-        if p.exists() {
+        if !p.as_os_str().is_empty() && (p.exists() || fs::create_dir_all(&p).is_ok()) {
             return strip_verbatim(fs::canonicalize(&p).unwrap_or(p));
         }
     }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    static USUAL: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let exe = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
+        pick_home(&here, exe.as_deref(), user_home())
+    });
+    USUAL.clone()
+}
+
+/// Has CutLoop already been living here?
+fn lived_in(p: &std::path::Path) -> bool {
+    p.join("vault").join("_global").is_dir() || p.join("data").join("cutloop.db").is_file()
+}
+
+/// One place for everything, so `cutloop status` shows the same channels from any folder. Older
+/// versions used the folder they were started from, so a folder with their data in it still wins.
+fn pick_home(here: &std::path::Path, exe: Option<&std::path::Path>, user: Option<PathBuf>) -> PathBuf {
+    if lived_in(here) {
+        return here.into();
+    }
+    if let Some(e) = exe.filter(|e| lived_in(e)) {
+        return e.into();
+    }
+    match user {
+        Some(u) if fs::create_dir_all(&u).is_ok() => u,
+        _ => here.into(),
+    }
+}
+
+fn user_home() -> Option<PathBuf> {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(windows) {
+        var("LOCALAPPDATA").map(|p| p.join("CutLoop"))
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|p| p.join("Library/Application Support/CutLoop"))
+    } else {
+        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|p| p.join(".local/share"))).map(|p| p.join("cutloop"))
+    }
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::*;
+
+    #[test]
+    fn old_folders_still_win_and_new_ones_go_to_one_place() {
+        let t = tempfile::tempdir().unwrap();
+        let d = |n: &str| {
+            let p = t.path().join(n);
+            fs::create_dir_all(&p).unwrap();
+            p
+        };
+        let (here, exe, user) = (d("here"), d("exe"), t.path().join("user"));
+        assert_eq!(pick_home(&here, Some(&exe), Some(user.clone())), user);
+        fs::create_dir_all(exe.join("vault/_global")).unwrap();
+        assert_eq!(pick_home(&here, Some(&exe), Some(user.clone())), exe);
+        fs::create_dir_all(here.join("data")).unwrap();
+        fs::write(here.join("data/cutloop.db"), "x").unwrap();
+        assert_eq!(pick_home(&here, Some(&exe), Some(user)), here);
+        assert_eq!(pick_home(&d("bare"), None, None), t.path().join("bare"));
+    }
 }
 
 pub fn env_path() -> PathBuf {

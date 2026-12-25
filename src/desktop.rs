@@ -16,7 +16,7 @@ pub fn run_native_window(url: String, on_close: impl FnOnce() + Send + 'static) 
 
     let event_loop = EventLoop::new();
     let window = match WindowBuilder::new()
-        .with_title("CutLoop Studio — AI Video Factory")
+        .with_title("CutLoop")
         .with_inner_size(LogicalSize::new(1420.0_f64, 880.0_f64))
         .with_min_inner_size(LogicalSize::new(960.0_f64, 640.0_f64))
         .build(&event_loop)
@@ -29,10 +29,10 @@ pub fn run_native_window(url: String, on_close: impl FnOnce() + Send + 'static) 
         }
     };
 
-    // Dark obsidian background before HTML paints (zero white flash on startup)
+    // The page's own background before HTML paints (zero white flash on startup)
     let webview_res = WebViewBuilder::new()
         .with_url(&url)
-        .with_background_color((7, 10, 16, 255))
+        .with_background_color((36, 16, 29, 255))
         .with_devtools(cfg!(debug_assertions))
         .build(&window);
 

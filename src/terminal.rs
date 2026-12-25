@@ -237,9 +237,7 @@ pub fn status(p: &Value) -> String {
 }
 
 fn pattern(x: &Value) -> String {
-    let t = x["times"].as_f64().unwrap_or(1.0);
-    let (n, more) = if t >= 1.0 { (t, "more") } else { (1.0 / t, "fewer") };
-    format!("{} got {n:.1} times {more} views than {}", x["what"].as_str().unwrap_or(""), x["than"].as_str().unwrap_or(""))
+    format!("{} got {}", x["what"].as_str().unwrap_or(""), crate::patterns::against(x["times"].as_f64().unwrap_or(1.0), x["than"].as_str().unwrap_or("")))
 }
 
 // ------------------------------------------------------------------ full screen
@@ -526,7 +524,7 @@ mod tests {
     #[test]
     fn status_is_plain() {
         let t = status(&page());
-        assert!(t.contains("Titles that ask a question got 2.0 times more views than titles that don't"), "{t}");
+        assert!(t.contains("Titles that ask a question got 2.0 times the views of titles that don't"), "{t}");
         assert!(status(&json!({"channels": []})).starts_with("No channels yet"));
     }
 }

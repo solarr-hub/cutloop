@@ -91,6 +91,8 @@ fn own_ideas(topic: &str) -> Vec<String> {
 
 /// Look at a few niches that fit, and take the one where the views are shared out best.
 async fn pick_niche(time: &str) -> (VaultNote, String) {
+    // With only an evening a week, most niches still work at a slower pace. Only the heavy ones don't.
+    let time = if time == "little" { "some" } else { time };
     let all: Vec<VaultNote> = library::niches().into_iter().filter(|n| fits(&text(n, "effort"), time)).collect();
     let safe = |all: &[VaultNote]| all.iter().find(|n| n.title == "Stream clips").or(all.first()).cloned();
     let fallback = safe(&all).unwrap_or_else(|| vault::parse_note_str("# Stream clips\n", "Stream clips", "", 0));

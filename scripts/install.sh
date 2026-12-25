@@ -1,56 +1,63 @@
 #!/usr/bin/env bash
-# CutLoop — One-Command Linux & macOS Installer + Launcher (Native Rust Binary)
+# Install CutLoop on a Mac or a Linux desktop, for you only. No sudo.
+#   curl -fsSL https://raw.githubusercontent.com/solarr-hub/cutloop/main/scripts/install.sh | bash
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$REPO_ROOT"
-
-NO_LAUNCH=0
-PORT=8420
-for arg in "$@"; do
-  case "$arg" in
-    --no-launch) NO_LAUNCH=1 ;;
-    --port=*) PORT="${arg#*=}" ;;
+main() {
+  local repo="${CUTLOOP_REPO:-solarr-hub/cutloop}" bin="$HOME/.local/bin" file tmp want got from apps
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) file=cutloop-linux-x86_64 ;;
+    Linux-aarch64 | Linux-arm64) file=cutloop-linux-arm64 ;;
+    Darwin-arm64) file=cutloop-macos-arm64 ;;
+    Darwin-x86_64) file=cutloop-macos-x86_64 ;;
+    *) echo "Sorry, CutLoop doesn't run on $(uname -s) $(uname -m)." >&2; exit 1 ;;
   esac
-done
 
-echo ""
-echo "======================================================"
-echo "   CutLoop v0.1 — Native Rust AI Video Studio Setup"
-echo "======================================================"
-echo "[i] Platform: $(uname -s) ($(uname -m))"
-
-# 1. Check FFmpeg
-if ! command -v ffmpeg >/dev/null 2>&1; then
-  if [ "$(uname -s)" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
-    brew install ffmpeg
+  echo "Downloading CutLoop..."
+  tmp="$(mktemp -d)"
+  # shellcheck disable=SC2064  # the folder is known now
+  trap "rm -rf '$tmp'" EXIT
+  from="https://github.com/$repo/releases/latest/download"
+  curl -fL --progress-bar "$from/$file" -o "$tmp/$file"
+  curl -fsSL "$from/SHA256SUMS.txt" -o "$tmp/sums"
+  want="$(awk -v f="$file" '$2 == f || $2 == "*" f { print $1 }' "$tmp/sums")"
+  if command -v sha256sum >/dev/null; then
+    got="$(sha256sum "$tmp/$file" | cut -d' ' -f1)"
   else
-    echo "[!] Please install FFmpeg (e.g. sudo apt install ffmpeg) and re-run." >&2
+    got="$(shasum -a 256 "$tmp/$file" | cut -d' ' -f1)"
+  fi
+  if [ -z "$want" ] || [ "$want" != "$got" ]; then
+    echo "The download doesn't match its checksum, so I didn't install it. Try again." >&2
     exit 1
   fi
-fi
-echo "[OK] FFmpeg detected"
 
-# 2. Build native Rust binary if not present
-BIN="$REPO_ROOT/target/release/cutloop"
-if [ ! -x "$BIN" ]; then
-  if ! command -v cargo >/dev/null 2>&1; then
-    echo "[!] Rust cargo not found. Download a prebuilt release binary from GitHub Releases or install Rust via https://rustup.rs" >&2
-    exit 1
+  mkdir -p "$bin"
+  chmod +x "$tmp/$file"
+  mv "$tmp/$file" "$bin/cutloop"
+
+  if [ "$(uname -s)" = Linux ]; then
+    apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    mkdir -p "$apps"
+    cat > "$apps/cutloop.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=CutLoop
+Comment=Turn streams into clips
+Exec="$bin/cutloop"
+Terminal=true
+Categories=AudioVideo;
+DESK
   fi
-  echo "[*] Compiling max-optimized native Rust binary (opt-level=3, fat LTO, mimalloc)..."
-  cargo build --release
-fi
-echo "[OK] Native binary ready: $BIN"
 
-# 3. Bootstrap .env
-if [ ! -f "$REPO_ROOT/.env" ]; then
-  cp "$REPO_ROOT/.env.example" "$REPO_ROOT/.env"
-  echo "[OK] Created .env from .env.example"
-fi
+  case ":$PATH:" in
+    *":$bin:"*) echo "Installed. Start it any time by typing: cutloop" ;;
+    *) echo "Installed. Start it any time by typing: $bin/cutloop" ;;
+  esac
+  if [ "${1:-}" != --no-launch ] && [ -t 1 ]; then
+    rm -rf "$tmp"
+    exec "$bin/cutloop"
+  fi
+}
 
-echo ""
-echo "[OK] CutLoop ready at http://127.0.0.1:$PORT"
-if [ "$NO_LAUNCH" -eq 0 ]; then
-  exec "$BIN" --port "$PORT"
-fi
+# In a function, so a download that's cut off halfway runs nothing.
+main "$@"

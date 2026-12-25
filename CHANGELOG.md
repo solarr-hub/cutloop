@@ -2,6 +2,26 @@
 
 All notable changes to **CutLoop** are documented in this file.
 
+## [1.9.0] - not released yet
+
+### Added
+- **The clip wall** is the front page. Paste a stream, get the best moments as cards, tap Good or Bad.
+- **New channel**: five taps to a plan with a niche, names, first videos and settings that suit your PC. "Pick for me" on every question.
+- **Numbers**: views, uploads and channels in one place, what to do next, and which habits go with more views. It stays quiet when luck could explain it.
+- **Notes**: 48 starter notes on niches, formats, skills and platforms, plus your own. Plain files that open in Obsidian.
+- **Study a niche** reads YouTube's public search and says how it looks.
+- **Go online** puts the dashboard on your own domain through Cloudflare. It needs a CutLoop password first.
+- **Terminal version**: `cutloop start`, `status`, `track`, `study`, `tell`, `notes`, `address` and `ui`.
+- **Posting calendar**, **voices**, **titles and first lines**, and a choice of **writing AI**.
+- One-line installers for Windows, Windows Server, Mac, Linux, Linux servers and Proxmox. Each checks the download against its checksum.
+- Builds for Linux on ARM and Macs with Intel.
+
+### Changed
+- New installs keep everything in one folder (`%LOCALAPPDATA%\CutLoop`, `~/Library/Application Support/CutLoop` or `~/.local/share/cutloop`). If you already have CutLoop data next to the program or in the folder you start it from, it stays there.
+- The Linux server installer sets a password. It used to put CutLoop on your network with no lock.
+- CutLoop warns you when it's open to your network without a password.
+- The old Studio moved to `/studio`.
+
 ## [1.8.0] - 2026-12-02
 
 ### Added

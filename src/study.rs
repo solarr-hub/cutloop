@@ -67,6 +67,10 @@ pub fn say(n: f64) -> String {
         n if n >= 999_500_000.0 => format!("{} billion", short(n / 1e9)),
         n if n >= 999_500.0 => format!("{} million", short(n / 1e6)),
         n if n >= 10_000.0 => format!("{}k", short(n / 1e3)),
+        n if n >= 999.5 => {
+            let n = n.round() as i64;
+            format!("{},{:03}", n / 1000, n % 1000)
+        }
         n => format!("{n:.0}"),
     }
 }
@@ -247,7 +251,7 @@ mod tests {
 
     #[test]
     fn numbers_read_like_words() {
-        for (n, s) in [(0.0, "0"), (950.0, "950"), (9_999.0, "9999"), (12_300.0, "12k"), (999_900.0, "1 million"), (1_250_000.0, "1.2 million"), (2.4e9, "2.4 billion")] {
+        for (n, s) in [(0.0, "0"), (950.0, "950"), (999.7, "1,000"), (1_005.0, "1,005"), (9_999.0, "9,999"), (12_300.0, "12k"), (999_900.0, "1 million"), (1_250_000.0, "1.2 million"), (2.4e9, "2.4 billion")] {
             assert_eq!(say(n), s);
         }
     }
