@@ -118,7 +118,7 @@ async fn fake(State(w): State<W>, req: Request) -> Response {
         // Sign-ins
         ("POST", "/token") => {
             let n = w.log.iter().filter(|l| l.0 == "POST /token").count();
-            j(json!({"access_token": format!("acc{n}"), "refresh_token": format!("ref{n}"), "expires_in": 3600}))
+            j(json!({"access_token": format!("vid-access-{n}"), "refresh_token": format!("vid-refresh-{n}"), "expires_in": 3600}))
         }
         ("GET", "/youtube/v3/channels") => j(json!({"items": [{"id": "UCme", "snippet": {"title": "Me"}}]})),
         ("POST", "/upload/youtube/v3/videos") => ([("location", format!("{base}/ytput"))], StatusCode::OK).into_response(),
@@ -322,7 +322,10 @@ async fn every_service_and_the_free_one() {
     let verifier = tok.split("code_verifier=").nth(1).unwrap().split('&').next().unwrap();
     assert_eq!(URL_SAFE_NO_PAD.encode(Sha256::digest(verifier)), q["code_challenge"]);
     let st = state().await;
-    assert!(!st.to_string().contains("acc1") && !st.to_string().contains("ref1"));
+    // Ids are random hex, so a short made-up token like "acc1" would turn up in one now and then.
+    let kept = db::post_service("vidiq").unwrap();
+    assert_eq!((kept["access"].as_str(), kept["refresh"].as_str()), (Some("vid-access-1"), Some("vid-refresh-1")));
+    assert!(!st.to_string().contains("vid-access") && !st.to_string().contains("vid-refresh"));
     let v = account(&st, "vidiq", "youtube");
     assert_eq!(st["accounts"].as_array().unwrap().iter().filter(|a| a["service"] == "vidiq").count(), 1);
     line_up(&c, &v, json!(now + 5000.0)).await.unwrap();
