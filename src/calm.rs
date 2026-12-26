@@ -122,6 +122,15 @@ pub fn watch() {
     WATCHING.store(true, Ordering::Relaxed);
 }
 
+/// Act as if a game was up a moment ago. Only for tests.
+#[doc(hidden)]
+pub fn pretend(game: &str) {
+    watch();
+    let mut s = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    s.game = game.into();
+    s.seen = Some(Instant::now());
+}
+
 /// Wait here until nobody is gaming.
 pub async fn wait() {
     if game_now().is_none() {

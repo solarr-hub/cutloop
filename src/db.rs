@@ -1060,6 +1060,15 @@ pub fn mark_job_started(id: &str, worker: &str) {
     );
 }
 
+/// Write down which stream a running job is scanning, when it only found out after it started.
+/// Not as `vod_id`: a retry would take that for a stream that's already scanned.
+pub fn note_job_scanning(id: &str, vod_id: &str) {
+    let _ = conn().execute(
+        "UPDATE agent_jobs SET payload_json=json_set(CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END, '$.scanning', ?1) WHERE id=?2",
+        params![vod_id, id],
+    );
+}
+
 pub fn update_job_progress(id: &str, pct: f64, text: &str) {
     let _ = conn().execute(
         "UPDATE agent_jobs SET progress_pct=?1, progress_text=?2, updated_at=?3 WHERE id=?4",
@@ -1498,13 +1507,18 @@ pub struct ScheduledPost {
 }
 
 pub fn create_scheduled_post(clip_id: &str, channel_slug: &str, account_id: &str, platform: &str, scheduled_for: f64) -> Result<ScheduledPost, String> {
+    create_scheduled_post_with(clip_id, channel_slug, account_id, platform, scheduled_for, &serde_json::json!({}))
+}
+
+/// Saves the choices together with the post, so the queue never sees one without the other.
+pub fn create_scheduled_post_with(clip_id: &str, channel_slug: &str, account_id: &str, platform: &str, scheduled_for: f64, options: &Value) -> Result<ScheduledPost, String> {
     let c = conn();
     let id = short_id();
     let now = now_f64();
     c.execute(
-        "INSERT INTO publish_schedule (id,clip_id,channel_slug,account_id,platform,scheduled_for,status,attempts,last_error,remote_post_id,remote_url,created_at,updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,'scheduled',0,'','','',?7,?7)",
-        params![id, clip_id, channel_slug, account_id, platform, scheduled_for, now],
+        "INSERT INTO publish_schedule (id,clip_id,channel_slug,account_id,platform,scheduled_for,status,attempts,last_error,remote_post_id,remote_url,created_at,updated_at,options_json)
+         VALUES (?1,?2,?3,?4,?5,?6,'scheduled',0,'','','',?7,?7,?8)",
+        params![id, clip_id, channel_slug, account_id, platform, scheduled_for, now, options.to_string()],
     )
     .map_err(|e| e.to_string())?;
     Ok(ScheduledPost {
@@ -1521,7 +1535,7 @@ pub fn create_scheduled_post(clip_id: &str, channel_slug: &str, account_id: &str
         remote_url: String::new(),
         created_at: now,
         updated_at: now,
-        options: serde_json::json!({}),
+        options: options.clone(),
         next_try: 0.0,
     })
 }
@@ -1701,8 +1715,36 @@ pub fn update_scheduled_post(id: &str, status: &str, attempts: i64, last_error: 
     }
 }
 
+/// Move a waiting post on to `status`. False when it isn't waiting any more or that couldn't be saved,
+/// and then it must not be sent.
+pub fn claim_post(id: &str, status: &str, attempts: i64) -> bool {
+    conn()
+        .execute(
+            "UPDATE publish_schedule SET status=?2, attempts=?3, last_error='', remote_post_id='', remote_url='', updated_at=?4 WHERE id=?1 AND status='scheduled'",
+            params![id, status, attempts, now_f64()],
+        )
+        .is_ok_and(|n| n == 1)
+}
+
+/// Does this account already have this clip, lined up, out, or maybe out? A failed post counts when
+/// its note says to look before trying again, because that one may be out too.
+pub fn has_live_post(clip_id: &str, account_id: &str) -> bool {
+    conn()
+        .query_row(
+            "SELECT 1 FROM publish_schedule WHERE clip_id=?1 AND account_id=?2 AND (status IN ('scheduled','posting','handed','ready','posted','unknown') OR (status='failed' AND last_error LIKE '%before you try again%')) LIMIT 1",
+            params![clip_id, account_id],
+            |_| Ok(()),
+        )
+        .is_ok()
+}
+
 pub fn delete_scheduled_post(id: &str) -> bool {
     conn().execute("DELETE FROM publish_schedule WHERE id=?1", params![id]).map(|n| n > 0).unwrap_or(false)
+}
+
+/// Delete a post only if it's still in the state it was last seen in.
+pub fn delete_post_if(id: &str, status: &str) -> bool {
+    conn().execute("DELETE FROM publish_schedule WHERE id=?1 AND status=?2", params![id, status]).is_ok_and(|n| n > 0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

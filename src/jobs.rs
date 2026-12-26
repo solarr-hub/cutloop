@@ -276,11 +276,13 @@ pub async fn execute(job: JobRecord) {
     }
 }
 
+/// Whether a job waits for a game to end. Installing something was asked for just now, and posting
+/// has a time to keep.
+fn gives_way(kind: &str) -> bool {
+    !matches!(kind, "install_deps" | "publish_package")
+}
+
 async fn run_permitted(sem: Arc<Semaphore>, job: JobRecord) {
-    // Installing something was asked for just now, and posting has a time to keep.
-    if !matches!(job.kind.as_str(), "install_deps" | "publish_package") {
-        crate::calm::wait().await;
-    }
     let Ok(permit) = sem.acquire_owned().await else { return };
     tokio::spawn(async move {
         execute(job).await;
@@ -307,6 +309,24 @@ pub fn start_workers() {
     for j in db::jobs_with_status("queued") {
         let _ = tx.send(j.id);
     }
+    // Jobs that give way to a game wait in a line of their own, so an install is never stuck behind them.
+    let (later, mut waiting) = mpsc::unbounded_channel::<String>();
+    let (sem_later, mut shutdown_later) = (sem.clone(), shutdown_signal());
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_later.changed() => break,
+                msg = waiting.recv() => {
+                    let Some(id) = msg else { break };
+                    crate::calm::wait().await;
+                    // That can take hours, so look again.
+                    let Some(job) = db::get_job(&id) else { continue };
+                    if job.status != "queued" { continue; }
+                    run_permitted(sem_later.clone(), job).await;
+                }
+            }
+        }
+    });
     let mut shutdown = shutdown_signal();
     tokio::spawn(async move {
         loop {
@@ -316,7 +336,11 @@ pub fn start_workers() {
                     let Some(id) = msg else { break };
                     let Some(job) = db::get_job(&id) else { continue };
                     if job.status != "queued" { continue; }
-                    run_permitted(sem.clone(), job).await;
+                    if gives_way(&job.kind) {
+                        let _ = later.send(id);
+                    } else {
+                        run_permitted(sem.clone(), job).await;
+                    }
                 }
             }
         }

@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use common::{app, body_json, get, json_req, send, setup};
-use cutloop::{db, posting, vault};
+use cutloop::{db, posting, publisher, vault};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -25,6 +25,11 @@ struct World {
 }
 type W = Arc<Mutex<World>>;
 
+/// Is the test keeping uploads to Buffer from finishing?
+fn held(w: &W) -> bool {
+    w.lock().unwrap().set.get("hold").is_some_and(|v| v == "yes")
+}
+
 /// Plays Buffer, Zernio, Upload-Post, Postiz, vidIQ and Google. Remembers `(call, auth, body)`.
 async fn fake(State(w): State<W>, req: Request) -> Response {
     let (method, uri) = (req.method().to_string(), req.uri().to_string());
@@ -33,6 +38,9 @@ async fn fake(State(w): State<W>, req: Request) -> Response {
         (h("authorization"), h("idempotency-key"), h("upload-metadata"))
     };
     let body = String::from_utf8_lossy(&axum::body::to_bytes(req.into_body(), 64 << 20).await.unwrap()).to_string();
+    while uri == "/uploads" && held(&w) {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     let mut w = w.lock().unwrap();
     let path = uri.split('?').next().unwrap().to_string();
     w.log.push((format!("{method} {uri}"), format!("{auth}|{idem}|{meta}"), body.clone()));
@@ -59,6 +67,9 @@ async fn fake(State(w): State<W>, req: Request) -> Response {
                 match set("buffer").as_str() {
                     "full" => json!({"createPost": {"__typename": "LimitReachedError", "message": "10 posts max"}}),
                     "crash" => return StatusCode::BAD_GATEWAY.into_response(),
+                    "strange" => return "<html>All good</html>".into_response(),
+                    "internal" => return j(json!({"errors": [{"message": "Oops", "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]})),
+                    "unexpected" => json!({"createPost": {"__typename": "UnexpectedError", "message": "Oops"}}),
                     "refuse" => json!({"createPost": {"__typename": "InvalidInputError", "message": "Too short"}}),
                     _ => json!({"createPost": {"__typename": "PostActionSuccess", "post": {"id": "bp1"}}}),
                 }
@@ -261,6 +272,64 @@ async fn every_service_and_the_free_one() {
     set("buffer", "refuse");
     call(&format!("/api/wall/posting/{}/again", p2.id), json!({})).await.unwrap();
     assert!(until(&newest(&f2).id, "failed", 0.0).await.last_error.contains("Too short"));
+    // An answer that isn't a clear no might be a yes, so it says to look first.
+    assert!(!db::has_live_post(&f2, &buf), "a clear no can be lined up again");
+    for (id, how) in [("U1", "strange"), ("U2", "internal"), ("U3", "unexpected")] {
+        set("buffer", how);
+        line_up(&clip(id, &file), &buf, json!("now")).await.unwrap();
+        let p = until(&newest(id).id, "failed", 0.0).await;
+        assert!(p.last_error.contains("before you try again"), "{how}: {}", p.last_error);
+        assert!(db::has_live_post(id, &buf), "Auto-schedule leaves it alone");
+    }
+    // When "being sent" can't be saved, as on a full disk, nothing is sent at all.
+    set("buffer", "ok");
+    let sql = |q: &str| rusqlite::Connection::open(db::db_path()).unwrap().execute_batch(q).unwrap();
+    sql("CREATE TRIGGER no_room BEFORE UPDATE ON publish_schedule WHEN NEW.status='posting' BEGIN SELECT RAISE(ABORT, 'disk full'); END;");
+    let n = (calls("createPost").len(), calls("POST /uploads").len());
+    line_up(&clip("D1", &file), &buf, json!("now")).await.unwrap();
+    let d = newest("D1").id;
+    for _ in 0..5 {
+        posting::run_queue(db::now_f64()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!((calls("createPost").len(), calls("POST /uploads").len()), n);
+    assert_eq!(db::get_scheduled_post(&d).unwrap().status, "scheduled");
+    sql("DROP TRIGGER no_room;");
+    // Only one can take a post, and once it's taken it can't be cancelled under its feet.
+    assert!(db::claim_post(&d, "posting", 1) && !db::claim_post(&d, "posting", 1));
+    assert!(!db::delete_post_if(&d, "scheduled"));
+    assert!(posting::cancel(&d).await.unwrap_err().contains("being sent"));
+    db::delete_scheduled_post(&d);
+    // A long upload doesn't hold up a reminder.
+    set("hold", "yes");
+    line_up(&clip("H1", &file), &buf, json!(now + 5000.0)).await.unwrap();
+    let h = newest("H1").id;
+    while db::get_scheduled_post(&h).unwrap().status != "posting" {
+        tokio::spawn(posting::run_queue(db::now_f64()));
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    line_up(&clip("H2", &file), &me, json!("now")).await.unwrap();
+    until(&newest("H2").id, "ready", 0.0).await;
+    assert_eq!(db::get_scheduled_post(&h).unwrap().status, "posting", "still uploading");
+    set("hold", "no");
+    until(&h, "handed", 0.0).await;
+    // It was waiting for a spot when the PC went off for a week: ask, don't post it days late.
+    set("buffer", "full");
+    line_up(&clip("L1", &file), &buf, json!(now + 20_000.0)).await.unwrap();
+    let late = newest("L1").id;
+    while !db::get_scheduled_post(&late).unwrap().last_error.contains("full") {
+        posting::run_queue(db::now_f64()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    set("buffer", "ok");
+    assert!(until(&late, "failed", 8.0 * 86_400.0).await.last_error.contains("closed when this was due"));
+    // A webhook's address is its password, so it never shows up in what went wrong.
+    let creds = cutloop::auth::encrypt_secret(&json!({"webhook_url": "http://127.0.0.1:9/hush-hush"}).to_string());
+    db::upsert_social_account(&db::SocialAccount { id: "hook".into(), channel_slug: CH.into(), platform: "webhook".into(), account_name: "Hook".into(), credentials_enc: creds, rate_limit_per_day: 50, enabled: true, ..Default::default() }).unwrap();
+    let p = db::create_scheduled_post("C1", CH, "hook", "webhook", db::now_f64()).unwrap();
+    let p = until(&p.id, "failed", 0.0).await;
+    assert!(p.last_error.contains("Check Hook") && !p.last_error.contains("hush-hush"), "{}", p.last_error);
+    db::delete_social_account("hook");
     // An older key without upload rights gets a plain explanation.
     set("buffer_upload", "scope");
     line_up(&clip("S1", &file), &buf, json!("now")).await.unwrap();
@@ -355,7 +424,26 @@ async fn every_service_and_the_free_one() {
     let meta: Value = serde_json::from_str(&calls("/upload/youtube/v3/videos").pop().unwrap().2).unwrap();
     assert_eq!(meta["status"]["privacyStatus"], "private");
     assert!(meta["status"]["publishAt"].is_string() && meta["snippet"]["tags"][0] == "gaming");
-    assert!(until(&id, "failed", 9000.0).await.last_error.contains("still private"));
+    let p = until(&id, "failed", 9000.0).await;
+    // The page asks before sending again when it reads "before you try again".
+    assert!(p.last_error.contains("still private") && p.last_error.contains("before you try again"), "{}", p.last_error);
+    let yt = account(&st, "youtube", "youtube");
+    let sent = || serde_json::from_str::<Value>(&calls("/upload/youtube/v3/videos").pop().unwrap().2).unwrap()["status"].clone();
+    // Even a few minutes away, YouTube holds it until its time.
+    let soon = clip("Y1", &file);
+    line_up(&soon, &yt, json!(db::now_f64() + 480.0)).await.unwrap();
+    until(&newest(&soon).id, "handed", 0.0).await;
+    assert_eq!(sent()["privacyStatus"], "private");
+    assert!(sent()["publishAt"].is_string());
+    // Studio's Auto-schedule skips an account that already has the clip.
+    let auto = |id: &str| publisher::auto_schedule_clip(&db::get_clip(id).unwrap(), 2, 1).into_iter().find(|p| p.account_id == yt);
+    assert!(auto(&soon).is_none());
+    // Nobody picked who can watch there, so the setting counts, and that starts out as private.
+    let id = auto(&clip("Y2", &file)).unwrap().id;
+    until(&id, "handed", 0.0).await;
+    assert_eq!(sent()["privacyStatus"], "private");
+    assert!(sent()["publishAt"].is_null());
+    until(&id, "posted", 50_000.0).await;
 
     // Changing the password or signing every device out must not lose the connected accounts.
     let before = state().await["accounts"].clone();

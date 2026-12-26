@@ -138,6 +138,51 @@ async fn music_complaints_reach_the_next_clip() {
 }
 
 #[tokio::test]
+async fn verdicts_on_a_clip_keep_what_its_trim_taught() {
+    setup("wall", "");
+    let ch = "perfect";
+    vault::ensure_channel_vault(ch, ch, "General", "vod_clip", &[], "full_action");
+    let mut vod = harvester::create_vod(ch, "", "x.mp4", "Stream").unwrap();
+    vod.candidates = json!([{"start": 200.0, "end": 230.0, "features": {"loud": 0.5}, "snippet": "", "trim": [0.0, 0.0]}]);
+    db::upsert_vod(&vod).unwrap();
+    let clip = |id: &str, start: f64, end: f64| {
+        let plan = json!({"pipeline": "vod_clip", "source_vod": {"vod_id": vod.id, "start": start, "end": end}});
+        db::upsert_clip(&db::ClipRecord { id: id.into(), channel_slug: ch.into(), pipeline: "vod_clip".into(), status: "pending".into(), version: 1, plan, ..Default::default() }).unwrap()
+    };
+    clip("PERF-1", 50.0, 80.0);
+    clip("PERF-2", 200.0, 230.0);
+    // What "Make clip" stores when the start was dragged 3 seconds earlier.
+    db::save_judgement(&taste::Judgement { vod_id: vod.id.clone(), channel_slug: ch.into(), start: 50.0, end: 80.0, good: true, fix: Some((3.0, 0.0)), ..Default::default() }).unwrap();
+    let learned = taste::load(ch).lead_sec;
+    assert!(learned > 1.5);
+    learning::apply_verdict("PERF-1", "APPROVE", "").unwrap();
+    assert_eq!(taste::load(ch).lead_sec, learned, "Perfect must not undo it");
+
+    learning::apply_verdict("PERF-2", "TRASH", "the music is boring").unwrap();
+    assert_eq!(taste::load(ch).bad, 0, "the music isn't the moment");
+    learning::apply_verdict("PERF-2", "TRASH", "it's boring").unwrap();
+    assert_eq!(taste::load(ch).bad, 1);
+}
+
+#[tokio::test]
+async fn a_watchlist_scan_cut_short_can_be_tried_again() {
+    setup("wall", "");
+    let ch = "cutshort";
+    db::insert_job(&db::JobRecord { id: "CUT-SHORT".into(), kind: "vod_autopilot".into(), channel_slug: ch.into(), status: "running".into(), payload: json!({"channel_slug": ch, "url": "https://x/1"}), ..Default::default() }).unwrap();
+    let mut vod = harvester::create_vod(ch, "https://x/1", "", "").unwrap();
+    vod.status = "analyzing".into();
+    db::upsert_vod(&vod).unwrap();
+    db::note_job_scanning("CUT-SHORT", &vod.id);
+    let p = db::get_job("CUT-SHORT").unwrap().payload;
+    assert_eq!((&p["scanning"], &p["url"], &p["vod_id"]), (&json!(vod.id), &json!("https://x/1"), &Value::Null), "a retry still scans");
+    // The next start of the app.
+    db::mark_interrupted_jobs();
+    let v = db::get_vod(&vod.id).unwrap();
+    assert_eq!(v.status, "failed");
+    assert!(v.signals["error"].as_str().unwrap().contains("closed"));
+}
+
+#[tokio::test]
 async fn watchlist_keeps_settings_and_never_duplicates() {
     setup("wall", "");
     let app = app();
@@ -178,6 +223,15 @@ async fn clips_to_go_by_and_a_twitch_name() {
     assert_eq!(wall(&app, ch).await["liked"][0]["title"], "clip 7");
     send(&app, post("/api/wall/like", json!({"channel": ch, "url": "https://x/7", "remove": true}))).await;
     assert_eq!(wall(&app, ch).await["liked"].as_array().unwrap().len(), 7);
+
+    // The same goes for moments they tapped Good on.
+    for n in 0..8 {
+        let start = n as f64 * 100.0;
+        db::save_judgement(&taste::Judgement { vod_id: "V".into(), channel_slug: "goby-taps".into(), start, end: start + 30.0, good: true, text: format!("tap number {n} where she says quite a few words"), ..Default::default() }).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let by = judge::go_by("goby-taps");
+    assert!(by.len() == 6 && by[0].contains("number 7"), "{by:?}");
 }
 
 #[tokio::test]

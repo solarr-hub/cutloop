@@ -44,3 +44,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: shellcheck scripts/*.sh
+      # People paste install.ps1 straight from the web, where a byte order mark at the start breaks it.
+      # Reading the bytes matters: Get-Content would hide the mark.
+      - name: install.ps1 can be pasted
+        shell: pwsh
+        run: |
+          $bytes = [IO.File]::ReadAllBytes("$PWD/scripts/install.ps1")
+          if ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { throw 'install.ps1 starts with a byte order mark. Save it as UTF-8 without one.' }
+          [scriptblock]::Create([Text.Encoding]::UTF8.GetString($bytes)) | Out-Null

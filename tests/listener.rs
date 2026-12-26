@@ -31,6 +31,17 @@ async fn a_missing_listener_is_offered() {
     // Somebody's own server counts, and so does turning it off.
     set(&[("STT_PROVIDER", "auto"), ("STT_BASE_URL", "http://127.0.0.1:9/v1")]);
     assert!(ready().await);
+
+    // 1.8.0 saved this address for everybody, so it only counts while a server answers there.
+    set(&[("STT_BASE_URL", "http://127.0.0.1:8080/v1")]);
+    if std::net::TcpStream::connect("127.0.0.1:8080").is_err()
+        && let Ok(server) = std::net::TcpListener::bind("127.0.0.1:8080")
+    {
+        assert!(ready().await, "a real server on the old address still counts");
+        drop(server);
+        assert!(!ready().await, "nothing is listening there");
+    }
+
     set(&[("STT_PROVIDER", "none")]);
     assert!(!ready().await);
 }

@@ -883,7 +883,8 @@
       method: "POST",
       body: JSON.stringify({ posts_per_day: Number($("asPerDay").value) || 2, jitter_min: 20 }),
     });
-    showToast(`Auto-scheduled across ${(r.scheduled || []).length} connected account(s)!`);
+    const n = (r.scheduled || []).length;
+    showToast(n ? `Auto-scheduled across ${n} connected account(s)!` : "Nothing new to schedule. Your accounts already have this clip, or none are connected.");
     loadSocialTab();
   });
 

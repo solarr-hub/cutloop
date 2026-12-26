@@ -22,7 +22,7 @@ irm https://raw.githubusercontent.com/solarr-hub/cutloop/main/scripts/install.ps
 curl -fsSL https://raw.githubusercontent.com/solarr-hub/cutloop/main/scripts/install.sh | bash
 ```
 
-Then open CutLoop and answer five questions. It checks your PC and installs the rest.
+Then open CutLoop and answer five questions. It checks your PC and installs the rest. On a Mac it does that with [Homebrew](https://brew.sh), so get that first.
 
 <details>
 <summary><b>Proxmox, Linux server, Windows Server, Docker</b></summary>
@@ -123,6 +123,8 @@ cutloop tell "the long ones feel slow"
 cutloop help                everything else
 ```
 
+If a Mac says `command not found`, run this once and open a new terminal: `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile`
+
 ## What stays on your computer
 
 Your videos, notes, numbers and the AI all do. These things go out, and only when you use them:
@@ -137,6 +139,7 @@ Your videos, notes, numbers and the AI all do. These things go out, and only whe
 | | |
 |---|---|
 | **Computer** | Windows 10 or 11, Windows Server 2022 or 2025, a recent macOS (Apple or Intel), or a recent 64-bit Linux |
+| **On a Mac** | [Homebrew](https://brew.sh). Setup uses it to install the video engine and the listener |
 | **Memory** | 16 GB for the AI on your PC. With less than 12 GB, setup suggests an online one instead |
 | **Space** | About 20 GB, more if you keep long streams |
 | **Graphics card** | Not needed. An NVIDIA card with 8 GB or more makes it much faster |

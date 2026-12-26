@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use common::{app, body_json, ffmpeg, ffmpeg_available, get, json_req, send, setup};
 use cutloop::captions::{self, Transcript, Word, transcript_cache_path};
 use cutloop::jobs::JobCtx;
-use cutloop::{db, harvester, learning, vault};
+use cutloop::{calm, db, facecam, harvester, jobs, learning, renderer, vault};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -108,9 +108,21 @@ async fn change_everything_about_a_clip() {
     assert_eq!(d, json!({"zoom": true, "bar": true, "name": "@somebody"}));
     let (_, j) = call("POST", "/api/looks/use", json!({"clip": id, "look": "tape"})).await;
     run(&j).await;
+    // The box on screen is the one that's used, even when another was drawn for this streamer since.
+    facecam::remember(&vod, &facecam::Area { x: 0.6, y: 0.0, w: 0.3, h: 0.4 });
+    let (_, j) = call("POST", &format!("/api/clips/{id}/shape"), json!({"shape": "split_facecam"})).await;
+    let job = db::get_job(j["job_id"].as_str().unwrap()).unwrap();
+    assert_eq!((&job.payload["composition"]["cam"], &job.payload["composition"]["by_hand"]), (&bx, &json!(true)));
+    db::finish_job(&job.id, "done", "", "", &json!({}), "");
+    // What the Studio set on one cut gives way to a new shape for the whole clip.
+    let mut c = db::get_clip(&id).unwrap();
+    c.plan["cuts"][0]["layout_mode"] = json!("split_facecam");
+    c.plan["cuts"][0]["facecam_crop"] = json!({"x": 0, "y": 0, "w": 100, "h": 100});
+    db::upsert_clip(&c).unwrap();
     let (_, j) = call("POST", &format!("/api/clips/{id}/shape"), json!({"shape": "fit"})).await;
     run(&j).await;
     let now = db::get_clip(&id).unwrap();
+    assert_eq!((&now.plan["cuts"][0]["layout_mode"], &now.plan["cuts"][0]["facecam_crop"]), (&Value::Null, &Value::Null));
     assert_eq!((now.version, now.plan["composition"]["mode"].as_str(), now.plan["captions"]["look"].as_str()), (5, Some("fit"), Some("tape")));
     assert_eq!((now.probes["video"]["width"].as_i64(), now.probes["video"]["height"].as_i64()), (Some(1080), Some(1920)));
     assert_eq!(call("POST", &format!("/api/clips/{id}/shape"), json!({"shape": "banana"})).await.0, StatusCode::BAD_REQUEST);
@@ -150,4 +162,26 @@ async fn change_everything_about_a_clip() {
         assert_eq!(t.words.iter().map(|w| w.start).collect::<Vec<_>>(), vec![1003.0]);
     }
     assert_eq!(ASKED.load(Ordering::SeqCst), 5);
+
+    // A filter graph longer than a Windows command still reaches FFmpeg.
+    let out = home.join("short.wav");
+    let graph = format!("{}[0:a]anull[a]", " ".repeat(33_000));
+    let args = ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-t", "0.1", "-i", "anullsrc=r=8000:cl=mono", "-filter_complex", graph.as_str(), "-map", "[a]", out.to_str().unwrap()].map(String::from);
+    renderer::run_ffmpeg(&args, None, 0.1, &JobCtx::detached(), 0.0, 100.0, "Test").await.unwrap();
+    assert!(out.is_file());
+
+    // A game is up: making clips waits, posting doesn't, even when it was asked for later.
+    jobs::start_workers();
+    calm::pretend("osu!");
+    let clip = jobs::enqueue("critique", CH, "", json!({})).await.unwrap();
+    let post = jobs::enqueue("publish_package", CH, "", json!({})).await.unwrap();
+    let state = |id: &str| db::get_job(id).unwrap().status;
+    for _ in 0..50 {
+        if state(&post.id) == "failed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // With no clip to work on it fails, but it had its turn.
+    assert_eq!((state(&post.id).as_str(), state(&clip.id).as_str()), ("failed", "queued"));
 }

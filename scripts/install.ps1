@@ -1,4 +1,4 @@
-﻿# Install CutLoop on Windows, for you only. No admin needed.
+# Install CutLoop on Windows, for you only. No admin needed.
 #   irm https://raw.githubusercontent.com/solarr-hub/cutloop/main/scripts/install.ps1 | iex
 #
 # On Windows Server, from an admin PowerShell. It starts with the computer and sets a password:
@@ -38,17 +38,26 @@ function Install-CutLoop {
     $path = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (($path -split ';') -notcontains $dir) { [Environment]::SetEnvironmentVariable('Path', (@($path, $dir) | Where-Object { $_ }) -join ';', 'User') }
 
+    # Where CutLoop keeps its things. Only a saved CUTLOOP_HOME counts, not one typed in this window.
+    $saved = [Environment]::GetEnvironmentVariable('CUTLOOP_HOME', 'User')
+    if (-not $saved) { $saved = [Environment]::GetEnvironmentVariable('CUTLOOP_HOME', 'Machine') }
+    $data = if ($saved) { $saved } else { Join-Path $env:LOCALAPPDATA 'CutLoop' }
+
     if ($Server) {
         # Letters that are easy to tell apart.
         $abc = 'abcdefghjkmnpqrstuvwxyz23456789'.ToCharArray()
         $raw = New-Object byte[] 16
         (New-Object Security.Cryptography.RNGCryptoServiceProvider).GetBytes($raw)
         $pass = -join ($raw | ForEach-Object { $abc[$_ % $abc.Length] })
-        $envFile = Join-Path $env:LOCALAPPDATA 'CutLoop\.env'
-        $locked = (Test-Path $envFile) -and (Select-String -Path $envFile -Pattern '^CUTLOOP_PASSWORD_HASH=.+' -Quiet)
+        $envFile = Join-Path $data '.env'
+        $hasPassword = { (Test-Path -LiteralPath $envFile) -and (Select-String -LiteralPath $envFile -Pattern '^CUTLOOP_PASSWORD_HASH=.+' -Quiet) }
+        $locked = & $hasPassword
         if (-not $locked) {
-            & $exe set-password $pass | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "I couldn't set a password, so I'm not putting this on your network." }
+            # From the folder the task starts in, so the password lands where the task will look for it.
+            $was = $env:CUTLOOP_HOME
+            Push-Location $dir
+            try { $env:CUTLOOP_HOME = $saved; & $exe set-password $pass | Out-Null } finally { $env:CUTLOOP_HOME = $was; Pop-Location }
+            if ($LASTEXITCODE -ne 0 -or -not (& $hasPassword)) { throw "I couldn't set a password, so I'm not putting this on your network." }
         }
         $act = New-ScheduledTaskAction -Execute $exe -Argument "--server --host 0.0.0.0 --port $Port" -WorkingDirectory $dir
         $who = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U
@@ -59,18 +68,29 @@ function Install-CutLoop {
         Write-Host "`nCutLoop is running, and starts with this computer."
         Write-Host "  Here:     http://127.0.0.1:$Port"
         Write-Host "  Password: $shown"
+        Write-Host "  Data:     $data"
         Write-Host "`nTo open it from other computers on your network, allow the port once:"
         Write-Host "  New-NetFirewallRule -DisplayName CutLoop -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow -Profile Private,Domain"
         return
     }
 
     $shell = New-Object -ComObject WScript.Shell
-    foreach ($place in 'Desktop', 'Programs') {
-        $l = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath($place)) 'CutLoop.lnk'))
-        $l.TargetPath = $exe; $l.WorkingDirectory = $dir; $l.Description = 'CutLoop'; $l.Save()
-    }
+    $links = foreach ($place in 'Desktop', 'Programs') { $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath($place)) 'CutLoop.lnk')) }
+    # Older versions kept everything in the folder they were started from. If that's this folder, or
+    # the one the icon already uses, stay with it.
+    $here = (Get-Location -PSProvider FileSystem).ProviderPath
+    $old = @($here) + @($links | ForEach-Object { $_.WorkingDirectory }) | Where-Object { $_ -and (Test-Path -LiteralPath "$_\data\cutloop.db") } | Select-Object -First 1
+    $start = if ($old) { $old } else { $dir }
+    foreach ($l in $links) { $l.TargetPath = $exe; $l.WorkingDirectory = $start; $l.Description = 'CutLoop'; $l.Save() }
     Write-Host 'Installed. CutLoop is on your desktop.'
-    if (-not $NoLaunch) { Start-Process $exe }
+    if ($old -and -not $saved) {
+        Write-Host "  Your channels and clips are in $old, so the icon keeps using that folder."
+        Write-Host "  To use it from any terminal too: setx CUTLOOP_HOME `"$old`""
+    } else {
+        Write-Host "  It keeps everything in: $data"
+        Write-Host '  To use an older CutLoop folder instead: setx CUTLOOP_HOME "C:\that\folder"'
+    }
+    if (-not $NoLaunch) { Start-Process $exe -WorkingDirectory $start }
 }
 
 Install-CutLoop

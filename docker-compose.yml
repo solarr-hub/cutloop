@@ -12,3 +12,13 @@ services:
       - ./data:/app/data
       - ./exports:/app/exports
       - ./uploads:/app/uploads
+      # Your own caption looks, fonts, music and b-roll, and the programs CutLoop installed.
+      - ./looks:/app/looks
+      - ./fonts:/app/fonts
+      - ./assets_library:/app/assets_library
+      - ./tools:/app/tools
+      # AI models downloaded by Ollama.
+      - ollama:/root/.ollama
+
+volumes:
+  ollama:

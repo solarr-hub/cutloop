@@ -5,6 +5,7 @@
 //! looks at a few of the channels and compares the video with what that channel normally gets.
 
 use crate::harvester::ytdlp_list;
+use crate::vault::{self, VaultNote};
 use crate::{db, library};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -12,6 +13,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 use tokio::sync::Semaphore;
@@ -186,13 +188,44 @@ pub async fn study(topic: &str, search: &str) -> Result<Study, String> {
     let checked: Vec<Channel> = futures_util::future::join_all(looks).await.into_iter().flatten().collect();
     let mut s = sum_up(topic, all, checked, db::now_f64()).ok_or("YouTube showed nothing for that.")?;
     let day = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let front = json!({"kind": "study", "checked": day, "tags": ["study"], "blurb": format!("Read from YouTube on {day}"), "usual_views": s.usual, "videos": s.looked_at});
-    let title = format!("{} on YouTube", topic);
-    match library::write("Studies", &title, &front, &as_note(&s, &day)) {
-        Ok(_) => s.note = format!("Library/Studies/{}.md", library::file_name(&title)),
+    match keep("Studies", &s, &day) {
+        Ok(name) => s.note = format!("Library/Studies/{name}.md"),
         Err(e) => tracing::warn!(error = %e, "couldn't save the study"),
     }
     Ok(s)
+}
+
+fn mark(body: &str) -> String {
+    hex::encode(Sha256::digest(body.replace("\r\n", "\n").trim().as_bytes()))
+}
+
+/// Is this note still just as a study wrote it? Obsidian never sets `changed`, so the words are
+/// checked too. A note from before there was a mark counts as the person's.
+fn untouched(n: &VaultNote) -> bool {
+    n.frontmatter["changed"] != true && n.frontmatter["made"].as_str().is_some_and(|m| m == mark(&n.body))
+}
+
+/// Save the note and return its name. Fresh numbers replace the last study of the same topic, but
+/// never one the person wrote in: then the new one gets the day in its name.
+fn keep(folder: &str, s: &Study, day: &str) -> Result<String, String> {
+    let free = |t: &String| {
+        let p = library::dir().join(folder).join(format!("{}.md", library::file_name(t)));
+        !p.exists() || vault::parse_note(&p).is_some_and(|n| untouched(&n))
+    };
+    // File names are cut at 80 letters, and the day has to fit.
+    let topic: String = s.topic.chars().take(45).collect();
+    let dated = format!("{} on YouTube, {day}", topic.trim());
+    let mut title = format!("{} on YouTube", s.topic);
+    let mut n = 1;
+    while !free(&title) {
+        title = if n == 1 { dated.clone() } else { format!("{dated} ({n})") };
+        n += 1;
+    }
+    let body = as_note(s, day);
+    let made = mark(&format!("# {title}\n\n{}", body.trim()));
+    let front = json!({"kind": "study", "checked": day, "tags": ["study"], "blurb": format!("Read from YouTube on {day}"), "usual_views": s.usual, "videos": s.looked_at, "made": made});
+    library::write(folder, &title, &front, &body)?;
+    Ok(library::file_name(&title))
 }
 
 /// A fast look, for comparing niches with each other.
@@ -266,6 +299,37 @@ mod tests {
         let n = as_note(&s, "2026-12-25");
         assert!(n.contains("2026-12-25") && n.contains("[tiny video x]("), "{n}");
         assert!(sum_up("x", vec![], vec![], 0.0).is_none());
+    }
+
+    #[test]
+    fn a_note_the_person_wrote_in_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A full path stands in for the Studies folder, so the real library isn't touched.
+        let at = tmp.path().to_str().unwrap();
+        let s = sum_up("chess traps", vec![f("a", 5000), f("b", 900)], vec![], 2000.0).unwrap();
+        let file = |name: &str| tmp.path().join(format!("{name}.md"));
+        let read = |name: &str| std::fs::read_to_string(file(name)).unwrap();
+        let first = "chess traps on YouTube";
+        assert_eq!(keep(at, &s, "2026-12-01").unwrap(), first);
+        assert_eq!(keep(at, &s, "2026-12-08").unwrap(), first, "nobody wrote in it, so it's just refreshed");
+        assert!(read(first).contains("2026-12-08") && !read(first).contains("2026-12-01"));
+
+        // Written in with Obsidian, which leaves the top of the note alone.
+        std::fs::write(file(first), read(first) + "\nThey all open on the trap.\n").unwrap();
+        let second = "chess traps on YouTube, 2026-12-15";
+        assert_eq!(keep(at, &s, "2026-12-15").unwrap(), second);
+        assert!(read(first).contains("They all open on the trap."));
+
+        // Saved on the Notes page, which says so at the top.
+        std::fs::write(file(second), read(second).replacen("---\n", "---\nchanged: true\n", 1)).unwrap();
+        assert_eq!(keep(at, &s, "2026-12-15").unwrap(), format!("{second} (2)"));
+
+        // A long topic still leaves room for the day.
+        let long = Study { topic: "a".repeat(80), ..s };
+        let name = keep(at, &long, "2026-12-01").unwrap();
+        std::fs::write(file(&name), "mine").unwrap();
+        assert!(keep(at, &long, "2026-12-08").unwrap().ends_with("2026-12-08"));
+        assert_eq!(read(&name), "mine");
     }
 
     #[test]

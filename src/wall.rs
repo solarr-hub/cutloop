@@ -53,6 +53,8 @@ fn judge_with_fix(vod_id: &str, start: f64, end: f64, good: bool, reasons: &[Str
     reasons.extend(taste::reasons_from_note(note));
     reasons.sort();
     reasons.dedup();
+    // A trim made by hand outlives a later tap on the same moment.
+    let fix = fix.or_else(|| taste::keep_fix(known.as_ref().and_then(|k| k.fix), &reasons));
     let j = Judgement {
         vod_id: vod_id.into(),
         channel_slug: vod.channel_slug.clone(),
@@ -82,15 +84,15 @@ fn vod_card(v: &VodRecord) -> Value {
 }
 
 /// All moments of one stream: current suggestions plus everything already judged.
-fn moments_of(v: &VodRecord, js: &[Judgement], clips: &[db::ClipRecord]) -> Vec<Value> {
+/// `making` are the clips still waiting or rendering, which have no clip row yet.
+fn moments_of(v: &VodRecord, js: &[Judgement], clips: &[db::ClipRecord], making: &[db::JobRecord]) -> Vec<Value> {
     let clip_for = |s: f64, e: f64| {
         clips
             .iter()
-            .find(|c| {
-                let src = &c.plan["source_vod"];
-                src["vod_id"] == json!(v.id) && taste::same_moment((s, e), (src["start"].as_f64().unwrap_or(-9.0), src["end"].as_f64().unwrap_or(-8.0)))
-            })
-            .map(|c| c.id.clone())
+            .map(|c| (&c.id, &c.plan["source_vod"]))
+            .chain(making.iter().map(|j| (&j.clip_id, &j.payload["vod"])))
+            .find(|(_, src)| src["vod_id"] == json!(v.id) && taste::same_moment((s, e), (src["start"].as_f64().unwrap_or(-9.0), src["end"].as_f64().unwrap_or(-8.0))))
+            .map(|(id, _)| id.clone())
     };
     let mine: Vec<&Judgement> = js.iter().filter(|j| j.vod_id == v.id).collect();
     let mut out: Vec<Value> = Vec::new();
@@ -141,8 +143,12 @@ fn taste_view(ch: &str) -> Value {
 fn wall_state(ch: &str) -> Value {
     let vods = db::list_vods(Some(ch));
     let js = db::list_judgements(ch);
+    // Jobs before clips: one that finishes in between is then in at least one of the two.
+    let mut making = db::jobs_with_status("queued");
+    making.extend(db::jobs_with_status("running"));
+    making.retain(|j| j.kind == "import_render");
     let clips = db::list_clips(Some(ch));
-    let moments: Vec<Value> = vods.iter().flat_map(|v| moments_of(v, &js, &clips)).collect();
+    let moments: Vec<Value> = vods.iter().flat_map(|v| moments_of(v, &js, &clips, &making)).collect();
     let prof = vault::load_channel_profile(ch);
     let watch: Vec<Value> = prof["autopilot"]["watch_urls"]
         .as_array()
@@ -374,7 +380,7 @@ async fn api_make(Json(b): Json<MakeReq>) -> Response {
     let (s0, e0) = b.from.unwrap_or((b.start, b.end));
     // Making a clip is the strongest yes there is, and a hand-made trim shows exactly what was off.
     let fix = (s0 - b.start, end - e0);
-    let judged = judge_with_fix(&vod.id, s0, e0, true, &[], "", (fix.0.abs() >= 1.0 || fix.1.abs() >= 1.0).then_some(fix));
+    let judged = judge_with_fix(&vod.id, s0, e0, true, &[], "", Some(fix));
     let title: String = if b.title.trim().is_empty() {
         let (v, s) = (vod.clone(), b.start);
         let said = tokio::task::spawn_blocking(move || crate::titles::best(&crate::titles::of_stream(&v, s, end))).await.ok().flatten();
@@ -524,4 +530,19 @@ pub fn routes() -> Router {
         .route("/api/wall/streams/{id}", delete(api_delete_vod))
         .route("/api/wall/streams/{id}/rescan", post(api_rescan))
         .route("/media/vod/{id}/frame", get(vod_frame))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clip_still_being_made_is_not_offered_again() {
+        let v = VodRecord { id: "V".into(), candidates: json!([{"start": 10.0, "end": 30.0}, {"start": 100.0, "end": 130.0}]), ..Default::default() };
+        let job = |vod: &str| db::JobRecord { clip_id: "C".into(), payload: json!({"vod": {"vod_id": vod, "start": 10.0, "end": 30.0}}), ..Default::default() };
+        let ids = |jobs: &[db::JobRecord]| moments_of(&v, &[], &[], jobs).iter().map(|m| m["clip_id"].clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&[job("V")]), vec![json!("C"), Value::Null]);
+        assert_eq!(ids(&[job("another stream")]), vec![Value::Null, Value::Null]);
+        assert_eq!(ids(&[]), vec![Value::Null, Value::Null], "a failed job brings Make clip back");
+    }
 }

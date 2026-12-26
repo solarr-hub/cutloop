@@ -542,6 +542,16 @@ mod tests {
     }
 
     #[test]
+    fn the_studio_offers_every_style_a_look_uses() {
+        let page = include_str!("../assets/web/index.html");
+        let pick = page.split("id=\"edCapStyle\"").nth(1).and_then(|p| p.split("</select>").next()).unwrap();
+        for (id, _, v) in built_in() {
+            let style = clean(&v, id)["style"].as_str().unwrap().to_string();
+            assert!(pick.contains(&format!("value=\"{style}\"")), "{id} is {style}, and a Studio edit would lose that");
+        }
+    }
+
+    #[test]
     fn a_look_leaves_the_other_caption_settings_alone() {
         let mut caps = json!({"enabled": false, "censor": false, "profanity_extra": ["frick"], "font_size": 50, "glow": 30});
         put_on(&mut caps, &clean(&json!({"font_size": 100}), "x"));

@@ -108,7 +108,7 @@
         <section class="panel"><h2>First videos to make</h2><ol class="ideas" id="ideas"></ol><div class="foot"><button class="btn" id="fresh" type="button">Write me new ones</button><a href="/notes">Read how to make them</a></div></section>
         <div style="display:grid;gap:20px">
           <section class="panel"><h2>Get this computer ready</h2><p class="fine">${esc(S.pc.os)}, ${S.pc.ram_gb} GB of memory, ${esc(S.pc.gpu || "no graphics card found")}, ${S.pc.free_gb} GB free. ${esc(S.pc.can)}</p>
-          ${S.tools.length ? `<div id="tools">${box(must, "must", "What CutLoop needs", must.map((t) => t.name).join(", "), true)}${box(ai, "ai", "AI on this computer", "Free and private. Writes titles and answers your questions.", !S.pc.small && room)}${box(extra, "extra", "Obsidian", "A free app for reading CutLoop's notes. You can read them here too.", false)}</div><button class="btn go" id="get" type="button"></button><div id="prog" aria-live="polite"></div>` : `<p>Everything's already installed.</p>`}
+          ${S.needs_brew ? `<p>First, get <a href="https://brew.sh" target="_blank" rel="noopener">Homebrew</a>. CutLoop uses it on a Mac to install the video engine and the listener. Then come back here and press Download.</p>` : ""}${S.tools.length ? `<div id="tools">${box(must, "must", "What CutLoop needs", must.map((t) => t.name).join(", "), true)}${box(ai, "ai", "AI on this computer", "Free and private. Writes titles and answers your questions.", !S.pc.small && room)}${box(extra, "extra", "Obsidian", "A free app for reading CutLoop's notes. You can read them here too.", false)}</div><button class="btn go" id="get" type="button"></button><div id="prog" aria-live="polite"></div>` : `<p>Everything's already installed.</p>`}
           <a class="btn${S.tools.length ? "" : " go"}" href="/">Go to my clips</a></section>
           <section class="panel"><h2>For your channel page</h2><dl class="facts"><div><dt>About text</dt><dd>${esc(p.bio)}</dd></div><div><dt>Picture idea</dt><dd>${esc(p.picture)}</dd></div><div><dt>Posting days</dt><dd>${esc(p.days.join(", "))}</dd></div><div><dt>Posting on</dt><dd>${esc(p.platform_names.join(", "))}</dd></div></dl><p class="fine">All of this is saved in Notes, under ${esc(p.name)}. You make the accounts yourself, on each app.</p></section>
         </div></div>`;
@@ -231,7 +231,7 @@
       };
       page.onclick = (e) => {
         const b = e.target.closest("button"); if (!b) return;
-        if (b.id === "getcf") { b.hidden = true; install(["cloudflared"], $("cfbox"), () => address().catch(oops)); }
+        if (b.id === "getcf") { b.hidden = true; install(["cloudflared"], $("cfbox"), (ok) => { if (ok) address().catch(oops); else b.hidden = false; }); }
         if (b.id === "login") { const w = window.open("", "_blank"); busy(b, "Asking Cloudflare", async () => { try { const d = await api("/api/domain/login", {}); if (w) w.location = d.link; else toast("Your browser blocked the new tab. Use the link instead."); $("loglink").innerHTML = `Log in on the page that opened, pick your domain and press Authorize. This page notices by itself. <a href="${safe(d.link)}" target="_blank" rel="noopener">Open it again</a>`; poll(); } catch (x) { w?.close(); throw x; } }); }
         if (b.id === "quick") busy(b, "Getting an address", async () => { await api("/api/domain/quick", {}); poll(); await address(); });
         if (b.id === "off") busy(b, "Turning off", async () => { await api("/api/domain/off", {}); await address(); });

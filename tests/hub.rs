@@ -91,6 +91,13 @@ async fn until(app: &axum::Router, what: &str, want: Value) -> Value {
     panic!("{what} never became {want}");
 }
 
+/// People paste this one straight from the web, where a byte order mark at the start breaks it.
+#[test]
+fn the_windows_installer_can_be_pasted() {
+    let text = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.ps1")).unwrap();
+    assert!(text.starts_with(b"# Install CutLoop") && text.is_ascii());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_whole_trip() {
     let bin = std::env::temp_dir().join(format!("cutloop-hub-{}", std::process::id()));
@@ -110,6 +117,12 @@ async fn the_whole_trip() {
     // ---- setup
     let (_, s) = ask(&app, "GET", "/api/start", json!({})).await;
     assert!(s["niches"].as_array().unwrap().len() >= 20 && s["languages"].as_array().unwrap().len() > 5);
+    // Somebody with their own AI isn't offered another one that would replace it.
+    let provider = |p: &str| cutloop::config::save_env_updates(&std::collections::HashMap::from([("EDITOR_PROVIDER".to_string(), p.to_string())])).unwrap();
+    provider("anthropic");
+    let (_, s) = ask(&app, "GET", "/api/start", json!({})).await;
+    assert!(s["tools"].as_array().unwrap().iter().all(|t| t["need"] != "ai"), "{}", s["tools"]);
+    provider("ollama");
     let (st, p) = ask(&app, "POST", "/api/start", json!({"niche": "Cars", "platforms": [], "language": "en", "time": "little", "name": "Loud Garage"})).await;
     assert_eq!(st, StatusCode::OK, "{p}");
     let slug = p["plan"]["slug"].as_str().unwrap().to_string();
@@ -204,6 +217,22 @@ async fn the_whole_trip() {
     let asked = std::fs::read_to_string(bin.join("asked.txt")).unwrap();
     assert_eq!(asked.matches(" create ").count(), 1, "one tunnel, however many tries:\n{asked}");
     assert!(!asked.contains("overwrite"), "never take over an address in use");
+
+    // CutLoop starts again on another port. The old one may be somebody else's by now.
+    cutloop::remote::stop_tunnel();
+    cutloop::remote::set_port(8437);
+    cutloop::domain::tick();
+    assert!(cutloop::remote::is_running(), "it comes back by itself");
+    let conf = std::fs::read_to_string(cutloop::domain::config_file()).unwrap();
+    assert!(conf.contains("http://127.0.0.1:8437") && conf.contains("clips.mine.com") && conf.contains(ID), "{conf}");
+
+    // Stop Tunnel in the Studio is an off switch too, so it doesn't come back.
+    assert_eq!(ask(&app, "POST", "/api/remote/stop", json!({})).await.0, StatusCode::OK);
+    cutloop::domain::tick();
+    let (_, v) = ask(&app, "GET", "/api/domain", json!({})).await;
+    assert_eq!((v["on"].as_bool(), v["stays_on"].as_bool()), (Some(false), Some(false)), "{v}");
+    let (st, d) = ask(&app, "POST", "/api/domain", json!({"host": "clips.mine.com"})).await;
+    assert_eq!(st, StatusCode::OK, "{d}");
 
     let (_, v) = ask(&app, "POST", "/api/domain/off", json!({})).await;
     assert_eq!((v["on"].as_bool(), v["stays_on"].as_bool()), (Some(false), Some(false)));

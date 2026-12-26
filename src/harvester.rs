@@ -246,11 +246,14 @@ pub fn replays(s: &Signals, opts: WindowOpts) -> Vec<Replay> {
     let bump = |i: usize| i > 0 && over[i] > 0.05 && parts[i].2 >= parts[i - 1].2 && parts.get(i + 1).is_none_or(|p| parts[i].2 > p.2);
     let top = (0..parts.len()).filter(|i| bump(*i)).map(|i| over[i]).fold(0.0, f64::max);
     let lively = liveliness(&s.loudness_db);
+    // The shortest can be set above the longest, and then the shortest wins.
+    let least = opts.min_len.min(s.duration);
+    let most = opts.max_len.clamp(1.0, 45.0f64.max(opts.min_len)).max(least);
     let mut out: Vec<Replay> = (0..parts.len())
         .filter(|i| bump(*i) && over[*i] >= 0.15 * top)
         .map(|i| {
             let (a, b, _) = parts[i];
-            let len = ((b - a) as f64).clamp(opts.min_len.min(s.duration), opts.max_len.clamp(1.0, 45.0f64.max(opts.min_len))).round() as usize;
+            let len = ((b - a) as f64).clamp(least, most).round() as usize;
             let len = len.clamp(1, n);
             // Never further out than a clip shorter than the asked-for length needs.
             let last = b.saturating_sub(len).max(a).min(n - len);
@@ -421,10 +424,10 @@ pub fn reasons_for(s: &Signals, back: &[Replay], start: f64, end: f64) -> Vec<St
     r
 }
 
-/// The AI put this in the top third of what it read.
+/// The AI put this in the top third of what it read. The same mark for nearly everything says nothing.
 fn ai_liked(s: &Signals, start: f64, end: f64) -> bool {
     let Some(m) = mark_of(s, start, end) else { return false };
-    s.marks.len() >= 6 && s.marks.iter().filter(|o| o.mark > m).count() * 3 < s.marks.len()
+    s.marks.len() >= 6 && s.marks.iter().filter(|o| o.mark >= m).count() * 3 <= s.marks.len()
 }
 
 fn mark_of(s: &Signals, start: f64, end: f64) -> Option<f64> {
@@ -540,12 +543,14 @@ pub fn build_candidates_with(s: &Signals, words: &[Word], opts: WindowOpts, tast
             kept.push((r.best.0, r.best.1.min(s.duration), max_score * (0.3 + 0.7 * r.how), r.best.0 + 0.6 * (r.best.1 - r.best.0)));
         }
         let best = s.crowd.iter().map(|m| m.strength()).fold(0.0, f64::max);
+        // Viewers chose these lengths, so only a learned one changes them much.
+        let (least, most) = if taste.target_len.is_some() { (min_len, max_len) } else { (opts.min_len.min(15.0), opts.max_len) };
         for m in &s.crowd {
             let (a, b) = (m.start.max(0.0), m.end.min(s.duration));
             // A long clip keeps its end: that's where the thing happens, and people press the button after.
-            let a = a.max(b - opts.max_len);
+            let a = a.max(b - most);
             // A very short one gets a little room, mostly before it, so it makes sense.
-            let short = (opts.min_len.min(15.0) - (b - a)).max(0.0);
+            let short = (least - (b - a)).max(0.0);
             let (a, b) = ((a - 0.65 * short).max(0.0), (b + 0.35 * short).min(s.duration));
             if b - a >= 4.0 {
                 kept.push((a, b, max_score * (0.3 + 0.7 * m.strength() / best), a + 0.6 * (b - a)));
@@ -818,6 +823,19 @@ pub async fn ytdlp_chat(url: &str, dir: &Path) -> Vec<crate::chat::ChatMessage> 
     }
 }
 
+/// Does this yt-dlp metadata say the stream is still going, hasn't started, or only just ended?
+pub fn still_live(info: &Value) -> bool {
+    info["is_live"] == json!(true) || matches!(info["live_status"].as_str(), Some("is_live" | "is_upcoming" | "post_live"))
+}
+
+/// An unnamed clip carries the stream's own title, and nobody called the moment that.
+fn drop_stream_title(found: &mut [crate::crowd::Moment], titles: &[&str]) {
+    let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
+    for m in found.iter_mut().filter(|m| titles.iter().any(|t| same(t, &m.title))) {
+        m.title.clear();
+    }
+}
+
 /// Does this yt-dlp metadata say a chat replay exists?
 pub fn has_chat_replay(info: &Value) -> bool {
     info["subtitles"]["live_chat"].is_array()
@@ -854,9 +872,10 @@ pub async fn job_harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String>
 async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
     let vod_id = payload["vod_id"].as_str().ok_or("vod_id missing")?;
     let mut vod = db::get_vod(vod_id).ok_or("VOD not found")?;
+    let min_len = payload["min_sec"].as_f64().unwrap_or(30.0);
     let opts = WindowOpts {
-        min_len: payload["min_sec"].as_f64().unwrap_or(30.0),
-        max_len: payload["max_sec"].as_f64().unwrap_or(90.0),
+        min_len,
+        max_len: payload["max_sec"].as_f64().unwrap_or(90.0).max(min_len),
         top_k: payload["top_k"].as_u64().unwrap_or(8).clamp(1, 60) as usize,
     };
     let use_transcript = payload["use_transcript"].as_bool().unwrap_or(true);
@@ -883,6 +902,10 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
         crate::installer::ready_for_link(ctx, &vod.source_url).await;
         ctx.progress(2.0, "Reading about the stream...");
         info = ytdlp_info(&vod.source_url).await?;
+        // Downloading it now would run until the stream ends.
+        if still_live(&info) {
+            return Err("This stream isn't over yet. Try again when it is.".into());
+        }
         heatmap = parse_heatmap(&info);
         chat_replay = has_chat_replay(&info);
         creator = json!(["uploader", "channel"].iter().find_map(|k| info[*k].as_str()).unwrap_or("").chars().take(60).collect::<String>());
@@ -937,7 +960,8 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
         let made = info["release_timestamp"].as_f64().or(info["timestamp"].as_f64()).map(|t| t + dur).or_else(|| std::fs::metadata(&src).and_then(|m| m.modified()).ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64()));
         let c2 = ctx.clone();
         match crate::crowd::moments(&who, live_from, made.unwrap_or(0.0), dur, &src, tmp.path(), move |f, m| c2.progress(66.0 + 9.0 * f, m)).await {
-            Ok(m) => {
+            Ok(mut m) => {
+                drop_stream_title(&mut m, &[info["title"].as_str().unwrap_or(""), &vod.title]);
                 clips_note = json!({"from": who, "moments": m.len(), "clips": m.iter().map(|x| x.clips).sum::<u64>()});
                 sig.crowd = m;
             }
@@ -1047,6 +1071,11 @@ pub fn delete_vod(vod_id: &str) -> Result<(), String> {
         std::fs::remove_file(&media).map_err(|e| format!("Could not delete the video file: {e}"))?;
     }
     let _ = std::fs::remove_file(scan_path(&vod));
+    // What's left of a download that never finished.
+    let own = format!("{}.", vod.id);
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&own)) {
+        let _ = std::fs::remove_file(e.path());
+    }
     // What was heard, and any half-finished listening.
     let heard = media.file_name().map(|n| format!(".{}.", n.to_string_lossy())).unwrap_or_default();
     if media.parent() == Some(dir.as_path()) && heard.len() > 2 {
@@ -1161,6 +1190,8 @@ pub async fn job_vod_autopilot(ctx: &JobCtx, payload: &Value) -> Result<Value, S
         ctx.progress(3.0, "Step 1/3: Finding latest VOD...");
         let resolved_url = resolve_latest_vod_url(&source_url).await?;
         let vod = create_vod(&channel_slug, &resolved_url, "", "")?;
+        // So a restart halfway through marks this stream as failed instead of forgetting it.
+        db::note_job_scanning(&ctx.id, &vod.id);
         let harvest_payload = json!({
             "vod_id": vod.id,
             "min_sec": min_sec,
@@ -1286,6 +1317,10 @@ mod tests {
         assert!(c[1..3].iter().all(|c| c.reasons == vec!["Viewers replayed this part"]), "{c:?}");
         assert!(c[3..].iter().all(|c| c.reasons[0].starts_with("My guess") && c.score <= 45.0), "{c:?}");
         assert!(replays(&Signals::new(300.0), opts).is_empty());
+        // The shortest set above the longest must not bring the app down.
+        let odd = WindowOpts { min_len: 120.0, max_len: 90.0, top_k: 10 };
+        assert!(replays(&s, odd).iter().all(|r| r.best.1 - r.best.0 == 120.0));
+        assert!(!build_candidates(&s, &[], odd).0.is_empty());
     }
 
     #[test]
@@ -1450,5 +1485,45 @@ mod tests {
         // Saved scans from before this existed still open.
         let old: Signals = serde_json::from_value(json!({"duration": 1.0, "loudness_db": [0.0], "heatmap": [0.0], "hooks": [0.0], "scenes": [0.0]})).unwrap();
         assert!(old.crowd.is_empty());
+    }
+
+    #[test]
+    fn viewer_clips_without_views_and_with_a_learned_length() {
+        let mut s = Signals::new(3600.0);
+        s.loudness_db = vec![-32.0; 3600];
+        let m = |start: f64, title: &str| crate::crowd::Moment { start, end: start + 30.0, views: 0, clips: 1, title: title.into() };
+        s.crowd = vec![m(900.0, "Minecraft Day 3 "), m(3000.0, "he fell off")];
+        drop_stream_title(&mut s.crowd, &["", "minecraft day 3"]);
+        let o = WindowOpts { min_len: 15.0, max_len: 60.0, top_k: 5 };
+        let first = |t: &TasteModel| build_candidates_with(&s, &[], o, t, &[]).0.into_iter().find(|c| (c.end - 930.0).abs() < 8.0).expect("still offered");
+        let (c, curve) = build_candidates(&s, &[], o);
+        assert!(c[..2].iter().all(|c| c.score == 100.0 && c.reasons[0] == "A viewer clipped this"), "nobody watched them yet, but they still lead: {c:?}");
+        assert!(curve.iter().all(|x| x.is_finite()));
+        assert_eq!(c.iter().flat_map(|c| &c.reasons).filter(|r| r.contains("called it")).collect::<Vec<_>>(), ["They called it \u{201c}he fell off\u{201d}"], "the stream's title is nobody's name for it");
+
+        let plain = first(&TasteModel::default()).duration;
+        let short = first(&TasteModel { bad: 1, target_len: Some(20.0), ..Default::default() }).duration;
+        let long = first(&TasteModel { bad: 1, target_len: Some(50.0), ..Default::default() }).duration;
+        assert!(short < plain - 3.0 && long > plain + 5.0, "{short} {plain} {long}");
+    }
+
+    #[test]
+    fn only_top_marks_count_as_liked() {
+        let mark = |i: usize, mark: f64| crate::judge::Mark { start: i as f64 * 100.0, end: i as f64 * 100.0 + 30.0, mark };
+        let mut s = Signals::new(2400.0);
+        s.marks = (0..24).map(|i| mark(i, if i < 2 { 8.0 } else { 1.0 })).collect();
+        assert!(ai_liked(&s, 100.0, 130.0) && !ai_liked(&s, 500.0, 530.0));
+        s.marks = (0..24).map(|i| mark(i, 0.0)).collect();
+        assert!(!ai_liked(&s, 100.0, 130.0), "the same mark for everything");
+    }
+
+    #[test]
+    fn a_stream_that_is_still_on_waits() {
+        for v in [json!({"is_live": true}), json!({"live_status": "is_live"}), json!({"live_status": "is_upcoming"}), json!({"live_status": "post_live"})] {
+            assert!(still_live(&v), "{v}");
+        }
+        for v in [json!({"is_live": false, "live_status": "was_live"}), json!({"live_status": "not_live"}), Value::Null] {
+            assert!(!still_live(&v), "{v}");
+        }
     }
 }

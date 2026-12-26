@@ -18,7 +18,10 @@
   const failed = new Map();           // job id -> message, until dismissed
 
   let toastT;
-  function toast(msg, ms = 4200) { $("toast").textContent = msg; $("toast").hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { $("toast").hidden = true; }, ms); }
+  // An open dialog covers the rest of the page, so a message has to be inside it to be seen.
+  const toastHome = () => { const at = [...document.querySelectorAll("dialog[open]")].at(-1) || document.body; if ($("toast").parentNode !== at) at.append($("toast")); };
+  document.addEventListener("close", toastHome, true);
+  function toast(msg, ms = 4200) { toastHome(); $("toast").textContent = msg; $("toast").hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { $("toast").hidden = true; }, ms); }
 
   async function api(path, body, method) {
     const r = await fetch(path, { method: method || (body ? "POST" : "GET"), credentials: "same-origin", headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
@@ -103,8 +106,10 @@
     const from = [v.viewer_clips && (v.viewer_clips === 1 ? "a clip a viewer made" : `${v.viewer_clips} clips viewers made`), v.has_replay && "most-replayed parts", v.has_chat && "chat", v.has_words && "what was said", "how lively it got"].filter(Boolean);
     $("heroTitle").textContent = v.title || "Untitled stream";
     $("heroMeta").textContent = `${time(v.duration)} long. Picked from ${from.length > 1 ? `${from.slice(0, -1).join(", ")} and ${from.at(-1)}` : from[0]}.${v.words_failed ? " Listening to the words failed this time, so try Scan again." : ""}`;
+    if (v.viewer_clips_failed) $("heroMeta").textContent += " Checking for clips viewers made failed this time, so try Scan again.";
     const guess = !v.viewer_clips && !v.has_replay && !v.has_chat;
-    if (guess) $("heroMeta").textContent += " Nobody clipped or replayed this one yet, so these are guesses. Tap Good or Bad on a few so it learns what you like.";
+    // Zero means it looked and found none. Empty means it never got to look.
+    if (guess) $("heroMeta").textContent += ` ${v.viewer_clips === 0 ? "Nobody clipped or replayed this one yet" : "There was nothing from viewers to go on"}, so these are guesses. Tap Good or Bad on a few so it learns what you like.`;
     const twitch = /twitch\.tv\//i.test(v.url || "");
     $("twAsk").hidden = twitch || !$("twForm").hidden;
     $("twAsk").textContent = W.twitch ? `Twitch: ${W.twitch}` : "Was this on Twitch?";
@@ -122,14 +127,14 @@
     const step = [60, 120, 300, 600, 900, 1800, 3600, 7200, 14400].find((q) => x(q) >= 74) || 28800;
     for (let t = 0; t < v.duration - step * 0.3; t += step) s += `<text class="axis" x="${x(t) + (t ? 0 : 1)}" y="${h - 4}" text-anchor="${t ? "middle" : "start"}">${time(t)}</text>`;
     // Pins never overlap: weaker picks simply stay unpinned.
-    const placed = [];
+    const placed = [], fresh = pool("new");  // numbered like the cards below
     const all = W.moments.filter((m) => m.vod_id === v.id && m.state !== "bad").sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
-    all.forEach((m, i) => {
+    all.forEach((m) => {
       const px = Math.max(15, Math.min(w - 15, x(m.peak)));
       if (placed.some((p) => Math.abs(p - px) < 32)) return;
       placed.push(px);
       const ci = Math.min(c.length - 1, Math.floor((m.peak / (v.duration || 1)) * c.length));
-      s += `<g class="pin ${m.state}" data-k="${esc(key(m))}" role="button" tabindex="0" aria-label="Clip at ${time(m.start)}"><line x1="${px}" x2="${px}" y1="24" y2="${y(c[ci] || 0)}"/><rect x="${px - 14}" y="2" width="28" height="23" rx="3"/><text x="${px}" y="19">${m.state === "good" ? "✓" : i + 1}</text></g>`;
+      s += `<g class="pin ${m.state}" data-k="${esc(key(m))}" role="button" tabindex="0" aria-label="Clip at ${time(m.start)}"><line x1="${px}" x2="${px}" y1="24" y2="${y(c[ci] || 0)}"/><rect x="${px - 14}" y="2" width="28" height="23" rx="3"/><text x="${px}" y="19">${m.state === "good" ? "✓" : fresh.indexOf(m) + 1 || ""}</text></g>`;
     });
     svg.innerHTML = `${s}<line class="hair" id="hair" y1="26" y2="${base}" visibility="hidden"/>`;
   }
@@ -190,13 +195,17 @@
     return `<article class="card clip" data-clip="${esc(c.id)}"><div class="shot">${c.ready ? `<video controls playsinline preload="none" poster="${esc(c.thumb)}" src="${esc(c.url)}"></video>` : ""}</div><div class="body"><h3>${esc(c.title)}</h3>${act}</div></article>`;
   }
 
+  let stale = false;                  // a redraw was skipped, so catch up when the clip ends
+  $("wall").addEventListener("ended", (e) => { if (!stale || tab !== "clips" || document.fullscreenElement) return; if (document.activeElement === e.target) e.target.blur(); drawWall(); }, true);
   function drawWall() {
     $("wall").hidden = tab === "posts";
     if (tab === "posts") { stopHover(); $("wall").innerHTML = ""; $("empty").hidden = true; return; }
     // Don't rebuild under someone who is typing or watching.
     const el = document.activeElement;
+    stale = true;
     if (el && $("wall").contains(el) && el.matches("input,video")) return;
     if (tab === "clips" && [...$("wall").querySelectorAll("video")].some((v) => !v.paused)) return;
+    stale = false;
     stopHover();
     const list = tab === "clips" ? W.clips : pool(tab);
     $("wall").innerHTML = list.map(tab === "clips" ? clipCard : card).join("");
@@ -287,7 +296,7 @@
 
   async function make(m, s, e, layout) {
     const d = await api("/api/wall/make", { vod_id: m.vod_id, start: s, end: e, from: [m.start, m.end], layout });
-    if (m.state === "new") taught++;
+    if (m.state === "new" && !m.found) taught++;  // a search result isn't a pick, so nothing was learned
     m.state = "good"; m.clip_id = d.clip_id;
     live.set(d.job_id, { id: d.job_id, kind: "import_render", clip_id: d.clip_id, status: "queued", pct: 0, text: "" });
     toast("Making it. It'll show up under Finished."); soon();
@@ -297,6 +306,8 @@
     const id = c.dataset.clip;
     if (b.dataset.say) { const i = c.querySelector("input"); i.value = i.value ? `${i.value}, ${b.dataset.say}` : b.dataset.say; fixing.set(id, i.value); return; }
     const say = (verdict, critique = "") => api(`/api/clips/${encodeURIComponent(id)}/critique`, { verdict, critique });
+    // The wall isn't redrawn while a clip plays, so stop them all or nothing would seem to happen.
+    if (["fix", "nofix", "sendfix", "perfect", "trash"].includes(b.dataset.do)) for (const v of $("wall").querySelectorAll("video")) v.pause();
     switch (b.dataset.do) {
       case "fix": fixing.set(id, ""); draw(); c = document.querySelector(`.card[data-clip="${CSS.escape(id)}"] input`); c?.focus(); return;
       case "nofix": fixing.delete(id); return draw();
@@ -318,6 +329,7 @@
     const dur = W.vods.find((v) => v.id === m.vod_id)?.duration || m.end + 30, lo = Math.max(0, m.start - 30), hi = Math.min(dur, m.end + 30);
     for (const r of [$("tA"), $("tB")]) { r.min = lo; r.max = hi; }
     $("pTitle").textContent = `Clip at ${time(m.start)}`; $("pText").textContent = m.text ? `“${m.text}”` : ""; $("pWhy").innerHTML = why(m);
+    D.querySelector(".rate").hidden = !!m.found;  // only suggestions can be rated
     const src = `/media/vod/${encodeURIComponent(m.vod_id)}`;
     if (V.dataset.src !== src) { V.dataset.src = src; V.src = `${src}#t=${a}`; } else V.currentTime = a;
     reasonsBox(); trimmed(); if (!D.open) D.showModal();
@@ -338,7 +350,14 @@
     const r = e.target.closest("[data-reason]")?.dataset.reason;
     if (r) { pask.note = $("pReasons").querySelector("input").value; pask.reasons = pask.reasons.includes(r) ? pask.reasons.filter((x) => x !== r) : [...pask.reasons, r]; e.target.setAttribute("aria-pressed", pask.reasons.includes(r)); return; }
     const act = e.target.closest("[data-do]")?.dataset.do;
-    if (act === "undo") { await judge(cur, "clear"); asking.delete(key(cur)); pask = null; reasonsBox(); draw(); }
+    if (act === "undo") {
+      const k = key(cur);
+      await judge(cur, "clear");
+      asking.delete(k);
+      // The player may have been closed or moved on while waiting.
+      if (cur && key(cur) === k) { pask = null; reasonsBox(); }
+      draw();
+    }
     if (act === "done") return pdone();
   }));
   const pdone = async () => { if (await finishAsk(key(cur), $("pReasons").querySelector("input").value)) next(1); };
@@ -346,14 +365,19 @@
   D.addEventListener("close", () => { V.pause(); if (cur) draw(); cur = null; });
   $("pClose").addEventListener("click", close);
   function next(dir) {
+    if (!cur) return;
     if (cur.found) return close();
     const list = W.moments.filter((m) => (!stream || m.vod_id === stream) && (m === cur || m.state === (tab === "clips" ? "new" : tab))).sort((x, y) => (y.score ?? 0) - (x.score ?? 0) || x.start - y.start);
     const i = list.indexOf(cur), n = list[i + dir] || (dir > 0 && cur.state !== tab ? list.find((m) => m !== cur) : null);
     if (n) open(n); else { close(); toast("That's all of them."); }
   }
-  const pBad = guard(async () => { if (pask) return; await judge(cur, "bad"); pask = { reasons: [], note: "" }; asking.set(key(cur), pask); reasonsBox(); $("pReasons").scrollIntoView({ block: "nearest" }); });
-  const pGood = guard(async () => { asking.delete(key(cur)); await judge(cur, "good"); next(1); });
-  const pMake = guard(async () => { asking.delete(key(cur)); await make(cur, a, b, document.querySelector("[name=layout]:checked").value); next(1); });
+  // One press at a time, so a double click can't make two clips. The player may be closed or moved on while it's sending.
+  // It stays locked a moment longer, or the second click of a quick double click would land on the next clip.
+  let sending = false;
+  const once = (fn) => guard(async () => { if (sending || !cur) return; sending = true; try { await fn(cur); } finally { setTimeout(() => { sending = false; }, 350); } });
+  const pBad = once(async (m) => { if (pask || m.found) return; await judge(m, "bad"); const box = { reasons: [], note: "" }; asking.set(key(m), box); if (cur !== m) return draw(); pask = box; reasonsBox(); $("pReasons").scrollIntoView({ block: "nearest" }); });
+  const pGood = once(async (m) => { if (m.found) return; asking.delete(key(m)); await judge(m, "good"); if (cur === m) next(1); else draw(); });
+  const pMake = once(async (m) => { asking.delete(key(m)); await make(m, a, b, document.querySelector("[name=layout]:checked").value); if (cur === m) next(1); });
   $("pBad").addEventListener("click", pBad); $("pGood").addEventListener("click", pGood); $("pMake").addEventListener("click", pMake);
   const playIcon = () => $("pPlay").classList.toggle("paused", V.paused);
   $("pPlay").addEventListener("click", () => (V.paused ? V.play().catch(() => {}) : V.pause()));
@@ -375,7 +399,7 @@
   document.addEventListener("keydown", (e) => {
     if (!D.open || e.ctrlKey || e.metaKey || e.altKey || e.target.matches("input")) return;
     const f = { g: pGood, b: pBad, m: pMake, ArrowRight: () => next(1), ArrowLeft: () => next(-1), " ": () => $("pPlay").click() }[e.key.length === 1 ? e.key.toLowerCase() : e.key];
-    if (f) { e.preventDefault(); f(); }
+    if (f) { e.preventDefault(); if (!e.repeat) f(); }
   });
   $("pReasons").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.matches("input")) { e.preventDefault(); guard(pdone)(); } });
 

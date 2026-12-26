@@ -14,6 +14,10 @@ data/
 exports/
 projects/
 uploads/
+/looks/
+/fonts/
+/assets_library/
+/tools/
 tmp/
 *.db
 *.db-wal

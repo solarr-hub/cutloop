@@ -764,15 +764,23 @@ async fn transcribe_whisper_cpp(wav: &Path) -> Result<Transcript, String> {
     Ok(parse_whisper_cpp_json(&v))
 }
 
+/// Up to 1.8.0, saving the settings page also saved this address, server or not.
+const OLD_STT_URL: &str = "http://127.0.0.1:8080/v1";
+
 /// Is there something to listen with: the installed listener, or a server somebody set up?
 pub fn stt_configured() -> bool {
     let s = load_settings();
     let server = !s.stt_base_url.is_empty();
+    // The old address only counts if something answers there.
+    let answers = || {
+        s.stt_base_url.trim_end_matches('/') != OLD_STT_URL
+            || std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], 8080)), Duration::from_millis(200)).is_ok()
+    };
     match s.stt_provider.as_str() {
         "none" | "off" | "disabled" => false,
         "whisper_cpp" => crate::installer::whisper_ready(),
         "openai" => server,
-        _ => server || crate::installer::whisper_ready(),
+        _ => crate::installer::whisper_ready() || (server && answers()),
     }
 }
 

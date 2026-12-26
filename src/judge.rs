@@ -182,10 +182,10 @@ pub async fn job_like(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
 }
 
 /// What to go by on this channel: clips they pointed at, then moments they tapped Good on, then
-/// what viewers clipped most on its other streams.
+/// what viewers clipped most on its other streams. The newest come first.
 pub fn go_by(ch: &str) -> Vec<String> {
     let mut out: Vec<String> = liked(ch).into_iter().rev().map(|l| l.text).collect();
-    out.extend(crate::db::list_judgements(ch).into_iter().filter(|j| j.good).map(|j| j.text));
+    out.extend(crate::db::list_judgements(ch).into_iter().rev().filter(|j| j.good).map(|j| j.text));
     let mut seen: Vec<(f64, String)> = crate::db::list_vods(Some(ch))
         .iter()
         .flat_map(|v| v.candidates.as_array().cloned().unwrap_or_default())

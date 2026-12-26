@@ -3,6 +3,7 @@
 use crate::db::{self, WatchState};
 use crate::{harvester, jobs, vault};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -15,7 +16,35 @@ const MAX_NEW_PER_CHECK: usize = 3;
 /// The first check of a creator takes only their newest stream, not their whole back catalogue.
 pub fn pick_new(listed: &[(String, String)], seen: &[String], first_check: bool) -> Vec<(String, String)> {
     let limit = if first_check { 1 } else { MAX_NEW_PER_CHECK };
-    listed.iter().filter(|(u, _)| !seen.contains(u)).take(limit).cloned().collect()
+    let seen: HashSet<String> = seen.iter().map(|u| video_key(u)).collect();
+    listed.iter().filter(|(u, _)| !seen.contains(&video_key(u))).take(limit).cloned().collect()
+}
+
+/// What links to the same video have in common: YouTube's id, Twitch's number, or else the address.
+fn video_key(url: &str) -> String {
+    let rest = url.trim().split_once("://").map_or(url.trim(), |x| x.1);
+    let rest = rest.split('#').next().unwrap_or("");
+    let (page, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (host, path) = page.split_once('/').unwrap_or((page, ""));
+    let host = host.to_ascii_lowercase();
+    let site = host.strip_prefix("www.").or_else(|| host.strip_prefix("m.")).unwrap_or(&host);
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let id = match (site, parts.as_slice()) {
+        ("youtu.be", [id, ..]) | ("youtube.com", ["live" | "shorts" | "embed", id, ..]) | ("twitch.tv", ["videos", id, ..]) => Some(*id),
+        ("youtube.com", ["watch"]) => query.split('&').find_map(|q| q.strip_prefix("v=")),
+        _ => None,
+    };
+    match id {
+        Some(id) => format!("{}:{id}", if site == "twitch.tv" { "twitch" } else { "youtube" }),
+        // On other sites the part after the question mark may be all that tells two videos apart.
+        None => format!("{site}/{}?{query}", parts.join("/")),
+    }
+}
+
+/// Is this stream still going? When that can't be found out, the scan itself says what's wrong.
+async fn on_air(url: &str) -> bool {
+    let info = tokio::time::timeout(std::time::Duration::from_secs(120), harvester::ytdlp_info(url)).await;
+    matches!(info, Ok(Ok(i)) if harvester::still_live(&i))
 }
 
 pub fn is_due(state: Option<&WatchState>, every_hours: f64, now: f64) -> bool {
@@ -77,7 +106,11 @@ async fn queue_new(channel: &str, url: &str, cfg: &Value, seen: &mut Vec<String>
     // Anything pasted in by hand counts as seen too.
     let have: Vec<String> = db::list_vods(Some(channel)).into_iter().map(|v| v.source_url).collect();
     let known: Vec<String> = seen.iter().cloned().chain(have).collect();
-    let new = pick_new(&listed, &known, first);
+    // A stream that's still on isn't marked as seen, so a later check takes it once it's over.
+    let (mut new, mut live) = (Vec::new(), Vec::new());
+    for v in pick_new(&listed, &known, first) {
+        if on_air(&v.0).await { live.push(v.0) } else { new.push(v) }
+    }
     for (u, _) in &new {
         let payload = json!({
             "channel_slug": channel, "url": u, "auto_clip": cfg["auto_clip"].as_bool().unwrap_or(true), "auto_upload": cfg["auto_upload"].as_bool().unwrap_or(false),
@@ -88,7 +121,7 @@ async fn queue_new(channel: &str, url: &str, cfg: &Value, seen: &mut Vec<String>
     }
     if first {
         for (u, _) in &listed {
-            if !seen.contains(u) {
+            if !seen.contains(u) && !live.contains(u) {
                 seen.push(u.clone());
             }
         }
@@ -96,6 +129,7 @@ async fn queue_new(channel: &str, url: &str, cfg: &Value, seen: &mut Vec<String>
     let extra = seen.len().saturating_sub(300);
     seen.drain(..extra);
     Ok(match new.len() {
+        0 if !live.is_empty() => "Live right now. I'll get the stream when it's over".into(),
         0 => "No new streams".into(),
         1 => format!("Found a new stream{}", if new[0].1.is_empty() { String::new() } else { format!(": {}", new[0].1) }),
         n => format!("Found {n} new streams"),
@@ -115,6 +149,21 @@ mod tests {
         assert_eq!(pick_new(&l(&["c", "b", "a"]), &[], true), l(&["c"]));
         assert_eq!(pick_new(&l(&["e", "d", "c"]), &["c".into()], false), l(&["e", "d"]));
         assert!(pick_new(&l(&["c"]), &["c".into()], false).is_empty());
+    }
+
+    #[test]
+    fn a_pasted_stream_is_known_in_any_link_form() {
+        let yt = l(&["https://www.youtube.com/watch?v=Ab_c-1"]);
+        for pasted in ["https://youtu.be/Ab_c-1?si=xyz", "https://youtube.com/live/Ab_c-1?feature=share", "https://m.youtube.com/watch?app=desktop&v=Ab_c-1&t=9s", "http://WWW.youtube.com/shorts/Ab_c-1/"] {
+            assert!(pick_new(&yt, &[pasted.into()], false).is_empty(), "{pasted}");
+        }
+        let tw = l(&["https://www.twitch.tv/videos/123"]);
+        assert!(pick_new(&tw, &["https://twitch.tv/videos/123?filter=archives&sort=time".into()], false).is_empty());
+        // Close, but not the same.
+        assert_eq!(pick_new(&yt, &["https://youtu.be/ab_c-1".into(), "https://www.youtube.com/@name/live".into()], false), yt);
+        assert_eq!(pick_new(&tw, &["https://www.twitch.tv/videos/1234".into()], false), tw);
+        let other = l(&["https://a.com/show?id=2"]);
+        assert_eq!(pick_new(&other, &["https://a.com/show?id=1".into()], false), other);
     }
 
     #[test]

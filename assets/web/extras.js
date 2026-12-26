@@ -222,7 +222,12 @@
     $("calm").hidden = !c.waiting;
     if (c.waiting) $("calm").innerHTML = `<span><b>${c.game && c.game !== "a game" ? `${esc(c.game)} is open` : "You're in a game"}</b>, so I'm waiting until you're done.</span><button class="btn" type="button" id="calmGo">Work anyway for an hour</button>`;
   }
-  document.addEventListener("wall", () => { if (state().calm) drawCalm(state().calm); });
+  let channel = "";                   // the one the search results belong to
+  document.addEventListener("wall", () => {
+    if (state().calm) drawCalm(state().calm);
+    if (channel && channel !== state().channel) { clearTimeout(seekT); asked++; hits = []; $("seekFor").value = ""; $("found").innerHTML = ""; $("found").hidden = $("seekOff").hidden = true; }
+    channel = state().channel;
+  });
   $("calm").addEventListener("click", guard(async (e) => { if (e.target.id === "calmGo") { drawCalm(await api("/api/calm", { anyway: true })); $("calm").hidden = true; } }));
   $("calmOn").addEventListener("change", guard(async () => { drawCalm(await api("/api/calm", { on: $("calmOn").checked })); toast($("calmOn").checked ? "I'll wait while you play." : "I'll keep working while you play."); }));
 

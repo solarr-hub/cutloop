@@ -39,22 +39,23 @@ impl Edits {
         e
     }
 
+    /// What each word should say, in the same order. A hidden word is empty.
+    /// This needs every word at once: a fix belongs to the nearest one, not to all that are close.
+    fn texts(&self, words: &[Word]) -> Vec<String> {
+        let mut out: Vec<String> = words.iter().map(|w| self.spell.get(&normalize_token(&w.text)).map_or_else(|| w.text.clone(), |s| keep_ending(&w.text, s))).collect();
+        for f in &self.fix {
+            let off = |i: usize| (words[i].start - f.at).abs();
+            // Listening again can move a word by a hair.
+            if let Some(i) = (0..words.len()).filter(|i| off(*i) < 0.25).min_by(|a, b| off(*a).total_cmp(&off(*b))) {
+                out[i] = f.text.clone();
+            }
+        }
+        out
+    }
+
     /// The words as they should be shown.
     pub fn respell(&self, words: &[Word]) -> Vec<Word> {
-        let mut out = words.to_vec();
-        for w in &mut out {
-            if let Some(s) = self.spell.get(&normalize_token(&w.text)) {
-                w.text = keep_ending(&w.text, s);
-            }
-        }
-        for f in &self.fix {
-            // Listening again can move a word by a hair.
-            if let Some(w) = out.iter_mut().filter(|w| (w.start - f.at).abs() < 0.25).min_by(|a, b| (a.start - f.at).abs().total_cmp(&(b.start - f.at).abs())) {
-                w.text = f.text.clone();
-            }
-        }
-        out.retain(|w| !w.text.trim().is_empty());
-        out
+        words.iter().zip(self.texts(words)).filter(|(_, text)| !text.trim().is_empty()).map(|(w, text)| Word { text, ..w.clone() }).collect()
     }
 }
 
@@ -136,12 +137,11 @@ async fn api_words(AxPath(id): AxPath<String>) -> Response {
         Err(e) => return fail(StatusCode::CONFLICT, e),
     };
     let edits = Edits::of(&clip.plan);
-    let shown = Edits { fix: edits.fix.clone(), spell: edits.spell.clone(), cut: Vec::new() };
     let list: Vec<Value> = words
         .iter()
-        .map(|w| {
+        .zip(edits.texts(&words))
+        .map(|(w, now)| {
             let mid = (w.start + w.end) / 2.0;
-            let now = shown.respell(std::slice::from_ref(w)).pop().map(|w| w.text).unwrap_or_default();
             json!({"at": w.start, "end": w.end, "heard": w.text, "text": now, "cut": edits.cut.iter().any(|(a, b)| mid >= *a && mid < *b), "um": is_hesitation(&w.text)})
         })
         .collect();
@@ -367,6 +367,16 @@ mod tests {
         assert_eq!(Edits::of(&json!({"words": e})), e);
         assert_eq!(Edits::of(&json!({"words": {"cut": [[5.0, 2.0]]}})), Edits::default());
         assert_eq!(Edits::of(&json!({"words": "x"})), Edits::default());
+    }
+
+    #[test]
+    fn a_fix_leaves_a_close_neighbour_alone() {
+        let w = [Word { start: 12.0, end: 12.1, text: "a".into() }, Word { start: 12.18, end: 12.5, text: "golf".into() }];
+        let fixed = |text: &str| Edits { fix: vec![Fix { at: 12.18, text: text.into() }], ..Default::default() };
+        assert_eq!(fixed("Gold").texts(&w), ["a", "Gold"]);
+        // A hidden word stays in the list, so the list still lines up, but isn't drawn.
+        assert_eq!(fixed("").texts(&w), ["a", ""]);
+        assert_eq!(fixed("").respell(&w).iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["a"]);
     }
 
     #[test]

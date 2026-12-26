@@ -98,15 +98,13 @@ fn parse_faces(text: &str) -> Vec<(usize, Area)> {
         .collect()
 }
 
-async fn windows_faces(dir: &Path) -> Vec<(usize, Area)> {
+async fn windows_faces(dir: &Path) -> Result<Vec<(usize, Area)>, String> {
     let run = tokio_cmd("powershell").args(["-NoProfile", "-NonInteractive", "-Command", WINDOWS_FACES]).env("CUTLOOP_FACES", crate::util::absolute(dir)).stdin(Stdio::null()).kill_on_drop(true).output();
     match tokio::time::timeout(Duration::from_secs(40), run).await {
-        Ok(Ok(o)) if o.status.success() => parse_faces(&String::from_utf8_lossy(&o.stdout)),
-        Ok(Ok(o)) => {
-            tracing::warn!(error = %String::from_utf8_lossy(&o.stderr).chars().take(300).collect::<String>(), "Windows face finder failed");
-            Vec::new()
-        }
-        _ => Vec::new(),
+        Ok(Ok(o)) if o.status.success() => Ok(parse_faces(&String::from_utf8_lossy(&o.stdout))),
+        Ok(Ok(o)) => Err(format!("The Windows face finder failed: {}", String::from_utf8_lossy(&o.stderr).chars().take(300).collect::<String>())),
+        Ok(Err(e)) => Err(format!("The Windows face finder didn't start: {e}")),
+        Err(_) => Err("The Windows face finder took too long.".into()),
     }
 }
 
@@ -174,17 +172,17 @@ fn window_edges(dir: &Path, face: &Area) -> (Option<f64>, Option<f64>, Option<f6
 }
 
 /// Ask the vision model where the camera is. Slower, and only where the system has no face finder.
-async fn model_box(dir: &Path) -> Option<Area> {
+async fn model_box(dir: &Path) -> Result<Option<Area>, String> {
     use base64::Engine;
     let ep = crate::router::vision_endpoint(None);
     let mut found = Vec::new();
     for i in [1, 4] {
-        let Ok(jpg) = tokio::fs::read(dir.join(format!("f{i:02}.jpg"))).await else { continue };
-        let (w, h) = image::load_from_memory(&jpg).ok().map(|i| (i.width() as f64, i.height() as f64))?;
+        let Ok(jpg) = tokio::fs::read(dir.join(format!("f{i:02}.jpg"))).await else { return Err("Couldn't take pictures from that part of the video.".into()) };
+        let (w, h) = image::load_from_memory(&jpg).map(|i| (i.width() as f64, i.height() as f64)).map_err(|e| e.to_string())?;
         let url = format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(&jpg));
         let ask = format!("This {w}x{h} picture is from a live stream. Find the real person on the webcam (not a game character). Reply with JSON only: {{\"face\": [x1, y1, x2, y2]}} with the pixel box around their face, or {{\"face\": null}} if there is no webcam.");
         let msgs = json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": ask}]}]);
-        let Ok(Ok((v, _))) = tokio::time::timeout(Duration::from_secs(90), crate::router::chat_json(msgs, &ep, 0.0, None)).await else { return None };
+        let Ok(Ok((v, _))) = tokio::time::timeout(Duration::from_secs(90), crate::router::chat_json(msgs, &ep, 0.0, None)).await else { return Err("The vision model didn't answer.".into()) };
         let n: Vec<f64> = v["face"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
         if let [x1, y1, x2, y2] = n[..] {
             let a = Area { x: x1 / w, y: y1 / h, w: (x2 - x1) / w, h: (y2 - y1) / h };
@@ -194,7 +192,7 @@ async fn model_box(dir: &Path) -> Option<Area> {
         }
     }
     // Both pictures have to agree, or it's a guess.
-    settle(&found, 2)
+    Ok(settle(&found, 2))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -206,18 +204,20 @@ pub struct Found {
     pub big: bool,
 }
 
-/// Look for the streamer between two times.
-pub async fn look(src: &Path, start: f64, end: f64) -> Option<Found> {
-    let dir = tempfile::tempdir().ok()?;
+/// Look for the streamer between two times. An error means the search itself didn't work, which
+/// says nothing about whether there's a face.
+pub async fn look(src: &Path, start: f64, end: f64) -> Result<Option<Found>, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let n = stills(src, start, end, 8, dir.path()).await;
     if n < 2 {
-        return None;
+        return Err("Couldn't take pictures from that part of the video.".into());
     }
-    let face = if cfg!(windows) { settle(&windows_faces(dir.path()).await, n) } else { model_box(dir.path()).await }?;
+    let face = if cfg!(windows) { settle(&windows_faces(dir.path()).await?, n) } else { model_box(dir.path()).await? };
+    let Some(face) = face else { return Ok(None) };
     let d = dir.path().to_path_buf();
     let edges = tokio::task::spawn_blocking(move || window_edges(&d, &face)).await.unwrap_or_default();
     let shape = image::image_dimensions(dir.path().join("f00.jpg")).map(|(w, h)| w as f64 / h as f64).unwrap_or(16.0 / 9.0);
-    Some(frame_face(face, edges, shape))
+    Ok(Some(frame_face(face, edges, shape)))
 }
 
 type Edges = (Option<f64>, Option<f64>, Option<f64>, Option<f64>);
@@ -256,7 +256,7 @@ pub fn compose(shape: &str, found: Option<Found>, by_hand: Option<Area>, w: f64,
         s => s,
     };
     let px = |a: Area| json!({"x": (a.x * w).round(), "y": (a.y * h).round(), "w": (a.w * w).round(), "h": (a.h * h).round()});
-    match (shape, cam) {
+    let mut comp = match (shape, cam) {
         ("split_facecam", Some(c)) => {
             let ratio = ((1080.0 * (c.h * h) / (c.w * w)) / 1920.0).clamp(0.24, 0.55);
             // The biggest piece of the game that fits below, nudged off the camera if that's cheap.
@@ -280,7 +280,21 @@ pub fn compose(shape: &str, found: Option<Found>, by_hand: Option<Area>, w: f64,
         ("fit", _) => json!({"mode": "fit"}),
         (s @ ("split_facecam" | "full_facecam"), None) => json!({"mode": if s == "split_facecam" { "full_action" } else { s }, "no_face": true}),
         _ => json!({"mode": "full_action"}),
+    };
+    // So a later change of shape knows this box was drawn, and doesn't go looking again.
+    if by_hand.is_some() && comp["cam"].is_object() {
+        comp["by_hand"] = json!(true);
     }
+    comp
+}
+
+/// The box a clip is using now, if a person drew it.
+fn drawn(plan: &Value) -> Option<Area> {
+    let c = &plan["composition"];
+    if c["by_hand"] != json!(true) {
+        return None;
+    }
+    serde_json::from_value::<Area>(c["cam"].clone()).ok().filter(Area::valid)
 }
 
 fn remembered(channel: &str, creator: &str) -> Option<Area> {
@@ -316,7 +330,14 @@ pub async fn look_once(src: &Path, start: f64, end: f64) -> Option<Found> {
     if let Some(f) = SEEN.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
         return *f;
     }
-    let f = look(src, start, end).await;
+    let f = match look(src, start, end).await {
+        Ok(f) => f,
+        // Not remembered, so trying again really looks again.
+        Err(e) => {
+            tracing::warn!(error = %e, "could not look for a face");
+            return None;
+        }
+    };
     let mut g = SEEN.lock().unwrap_or_else(|p| p.into_inner());
     if g.len() > 400 {
         g.clear();
@@ -389,7 +410,9 @@ async fn api_shape(AxPath(id): AxPath<String>, Json(b): Json<ShapeReq>) -> Respo
     if let (Some(v), Some(a)) = (&vod, &b.cam) {
         remember(v, a);
     }
-    let comp = shape_clip(Path::new(&clip.source_path), start.min(end), end, &b.shape, b.cam, vod.as_ref()).await;
+    let wants_cam = matches!(b.shape.as_str(), "split_facecam" | "full_facecam");
+    let cam = b.cam.or_else(|| if wants_cam { drawn(&clip.plan) } else { None });
+    let comp = shape_clip(Path::new(&clip.source_path), start.min(end), end, &b.shape, cam, vod.as_ref()).await;
     if comp["no_face"] == json!(true) {
         return fail(StatusCode::CONFLICT, "I can't see a face in this clip. Draw a box around the camera and I'll use that.");
     }
@@ -412,7 +435,7 @@ pub async fn command(args: &[String]) -> Result<String, String> {
         return Err(format!("There's no file called {file}"));
     }
     let _ = harvester::vod_dir("x");
-    let f = look(p, s, e).await;
+    let f = look(p, s, e).await?;
     let (w, h) = crate::probes::picture_size(p).unwrap_or((1920.0, 1080.0));
     Ok(serde_json::to_string_pretty(&json!({"found": f, "shape": compose("auto", f, None, w, h)})).unwrap_or_default())
 }
@@ -482,5 +505,25 @@ mod tests {
         assert_eq!(compose("full_facecam", Some(small), None, 1920.0, 1080.0)["mode"], "fit");
         // Drawn by hand beats found.
         assert_eq!(compose("split_facecam", Some(small), Some(a(0.5, 0.5, 0.25, 0.25)), 1920.0, 1080.0)["facecam_crop"]["x"], 960.0);
+    }
+
+    #[test]
+    fn only_a_drawn_box_is_kept_for_the_next_shape() {
+        let small = frame_face(a(0.12, 0.58, 0.115, 0.25), (None, None, None, None), 16.0 / 9.0);
+        let mine = a(0.5, 0.5, 0.25, 0.25);
+        for shape in ["split_facecam", "full_facecam"] {
+            assert_eq!(drawn(&json!({"composition": compose(shape, Some(small), Some(mine), 1920.0, 1080.0)})), Some(mine));
+            // One the finder made is looked for again.
+            assert_eq!(drawn(&json!({"composition": compose(shape, Some(small), None, 1920.0, 1080.0)})), None);
+        }
+        assert_eq!(drawn(&json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn a_search_that_failed_is_not_remembered() {
+        let gone = Path::new("no-such-video-for-the-face-finder.mp4");
+        assert!(look(gone, 1.0, 9.0).await.is_err());
+        assert_eq!(look_once(gone, 1.0, 9.0).await, None);
+        assert!(!SEEN.lock().unwrap_or_else(|p| p.into_inner()).keys().any(|k| k.0 == gone.to_string_lossy()));
     }
 }

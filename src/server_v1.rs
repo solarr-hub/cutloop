@@ -726,8 +726,10 @@ async fn api_remote_start(Json(b): Json<StartRemoteReq>) -> Response {
 }
 
 async fn api_remote_stop() -> Response {
-    remote::stop_tunnel();
-    ok(json!({"ok": true, "remote": remote::remote_status()}))
+    match crate::domain::turn_off() {
+        Ok(()) => ok(json!({"ok": true, "remote": remote::remote_status()})),
+        Err(e) => bad(e),
+    }
 }
 
 async fn api_revoke_sessions() -> Response {

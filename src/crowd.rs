@@ -40,8 +40,9 @@ pub struct Moment {
 impl Moment {
     /// How strong the evidence is. Views count most, though a clip seen 50,000 times isn't a
     /// thousand times better than one seen 50. Several people clipping the same thing adds to it.
+    /// Never zero: a clip nobody has watched yet still means a viewer liked the moment.
     pub fn strength(&self) -> f64 {
-        (self.views as f64 + 1.0).log10() + 0.5 * (self.clips.max(1) as f64).ln()
+        ((self.views as f64 + 1.0).log10() + 0.5 * (self.clips.max(1) as f64).ln()).max(0.1)
     }
 
     pub fn why(&self) -> String {

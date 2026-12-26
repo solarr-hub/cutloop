@@ -8,6 +8,13 @@ root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi; }
 
 main() {
   local repo="${CUTLOOP_REPO:-solarr-hub/cutloop}" dir="${CUTLOOP_DIR:-/opt/cutloop}" port="${CUTLOOP_PORT:-8420}"
+  # Everything in this folder gets handed to CutLoop's account, so it can't be a shared one.
+  case "${dir%/}" in
+    "" | /bin | /boot | /etc | /home | /lib | /mnt | /opt | /root | /sbin | /srv | /usr | /usr/local | /var | /var/lib)
+      echo "Pick a folder just for CutLoop, like /opt/cutloop. $dir is shared with other things." >&2
+      exit 1
+      ;;
+  esac
   local me group home file tmp want got from pass="" shown="the one you already set"
   [ "$(uname -s)" = Linux ] || { echo "This one is for Linux. On a Mac, use install.sh." >&2; exit 1; }
   command -v systemctl >/dev/null || { echo "This needs systemd. Without it, use install.sh and start CutLoop yourself." >&2; exit 1; }
@@ -29,15 +36,16 @@ main() {
   fi
   group="$(id -gn "$me")"
 
-  if ! command -v ffmpeg >/dev/null || ! command -v curl >/dev/null; then
-    echo "Installing FFmpeg..."
+  # zstd unpacks the AI engine, if you add that later.
+  if ! command -v ffmpeg >/dev/null || ! command -v curl >/dev/null || ! command -v zstd >/dev/null; then
+    echo "Installing FFmpeg and zstd..."
     if command -v apt-get >/dev/null; then
       root apt-get update -q
-      root apt-get install -yq ffmpeg curl ca-certificates
+      root apt-get install -yq ffmpeg curl ca-certificates zstd
     elif command -v pacman >/dev/null; then
-      root pacman -S --needed --noconfirm ffmpeg curl
+      root pacman -S --needed --noconfirm ffmpeg curl zstd
     else
-      echo "I can't install FFmpeg on this Linux. CutLoop's own setup can fetch it instead."
+      echo "I can't install them on this Linux. CutLoop's own setup can fetch FFmpeg, but the AI on this computer needs zstd from you."
     fi
   fi
 
@@ -56,8 +64,9 @@ main() {
   fi
 
   root mkdir -p "$dir"
-  root chown "$me:$group" "$dir"
   root systemctl stop cutloop.service 2>/dev/null || true
+  # Everything in it too: an older install may have run as someone else.
+  root chown -R "$me:$group" "$dir"
   # Owned by the account it runs as, so it can update itself.
   root install -o "$me" -g "$group" -m 755 "$tmp/$file" "$dir/cutloop"
 

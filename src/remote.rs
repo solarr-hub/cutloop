@@ -174,10 +174,7 @@ pub fn start_tunnel(mode: &str, token_override: Option<&str>) -> Result<Value, S
                 // Not on the command line, where every program on the computer could read it.
                 cmd.env("TUNNEL_TOKEN", tok).args(["tunnel", "--no-autoupdate", "--protocol", "http2", "run"]);
             } else if mode == "cloudflare_domain" {
-                let conf = crate::domain::config_file();
-                if !conf.is_file() {
-                    return Err("Connect your domain first.".into());
-                }
+                let conf = crate::domain::write_config()?;
                 cmd.args(["tunnel", "--no-autoupdate", "--protocol", "http2", "--config"]).arg(conf).arg("run");
             } else {
                 cmd.args(["tunnel", "--no-autoupdate", "--protocol", "http2", "--url", &local_url]);

@@ -294,7 +294,7 @@ pub fn page(slug: Option<&str>) -> Value {
             }
         }
         let day = db::tracked_days(&t.id);
-        let week = day.last().and_then(|l| day.iter().rev().find(|d| apart(&d.0, &l.0) >= 7)).map(|d| total - d.1);
+        let week = week_gain(&day, total);
         if t.mine {
             by_day.push(day.iter().cloned().collect());
         }
@@ -320,6 +320,13 @@ pub fn page(slug: Option<&str>) -> Value {
 fn apart(a: &str, b: &str) -> i64 {
     let d = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
     match (d(a), d(b)) { (Some(a), Some(b)) => (b - a).num_days(), _ => 0 }
+}
+
+/// Views gained in about a week. Nothing when CutLoop was closed around then, so a month is never
+/// called a week. Rounded counts can make a total dip, and that isn't a loss.
+fn week_gain(day: &[(String, i64)], total: i64) -> Option<i64> {
+    let last = day.last()?;
+    day.iter().rev().find(|d| (7..=9).contains(&apart(&d.0, &last.0))).map(|d| (total - d.1).max(0))
 }
 
 /// Views gained since tracking began, day by day. A channel added later starts from its own first
@@ -591,6 +598,15 @@ mod tests {
         let t = together(&[m(&[("2026-01-01", 1000), ("2026-01-02", 1100), ("2026-01-04", 1300)]), m(&[("2026-01-02", 9_000_000), ("2026-01-03", 9_000_050)])]);
         let g: Vec<i64> = t.iter().map(|x| x["gained"].as_i64().unwrap()).collect();
         assert_eq!(g, vec![0, 100, 150, 350]);
+    }
+
+    #[test]
+    fn this_week_means_about_a_week() {
+        let d = |v: &[(&str, i64)]| v.iter().map(|(d, n)| (d.to_string(), *n)).collect::<Vec<_>>();
+        assert_eq!(week_gain(&d(&[("2026-12-01", 1000), ("2026-12-25", 9000)]), 9000), None, "24 days isn't a week");
+        assert_eq!(week_gain(&d(&[("2026-12-01", 100), ("2026-12-16", 1000), ("2026-12-20", 1200), ("2026-12-25", 1500)]), 1500), Some(500));
+        assert_eq!(week_gain(&d(&[("2026-12-18", 1034), ("2026-12-25", 1000)]), 1000), Some(0), "never below zero");
+        assert_eq!((week_gain(&d(&[("2026-12-25", 5)]), 5), week_gain(&[], 0)), (None, None));
     }
 
     #[test]

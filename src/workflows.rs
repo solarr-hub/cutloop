@@ -188,7 +188,7 @@ pub async fn run_workflow_for_clip(workflow_id: &str, clip_id: &str, dry_run: bo
                     outcomes.push(browser_publisher::build_mobile_ready_pack(&clip, &pkg, "youtube_shorts"));
                 } else {
                     for acc in &accounts {
-                        if db::check_and_record_published_hash(&hash, &acc.id, &clip.id, &acc.platform, false) {
+                        if db::has_live_post(&clip.id, &acc.id) || db::check_and_record_published_hash(&hash, &acc.id, &clip.id, &acc.platform, false) {
                             outcomes.push(json!({"account": acc.account_name, "skipped": "Duplicate clip already published/scheduled to this account"}));
                             continue;
                         }

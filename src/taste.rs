@@ -126,6 +126,16 @@ impl Judgement {
     }
 }
 
+/// What still holds of a hand-made trim when the same moment is judged again: a side that the new
+/// reasons talk about is up to them.
+pub fn keep_fix(fix: Option<(f64, f64)>, reasons: &[String]) -> Option<(f64, f64)> {
+    let said = |which: &[&str]| reasons.iter().any(|r| which.contains(&r.as_str()));
+    let (lead, tail) = fix?;
+    let lead = if said(&["started_late", "started_early", "no_context"]) { 0.0 } else { lead };
+    let tail = if said(&["cut_off", "ends_late"]) { 0.0 } else { tail };
+    (lead != 0.0 || tail != 0.0).then_some((lead, tail))
+}
+
 /// An un-judged moment from a stream that has judgements (context for the ranking model).
 #[derive(Debug, Clone, Default)]
 pub struct Neighbour {
@@ -487,6 +497,15 @@ mod tests {
         assert!(two > one && two < 7.0, "{one} -> {two}");
         first.fix = Some((9.0, 0.0));
         assert!(fit(&[first], &[]).lead_sec > one, "a hand-made trim is followed exactly");
+    }
+
+    #[test]
+    fn a_hand_made_trim_outlives_later_opinions() {
+        let r = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(keep_fix(Some((3.0, -2.0)), &[]), Some((3.0, -2.0)));
+        assert_eq!(keep_fix(Some((3.0, -2.0)), &r(&["cut_off", "not_funny"])), Some((3.0, 0.0)));
+        assert_eq!(keep_fix(Some((3.0, 0.0)), &r(&["started_early"])), None);
+        assert_eq!(keep_fix(None, &[]), None);
     }
 
     #[test]

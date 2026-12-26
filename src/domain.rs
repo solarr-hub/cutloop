@@ -198,13 +198,23 @@ pub async fn connect(raw: &str) -> Result<Value, String> {
         st["host"] = json!(host);
         std::fs::write(dir().join("tunnel.json"), st.to_string()).map_err(|e| e.to_string())?;
     }
-    // Our own file, so a cloudflared the person already uses for other things isn't touched.
+    go(&host, "cloudflare_domain", None)
+}
+
+/// Write cloudflared's settings for the port CutLoop has right now. It can move between starts, and
+/// the old port may belong to another program by then. It's our own file, so a cloudflared the
+/// person already uses for other things isn't touched.
+pub fn write_config() -> Result<PathBuf, String> {
+    let st = state();
+    let (Some(id), Some(host)) = (st["id"].as_str(), st["host"].as_str()) else {
+        return Err("Connect your domain first.".into());
+    };
     let conf = json!({
-        "tunnel": id, "credentials-file": keys(&id).to_string_lossy(),
+        "tunnel": id, "credentials-file": dir().join(format!("{id}.json")).to_string_lossy(),
         "ingress": [{"hostname": host, "service": format!("http://127.0.0.1:{}", remote::local_port())}, {"service": "http_status:404"}],
     });
     std::fs::write(config_file(), serde_yaml::to_string(&conf).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    go(&host, "cloudflare_domain", None)
+    Ok(config_file())
 }
 
 fn go(host: &str, mode: &str, token: Option<&str>) -> Result<Value, String> {
@@ -286,9 +296,16 @@ async fn api_quick() -> Response {
     answer(locked().and_then(|_| save_env_updates(&HashMap::from([("TUNNEL_AUTOSTART".to_string(), String::new())]))).and_then(|_| remote::start_tunnel("cloudflare_quick", None)).map(|_| view()))
 }
 
-async fn api_off() -> Response {
+/// Go offline and stay offline. The setting goes first, so `tick` can't bring the tunnel back in
+/// between. If saving it fails, the tunnel still stops.
+pub fn turn_off() -> Result<(), String> {
+    let saved = save_env_updates(&HashMap::from([("TUNNEL_AUTOSTART".to_string(), String::new())]));
     remote::stop_tunnel();
-    answer(save_env_updates(&HashMap::from([("TUNNEL_AUTOSTART".to_string(), String::new())])).map(|_| view()))
+    saved
+}
+
+async fn api_off() -> Response {
+    answer(turn_off().map(|_| view()))
 }
 
 pub fn routes() -> Router {

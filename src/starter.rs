@@ -267,7 +267,16 @@ async fn api_start() -> Response {
     let (rep, hw) = tokio::join!(installer::component_report(), onboarding::scan_hardware_and_deps());
     let pc = computer(&rep, &hw);
     let niches: Vec<Value> = library::niches().iter().map(|n| json!({"title": n.title, "blurb": text(n, "blurb"), "effort": text(n, "effort"), "names": names(&list(n, "words"), 0)})).collect();
-    let tools: Vec<Value> = rep["components"].as_array().into_iter().flatten().filter(|c| c["installed"] != true && c["supported"] == true && c["id"] != "cloudflared")
+    // On a Mac, the video engine and the listener come through Homebrew.
+    let needs_brew = rep["os"] == "macos" && rep["brew"] != true
+        && rep["components"].as_array().into_iter().flatten().any(|c| c["installed"] != true && (c["id"] == "ffmpeg" || c["id"] == "whisper"));
+    let s = load_settings();
+    // Somebody who set up another AI doesn't need this one, and installing it would switch them over.
+    let own_ai = !installer::uses_ollama(&s.editor_provider);
+    // Without Homebrew the listener counts as unsupported, but it's listed so one press gets it afterwards.
+    let tools: Vec<Value> = rep["components"].as_array().into_iter().flatten().filter(|c| c["installed"] != true && c["id"] != "cloudflared")
+        .filter(|c| c["supported"] == true || (needs_brew && c["id"] == "whisper"))
+        .filter(|c| !(own_ai && (c["id"] == "ollama" || c["id"] == "models")))
         .map(|c| {
             let id = c["id"].as_str().unwrap_or("");
             let (name, need) = match id {
@@ -278,7 +287,8 @@ async fn api_start() -> Response {
         })
         .collect();
     Json(json!({
-        "done": load_settings().onboarding_completed, "pc": pc, "tools": tools, "niches": niches,
+        "done": s.onboarding_completed, "pc": pc, "tools": tools, "niches": niches,
+        "needs_brew": needs_brew,
         "platforms": PLATFORMS.iter().map(|p| json!({"id": p.0, "name": p.1})).collect::<Vec<_>>(),
         "languages": LANGUAGES.iter().map(|p| json!({"id": p.0, "name": p.1})).collect::<Vec<_>>(),
         "paces": PACES.iter().map(|p| json!({"id": p.0, "name": p.1, "per_week": p.2})).collect::<Vec<_>>(),

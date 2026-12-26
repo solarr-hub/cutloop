@@ -387,7 +387,7 @@ pub async fn push_webhook(clip: &ClipRecord, pkg: &Value) -> Result<Value, Strin
         mac.update(body.as_bytes());
         req = req.header("X-CutLoop-Signature", format!("sha256={}", hex::encode(mac.finalize().into_bytes())));
     }
-    let resp = req.body(body).send().await.map_err(|e| format!("Webhook unreachable: {e}"))?;
+    let resp = req.body(body).send().await.map_err(|e| format!("Webhook unreachable: {}", e.without_url()))?;
     let code = resp.status().as_u16();
     let text = resp.text().await.unwrap_or_default();
     if code >= 400 {
@@ -868,7 +868,8 @@ pub async fn push_to_account(acc: &db::SocialAccount, clip: &ClipRecord, pkg: &V
                 "package": pkg
             }))
             .map_err(|e| e.to_string())?;
-            let resp = http(30)?.post(url).header("Content-Type", "application/json").body(body).send().await.map_err(|e| e.to_string())?;
+            // The address is the secret here, so it stays out of the message.
+            let resp = http(30)?.post(url).header("Content-Type", "application/json").body(body).send().await.map_err(|e| e.without_url().to_string())?;
             let code = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
             if code >= 400 {
@@ -1057,7 +1058,7 @@ async fn push_instagram_account(clip: &ClipRecord, pkg: &Value, creds: &Value) -
         Ok(r) => r.json().await.unwrap_or(json!({})),
         Err(e) => {
             db::revoke_one_time_token(&one_time_tok);
-            return Err(e.to_string());
+            return Err(e.without_url().to_string());
         }
     };
     let Some(container_id) = create["id"].as_str() else {
@@ -1073,7 +1074,8 @@ async fn push_instagram_account(clip: &ClipRecord, pkg: &Value, creds: &Value) -
             .query(&[("fields", "status_code"), ("access_token", access)])
             .send()
             .await
-            .map_err(|e| e.to_string())?
+            // The token is in the address, so the address stays out of the message.
+            .map_err(|e| e.without_url().to_string())?
             .json()
             .await
             .unwrap_or(json!({}));
@@ -1093,7 +1095,7 @@ async fn push_instagram_account(clip: &ClipRecord, pkg: &Value, creds: &Value) -
         .form(&[("creation_id", container_id), ("access_token", access)])
         .send()
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.without_url().to_string())?
         .json()
         .await
         .map_err(|e| e.to_string())?;
@@ -1109,6 +1111,9 @@ pub fn auto_schedule_clip(clip: &ClipRecord, posts_per_day: u32, jitter_min: u32
     let now = db::now_f64();
     let mut created = Vec::new();
     for (idx, acc) in accounts.into_iter().enumerate() {
+        if db::has_live_post(&clip.id, &acc.id) {
+            continue;
+        }
         let last_for_acc = existing
             .iter()
             .filter(|p| p.account_id == acc.id && matches!(p.status.as_str(), "scheduled" | "posting" | "handed"))

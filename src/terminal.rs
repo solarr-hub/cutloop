@@ -281,8 +281,14 @@ impl Screen {
         self.say.clear();
         let n = self.shown().len();
         match (self.tab, k.code) {
-            (_, KeyCode::Tab | KeyCode::Right) => self.tab = (self.tab + 1) % PAGES.len(),
-            (_, KeyCode::BackTab | KeyCode::Left) => self.tab = (self.tab + PAGES.len() - 1) % PAGES.len(),
+            (_, KeyCode::Tab | KeyCode::Right) => {
+                self.tab = (self.tab + 1) % PAGES.len();
+                self.down = 0;
+            }
+            (_, KeyCode::BackTab | KeyCode::Left) => {
+                self.tab = (self.tab + PAGES.len() - 1) % PAGES.len();
+                self.down = 0;
+            }
             (0, KeyCode::Down) => self.videos.select_next(),
             (0, KeyCode::Up) => self.videos.select_previous(),
             (1, KeyCode::Down) => {
@@ -294,8 +300,9 @@ impl Screen {
                 self.note.select_previous();
                 self.down = 0;
             }
-            (1 | 2, KeyCode::PageDown) => self.down = self.down.saturating_add(8),
-            (1 | 2, KeyCode::PageUp) => self.down = self.down.saturating_sub(8),
+            // A note counts lines from its top, the conversation counts them from its newest line.
+            (1, KeyCode::PageDown) | (2, KeyCode::PageUp) => self.down = self.down.saturating_add(8),
+            (1, KeyCode::PageUp) | (2, KeyCode::PageDown) => self.down = self.down.saturating_sub(8),
             (1, KeyCode::Char(c)) => {
                 self.find.push(c);
                 self.note.select(Some(0));
@@ -386,6 +393,8 @@ impl Screen {
         let width = a.width.saturating_sub(4).max(1) as usize;
         let tall: usize = l.iter().map(|x| x.width().div_ceil(width).max(1)).sum();
         let end = (tall as u16).saturating_sub(a.height.saturating_sub(2));
+        // Past the oldest line there's nothing, and PageDown would have to undo every extra press first.
+        self.down = self.down.min(end);
         f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }).scroll((end.saturating_sub(self.down), 0)).block(boxed("Tell it what you think")), a);
         f.render_widget(Paragraph::new(format!("{}▏", self.typed)).wrap(Wrap { trim: false }).block(boxed("Your message")), b);
     }
@@ -513,6 +522,22 @@ mod tests {
         assert_eq!(press(&mut s, KeyCode::Enter), Some(Some("hey q".into())));
         assert_eq!(press(&mut s, KeyCode::Enter), Some(None));
         assert_eq!(press(&mut s, KeyCode::Esc), None);
+    }
+
+    #[test]
+    fn page_up_shows_older_messages() {
+        let mut p = page();
+        p["talk"] = json!([{"who": "cutloop", "words": (0..60).map(|i| format!("line {i}.")).collect::<Vec<_>>().join("\n")}]);
+        let mut s = Screen::new(p, vec![]);
+        press(&mut s, KeyCode::Tab);
+        press(&mut s, KeyCode::PageDown);
+        press(&mut s, KeyCode::Tab);
+        assert!(see(&mut s, 80, 20).contains("line 59."), "opens at the newest line, wherever the notes were");
+        press(&mut s, KeyCode::PageUp);
+        let v = see(&mut s, 80, 20);
+        assert!(v.contains("line 45.") && !v.contains("line 59."), "{v}");
+        press(&mut s, KeyCode::PageDown);
+        assert!(see(&mut s, 80, 20).contains("line 59."));
     }
 
     #[test]

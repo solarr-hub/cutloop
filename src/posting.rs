@@ -177,18 +177,23 @@ struct Job<'a> {
     /// When it should go out: the chosen time, or in two minutes if that has passed.
     at: f64,
     file: String,
+    /// Who can watch it on YouTube: `public`, `unlisted` or `private`.
+    privacy: String,
 }
 
 impl Job<'_> {
     fn opt(&self, k: &str) -> &str {
         self.post.options[k].as_str().unwrap_or("")
     }
-    fn youtube_privacy(&self) -> &str {
-        if self.opt("youtube_privacy") == "private" { "private" } else { "public" }
-    }
     fn tiktok_comments(&self) -> bool {
         self.post.options["tiktok_comments"].as_bool().unwrap_or(false)
     }
+}
+
+/// What the person picked for this post, else what the account says, else the one in Settings.
+fn youtube_privacy(p: &ScheduledPost, creds: &Value) -> String {
+    let s = load_settings();
+    [p.options["youtube_privacy"].as_str(), creds["privacy"].as_str(), Some(s.youtube_privacy.as_str())].into_iter().flatten().find(|v| matches!(*v, "public" | "unlisted" | "private")).unwrap_or("private").to_string()
 }
 
 fn creds_of(a: &SocialAccount) -> Value {
@@ -224,10 +229,20 @@ async fn buffer_gql(key: &str, query: &str, vars: Value, creates: bool) -> Resul
         return Err(match e["extensions"]["code"].as_str().unwrap_or("") {
             "RATE_LIMIT_EXCEEDED" => Wait("Buffer asked CutLoop to slow down. It'll try again soon.".into()),
             "UNAUTHORIZED" | "UNAUTHENTICATED" => Stop("Buffer didn't accept your key. Connect it again.".into()),
+            // Trouble on their side isn't a no: the post may have been made first.
+            "" | "UNEXPECTED" | "INTERNAL_ERROR" | "INTERNAL_SERVER_ERROR" | "DOWNSTREAM_SERVICE_ERROR" | "SERVICE_UNAVAILABLE" | "TIMEOUT" if creates => Unsure(format!("Buffer had a problem, so this may have gone out. Look there before you try again. It said: {m}")),
             _ => Stop(format!("Buffer refused it. It said: {m}")),
         });
     }
     Ok(v["data"].clone())
+}
+
+/// Where the parts of a big video go. The key goes along, so it has to be the same secure place.
+fn parts_address(start: &str, loc: &str) -> Result<reqwest::Url, Fail> {
+    let bad = |_| Retry("Buffer didn't start the upload.".into());
+    let from = reqwest::Url::parse(start).map_err(bad)?;
+    let url = from.join(loc).map_err(bad)?;
+    if url.origin() == from.origin() { Ok(url) } else { Err(Stop("Buffer sent back a bad upload address.".into())) }
 }
 
 /// Buffer takes the file itself: one request up to 100 MB, in parts above that.
@@ -246,10 +261,7 @@ async fn buffer_upload(key: &str, org: &str, name: &str, bytes: Vec<u8>) -> Resu
     } else {
         let (h, _) = ask("Buffer", first, false).await.map_err(map)?;
         let loc = h.get("location").and_then(|l| l.to_str().ok()).unwrap_or("");
-        let url = reqwest::Url::parse(&start).and_then(|u| u.join(loc)).map_err(|_| Retry("Buffer didn't start the upload.".into()))?;
-        if url.host_str() != reqwest::Url::parse(&start).ok().as_ref().and_then(|u| u.host_str()) {
-            return Err(Stop("Buffer sent back a bad upload address.".into()));
-        }
+        let url = parts_address(&start, loc)?;
         let (mut at, mut last) = (0, Value::Null);
         for part in bytes.chunks(PART) {
             last = ask("Buffer", c.patch(url.clone()).bearer_auth(key).header("Tus-Resumable", "1.0.0").header("Upload-Offset", at).header("Content-Type", "application/offset+octet-stream").body(part.to_vec()), false).await?.1;
@@ -267,7 +279,7 @@ fn buffer_input(j: &Job, asset: &str) -> Value {
         "assets": [{"video": {"id": asset}}],
     });
     match j.platform {
-        "youtube" => i["metadata"] = json!({"youtube": {"title": j.title, "categoryId": "24", "privacy": j.youtube_privacy(), "type": "short", "madeForKids": false}}),
+        "youtube" => i["metadata"] = json!({"youtube": {"title": j.title, "categoryId": "24", "privacy": j.privacy, "type": "short", "madeForKids": false}}),
         "instagram" => i["metadata"] = json!({"instagram": {"type": "reel", "shouldShareToFeed": true}}),
         _ => {}
     }
@@ -298,14 +310,18 @@ async fn buffer_send(j: &Job<'_>, key: &str) -> Result<Sent, Fail> {
         return Ok(Sent { id: id.into(), note: if j.creds["remind_only"] == true { "Buffer can't post to this kind of Instagram account, so its phone app will remind you.".into() } else { String::new() }, ..Default::default() });
     }
     let m = said(&r);
-    Err(if r["__typename"] == "LimitReachedError" { Wait(format!("Buffer's line is full. CutLoop will send this when a spot opens. It said: {m}")) } else { Stop(format!("Buffer refused it. It said: {m}")) })
+    Err(match r["__typename"].as_str() {
+        Some("LimitReachedError") => Wait(format!("Buffer's line is full. CutLoop will send this when a spot opens. It said: {m}")),
+        Some(t) if !matches!(t, "PostActionSuccess" | "UnexpectedError") => Stop(format!("Buffer refused it. It said: {m}")),
+        _ => Unsure("Buffer answered strangely. Look there before you try again.".into()),
+    })
 }
 
 // --- Zernio ---
 
 fn zernio_body(j: &Job, media: &str) -> Value {
     let options = match j.platform {
-        "youtube" => json!({"title": j.title, "visibility": j.youtube_privacy(), "madeForKids": false}),
+        "youtube" => json!({"title": j.title, "visibility": j.privacy, "madeForKids": false}),
         "tiktok" => json!({"privacyLevel": j.opt("tiktok_privacy"), "allowComment": j.tiktok_comments(), "allowDuet": false, "allowStitch": false, "contentPreviewConfirmed": true, "expressConsentGiven": true}),
         _ => json!({}),
     };
@@ -346,7 +362,7 @@ async fn uploadpost_send(j: &Job<'_>, key: &str) -> Result<Sent, Fail> {
     let part = multipart::Part::bytes(video(j.clip).await?).file_name(j.file.clone()).mime_str("video/mp4").map_err(|e| Stop(e.to_string()))?;
     let mut f = multipart::Form::new().text("user", user).text("platform[]", j.platform).text("scheduled_date", iso(j.at)).text("async_upload", "true").part("video", part);
     f = match j.platform {
-        "youtube" => f.text("title", j.title.clone()).text("description", j.caption.clone()).text("privacyStatus", j.youtube_privacy().to_string()),
+        "youtube" => f.text("title", j.title.clone()).text("description", j.caption.clone()).text("privacyStatus", j.privacy.clone()),
         "tiktok" => f.text("title", j.caption.clone()).text("privacy_level", j.opt("tiktok_privacy").to_string()).text("disable_comment", (!j.tiktok_comments()).to_string()),
         _ => f.text("title", j.caption.clone()),
     };
@@ -366,7 +382,7 @@ fn postiz_api() -> Result<String, Fail> {
 
 fn postiz_body(j: &Job, media: &Value) -> Value {
     let settings = match j.platform {
-        "youtube" => json!({"__type": "youtube", "title": j.title, "type": j.youtube_privacy(), "selfDeclaredMadeForKids": "no", "tags": []}),
+        "youtube" => json!({"__type": "youtube", "title": j.title, "type": j.privacy, "selfDeclaredMadeForKids": "no", "tags": []}),
         "tiktok" => json!({"__type": "tiktok", "privacy_level": j.opt("tiktok_privacy"), "duet": false, "stitch": false, "comment": j.tiktok_comments(), "autoAddMusic": "no", "brand_content_toggle": false, "brand_organic_toggle": false, "content_posting_method": "DIRECT_POST"}),
         _ => json!({"__type": j.creds["kind"].as_str().unwrap_or("instagram"), "post_type": "post"}),
     };
@@ -435,7 +451,7 @@ fn vidiq_destination(j: &Job) -> Value {
     match j.platform {
         "youtube" => {
             d["title"] = json!(j.title);
-            d["privacyStatus"] = json!(j.youtube_privacy());
+            d["privacyStatus"] = json!(j.privacy);
         }
         "tiktok" => {
             d["privacyLevel"] = json!(j.opt("tiktok_privacy"));
@@ -507,9 +523,10 @@ fn refresh_of(a: &SocialAccount, creds: &Value) -> String {
 
 fn youtube_meta(j: &Job, now: f64) -> Value {
     let tags: Vec<&str> = j.caption.split_whitespace().filter_map(|w| w.strip_prefix('#')).filter(|t| !t.is_empty()).take(15).collect();
-    let mut status = json!({"privacyStatus": j.youtube_privacy(), "selfDeclaredMadeForKids": false});
-    // YouTube holds it as private and flips it itself, so the PC can be off.
-    if j.youtube_privacy() == "public" && j.post.scheduled_for > now + 15.0 * MINUTE {
+    let mut status = json!({"privacyStatus": j.privacy, "selfDeclaredMadeForKids": false});
+    // YouTube holds it as private and flips it itself, so the PC can be off. If the time passes
+    // while the video is still uploading, YouTube makes it public right away.
+    if j.privacy == "public" && j.post.scheduled_for > now {
         status["privacyStatus"] = json!("private");
         status["publishAt"] = json!(iso(j.post.scheduled_for));
     }
@@ -519,6 +536,10 @@ fn youtube_meta(j: &Job, now: f64) -> Value {
 async fn youtube_send(j: &Job<'_>) -> Result<Sent, Fail> {
     let token = google_token(&refresh_of(j.account, &j.creds), &j.creds).await?;
     let (bytes, c) = (video(j.clip).await?, http(900)?);
+    // Kept, so the check afterwards knows what to expect even if Settings change in between.
+    let mut o = j.post.options.clone();
+    o["sent_privacy"] = json!(j.privacy);
+    db::set_post_options(&j.post.id, &o);
     let (h, _) = ask("YouTube", c.post(format!("{}/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status", base("https://www.googleapis.com"))).bearer_auth(&token).header("X-Upload-Content-Length", bytes.len()).header("X-Upload-Content-Type", "video/mp4").json(&youtube_meta(j, db::now_f64())), false).await?;
     let to = upload_link(&h.get("location").and_then(|l| l.to_str().ok()).map_or(Value::Null, |l| json!(l)))?;
     let (_, v) = ask("YouTube", c.put(to).header("Content-Type", "video/mp4").body(bytes), true).await?;
@@ -534,7 +555,7 @@ async fn hand_over(p: &ScheduledPost, acc: &SocialAccount, clip: &ClipRecord) ->
     let creds = creds_of(acc);
     let platform = platform_of(creds["service"].as_str().unwrap_or(&acc.platform)).unwrap_or("tiktok");
     let (title, caption) = words(p, clip, platform);
-    let j = Job { post: p, clip, account: acc, platform, title, caption, at: p.scheduled_for.max(db::now_f64() + 2.0 * MINUTE), file: format!("{}.mp4", clip.id), creds };
+    let j = Job { post: p, clip, account: acc, platform, title, caption, at: p.scheduled_for.max(db::now_f64() + 2.0 * MINUTE), file: format!("{}.mp4", clip.id), privacy: youtube_privacy(p, &creds), creds };
     if platform == "tiktok" && wants_tiktok_choices(&acc.platform) && j.opt("tiktok_privacy").is_empty() {
         return Err(Stop("TikTok wants a person to choose who can watch. Use Post it on the clip.".into()));
     }
@@ -589,7 +610,20 @@ pub fn kick() {
     });
 }
 
-pub async fn run_queue(now: f64) {
+/// Reminders send nothing, so they come up on time even while a long upload is going.
+fn ring_reminders(now: f64) {
+    for p in db::scheduled_posts_in(&["scheduled"]).into_iter().filter(|p| p.platform == "reminder" && p.scheduled_for <= now) {
+        let on = db::get_social_account(&p.account_id).is_some_and(|a| a.enabled);
+        let there = db::get_clip(&p.clip_id).is_some_and(|c| std::path::Path::new(&c.export_path).is_file());
+        if on && there && db::claim_post(&p.id, "ready", p.attempts) {
+            tell(&p, "ready");
+        }
+    }
+}
+
+/// `start` is the time the pass begins at.
+pub async fn run_queue(start: f64) {
+    ring_reminders(start);
     let Ok(mut recovered) = WORKING.try_lock() else { return };
     if !*recovered {
         *recovered = true;
@@ -597,9 +631,21 @@ pub async fn run_queue(now: f64) {
             settle(&p, "failed", p.attempts, "CutLoop closed while sending this, so it may have gone out. Look there before you try again.", &Sent::default());
         }
     }
+    // One upload can take minutes, so look at the clock and the whole line again after each one.
+    // A post gets one try per pass.
+    let began = std::time::Instant::now();
+    let time = || start + began.elapsed().as_secs_f64();
+    let mut tried = Vec::new();
+    while send_next(time(), &mut tried).await {}
+    check_handed(time()).await;
+}
+
+/// Send the soonest post that can go now. False when there's nothing left to send.
+async fn send_next(now: f64, tried: &mut Vec<String>) -> bool {
     for p in db::scheduled_posts_in(&["scheduled"]) {
-        // Look again: it may have been cancelled or put on hold while the ones before it were uploading.
-        let Some(p) = db::get_scheduled_post(&p.id).filter(|p| p.status == "scheduled" && p.next_try <= now) else { continue };
+        if p.next_try > now || tried.contains(&p.id) {
+            continue;
+        }
         let Some(acc) = db::get_social_account(&p.account_id) else {
             settle(&p, "failed", p.attempts, "That account isn't connected any more.", &Sent::default());
             continue;
@@ -614,17 +660,18 @@ pub async fn run_queue(now: f64) {
             continue;
         };
         if acc.platform == "reminder" {
-            settle(&p, "ready", p.attempts, "", &Sent::default());
-            continue;
+            continue; // ring_reminders looks after these
         }
         // Waiting for a spot doesn't make it late; the PC being off does.
-        if now - p.scheduled_for > TOO_LATE && p.next_try == 0.0 {
+        if now - p.scheduled_for.max(p.next_try) > TOO_LATE {
             settle(&p, "failed", p.attempts, "CutLoop was closed when this was due. Pick a new time, or post it now.", &Sent::default());
             continue;
         }
+        tried.push(p.id.clone());
         if cloud { send_cloud(&p, &acc, &clip, now).await } else { send_direct(&p, &acc, &clip, now).await }
+        return true;
     }
-    check_handed(now).await;
+    false
 }
 
 fn try_later(p: &ScheduledPost, tries: i64, note: &str, at: f64) {
@@ -633,9 +680,23 @@ fn try_later(p: &ScheduledPost, tries: i64, note: &str, at: f64) {
     tell(p, "scheduled");
 }
 
+/// Mark a post as being sent. Unless that is saved, nothing may go out: it was just cancelled, or
+/// the disk is full and the queue would send it again and again.
+fn claim(p: &ScheduledPost, tries: i64) -> bool {
+    let ok = db::claim_post(&p.id, "posting", tries);
+    if ok {
+        tell(p, "posting");
+    } else {
+        tracing::warn!(post = %p.id, "not sent: it was cancelled or couldn't be marked as being sent");
+    }
+    ok
+}
+
 async fn send_cloud(p: &ScheduledPost, acc: &SocialAccount, clip: &ClipRecord, now: f64) {
     let n = p.attempts + 1;
-    settle(p, "posting", n, "", &Sent::default());
+    if !claim(p, n) {
+        return;
+    }
     let out = hand_over(p, acc, clip).await;
     let log = |ok: bool, v: Value| db::log_publication(&clip.id, &acc.platform, &format!("account:{}", acc.account_name), if ok { "ok" } else { "failed" }, &v);
     match out {
@@ -678,7 +739,9 @@ async fn send_direct(p: &ScheduledPost, acc: &SocialAccount, clip: &ClipRecord, 
         }
     }
     let n = p.attempts + 1;
-    settle(p, "posting", n, "", &Sent::default());
+    if !claim(p, n) {
+        return;
+    }
     match publisher::push_to_account(acc, clip, &pkg).await {
         Ok(r) => {
             db::record_social_post(&acc.id, &day);
@@ -758,12 +821,13 @@ async fn look(p: &ScheduledPost, acc: &SocialAccount, now: f64) -> Result<Seen, 
             let Some(s) = v["items"][0]["status"].as_object() else { return Ok(Seen::Bad("The video isn't on YouTube any more.".into())) };
             let up = s.get("uploadStatus").and_then(Value::as_str).unwrap_or("");
             let is = s.get("privacyStatus").and_then(Value::as_str).unwrap_or("");
+            let sent_as = p.options["sent_privacy"].as_str().or_else(|| p.options["youtube_privacy"].as_str()).unwrap_or("");
             if matches!(up, "rejected" | "failed") {
                 Seen::Bad("YouTube rejected the video. Look in YouTube Studio.".into())
-            } else if is == "public" || p.options["youtube_privacy"] == "private" {
+            } else if is == "public" || sent_as == "private" || (sent_as == "unlisted" && is == "unlisted") {
                 Seen::Live(p.remote_url.clone())
             } else if now - p.scheduled_for.max(p.created_at) > 20.0 * MINUTE {
-                Seen::Bad("It's on YouTube but still private. YouTube does that until Google approves your project.".into())
+                Seen::Bad("It's on YouTube but still private. YouTube does that until Google approves your project. The video is already there, so look in YouTube Studio before you try again.".into())
             } else {
                 Seen::Not
             }
@@ -1195,26 +1259,30 @@ async fn api_post(Json(b): Json<PostReq>) -> Response {
     };
     let options = json!({"title": title, "caption": caption, "youtube_privacy": b.youtube_privacy, "tiktok_privacy": b.tiktok_privacy, "tiktok_comments": b.tiktok_comments, "tiktok_music": b.tiktok_music});
     for a in &accounts {
-        match db::create_scheduled_post(&clip.id, &clip.channel_slug, &a.id, &a.platform, at) {
-            Ok(p) => db::set_post_options(&p.id, &options),
-            Err(e) => return fail(e),
+        if let Err(e) = db::create_scheduled_post_with(&clip.id, &clip.channel_slug, &a.id, &a.platform, at, &options) {
+            return fail(e);
         }
     }
     kick();
     Json(json!({"ok": true, "at": at, "count": accounts.len()})).into_response()
 }
 
+const SENDING: &str = "It's being sent right now. Wait a moment.";
+
 /// Take a post off the schedule, and back from the service if it already has it.
 pub async fn cancel(id: &str) -> Result<(), String> {
     let p = db::get_scheduled_post(id).ok_or("That post is gone.")?;
     if p.status == "posting" {
-        return Err("It's being sent right now. Wait a moment.".into());
+        return Err(SENDING.into());
     }
     if p.status == "handed" {
         let acc = db::get_social_account(&p.account_id).ok_or("That account isn't connected any more. Cancel it on their site.")?;
         take_back(&p, &acc).await.map_err(|e| e.text().to_string())?;
+        db::delete_scheduled_post(id);
+    } else if !db::delete_post_if(id, &p.status) {
+        // The queue picked it up between the look above and now.
+        return Err(SENDING.into());
     }
-    db::delete_scheduled_post(id);
     tell(&p, "cancelled");
     Ok(())
 }
@@ -1228,17 +1296,20 @@ async fn api_act(AxPath((id, what)): AxPath<(String, String)>) -> Response {
         ("again", "failed" | "unknown" | "scheduled") => {
             let mut o = p.options.clone();
             if let Some(m) = o.as_object_mut() {
-                for k in ["zernio_body", "buffer_asset", "buffer_asset_at"] {
+                for k in ["zernio_body", "buffer_asset", "buffer_asset_at", "sent_privacy"] {
                     m.remove(k);
                 }
             }
+            // The old row goes first: if the queue just took it, or this was tapped twice, there
+            // must not be a second one.
+            if !db::delete_post_if(&p.id, &p.status) {
+                return fail(SENDING);
+            }
             // A fresh row, so the service doesn't mistake it for the old one.
             let now = db::now_f64();
-            match db::create_scheduled_post(&p.clip_id, &p.channel_slug, &p.account_id, &p.platform, p.scheduled_for.max(now)) {
-                Ok(n) => db::set_post_options(&n.id, &o),
-                Err(e) => return fail(e),
+            if let Err(e) = db::create_scheduled_post_with(&p.clip_id, &p.channel_slug, &p.account_id, &p.platform, p.scheduled_for.max(now), &o) {
+                return fail(e);
             }
-            db::delete_scheduled_post(&p.id);
             kick();
         }
         ("cancel", _) => {
@@ -1402,6 +1473,17 @@ mod tests {
         let data = STANDARD.encode(json!({"filePath": "C:/x.mp4", "startUrl": "https://storage.googleapis.com/a?b=c", "sizeBytes": 5}).to_string());
         assert_eq!(vidiq_upload_link(&format!("& {{ $x = 'a' }} '{data}'")).unwrap(), "https://storage.googleapis.com/a?b=c");
         assert!(vidiq_upload_link("rm -rf 'something that is long enough to be looked at but is not base64 at all, really'").is_none());
+    }
+
+    #[test]
+    fn parts_of_a_big_video_stay_at_the_same_secure_address() {
+        let start = "https://uploads.buffer.com/uploads";
+        assert_eq!(parts_address(start, "/uploads/abc").unwrap().as_str(), "https://uploads.buffer.com/uploads/abc");
+        assert!(parts_address(start, "https://uploads.buffer.com/uploads/abc").is_ok());
+        for bad in ["http://uploads.buffer.com/uploads/abc", "https://uploads.buffer.com:8443/abc", "https://example.com/abc"] {
+            assert!(matches!(parts_address(start, bad), Err(Stop(_))), "{bad}");
+        }
+        assert!(parts_address("http://127.0.0.1:5000/uploads", "/uploads/abc").is_ok());
     }
 
     #[test]

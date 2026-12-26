@@ -488,14 +488,48 @@ pub fn parse_progress_line(line: &str) -> Option<f64> {
     }
 }
 
+/// Windows allows about 32,000 characters for a whole command, and a long clip with many cuts needs more.
+const LONGEST_GRAPH: usize = 20_000;
+
+/// Where the filter graph is in the arguments, when it's too long to pass along.
+fn long_graph(args: &[String]) -> Option<usize> {
+    let at = args.iter().position(|a| a == "-filter_complex")? + 1;
+    (args.get(at)?.len() > LONGEST_GRAPH).then_some(at)
+}
+
+/// The option that reads the filter graph from a file. FFmpeg 7 (libavfilter 10) brought a new one,
+/// and later versions dropped the old one.
+fn graph_file_option(version: &str) -> &'static str {
+    let filters = version.lines().find_map(|l| l.trim().strip_prefix("libavfilter")).and_then(|l| l.trim().split('.').next()?.trim().parse::<u32>().ok());
+    if filters.is_some_and(|v| v < 10) { "-filter_complex_script" } else { "-/filter_complex" }
+}
+
+/// The same arguments with the graph at `at` moved into a file, which is deleted when the path is dropped.
+async fn graph_in_file(args: &[String], at: usize) -> Result<(Vec<String>, tempfile::TempPath), String> {
+    let version = crate::util::tokio_cmd("ffmpeg").arg("-version").stdin(Stdio::null()).kill_on_drop(true).output().await;
+    let version = version.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?.into_temp_path();
+    std::fs::write(&file, &args[at]).map_err(|e| e.to_string())?;
+    let mut args = args.to_vec();
+    args[at - 1] = graph_file_option(&version).into();
+    args[at] = absolute(&file).to_string_lossy().to_string();
+    Ok((args, file))
+}
+
 /// Run FFmpeg, streaming progress (mapped into `[pct_from, pct_to]`) to the job feed.
 pub async fn run_ffmpeg(args: &[String], cwd: Option<&Path>, expected: f64, ctx: &JobCtx, pct_from: f64, pct_to: f64, label: &str) -> Result<(), String> {
+    // Kept until the end: the file goes away with it.
+    let in_file = match long_graph(args) {
+        Some(at) => Some(graph_in_file(args, at).await?),
+        None => None,
+    };
+    let args = in_file.as_ref().map_or(args, |(a, _)| a.as_slice());
     let mut cmd = crate::util::tokio_cmd("ffmpeg");
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     if let Some(d) = cwd {
         cmd.current_dir(d);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("FFmpeg not found on PATH: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { format!("FFmpeg not found on PATH: {e}") } else { format!("FFmpeg couldn't start: {e}") })?;
     let stdout = child.stdout.take().ok_or("no ffmpeg stdout")?;
     let mut stderr = child.stderr.take().ok_or("no ffmpeg stderr")?;
     let err_task = tokio::spawn(async move {
@@ -873,6 +907,8 @@ async fn render_vod_clip(plan: &Value, out_mp4: &Path, ctx: &JobCtx) -> Result<R
     }
     let segments: Vec<Segment> = cuts.iter().flat_map(|c| c.segments()).collect();
     let total: f64 = segments.iter().map(|s| s.out_len()).sum();
+    // The voice follows its moment when the clip was cut differently.
+    let voice_at = voice_from_plan(plan).map(|_| crate::learning::voice_start(plan, &segments)).transpose()?;
 
     let (ass, censor, words, cap_info) = prepare_captions(plan, &src, &segments, out_mp4, ctx).await;
     let ass = add_opener(plan, ass, out_mp4);
@@ -886,7 +922,10 @@ async fn render_vod_clip(plan: &Value, out_mp4: &Path, ctx: &JobCtx) -> Result<R
         acc += c.segments().iter().map(|s| s.out_len()).sum::<f64>();
     }
     let censored = censor.len();
-    let post = post_from_plan(plan, censor, sfx_from_plan(plan, &cut_starts));
+    let mut post = post_from_plan(plan, censor, sfx_from_plan(plan, &cut_starts));
+    if let (Some(v), Some(at)) = (post.voice.as_mut(), voice_at) {
+        v.at_sec = at;
+    }
 
     let ass_name = ass.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
     let args = build_vod_args(plan, &src.to_string_lossy(), has_audio, &cuts, &post, &OutputSpec { ass_file: ass_name.as_deref(), zooms: &zooms, encoder: &BEST_ENCODER, out: &out_mp4.to_string_lossy() });
@@ -1057,6 +1096,22 @@ mod tests {
         assert!(fc.contains("loudnorm=I=-14.0:TP=-1.5"));
         assert!(fc.ends_with("[aout]"));
         assert!(args.last().unwrap() == "/out.mp4");
+    }
+
+    #[test]
+    fn a_graph_too_long_for_windows_goes_through_a_file() {
+        let plan = json!({"composition": {"mode": "full_action"}});
+        let args = |n: usize| {
+            let pieces = (0..n).map(|i| (i as f64 * 2.0, i as f64 * 2.0 + 1.5)).collect();
+            build_vod_args(&plan, "/src.mp4", true, &[cut(0.0, 600.0, pieces)], &post(), &OutputSpec { ass_file: None, zooms: &[], encoder: &[], out: "/out.mp4" })
+        };
+        assert_eq!(long_graph(&args(3)), None);
+        let long = args(300);
+        assert!(long[long_graph(&long).unwrap()].contains("select="));
+
+        assert_eq!(graph_file_option("ffmpeg version 6.1.1\nlibavfilter     9. 12.100 /  9. 12.100\n"), "-filter_complex_script");
+        assert_eq!(graph_file_option("ffmpeg version 7.0\nlibavfilter    10.  1.100 / 10.  1.100\n"), "-/filter_complex");
+        assert_eq!(graph_file_option("ffmpeg version N-120000-g1234567\n"), "-/filter_complex");
     }
 
     #[test]

@@ -38,6 +38,13 @@ All notable changes to **CutLoop** are documented in this file.
 - The Linux server installer sets a password. It used to put CutLoop on your network with no lock.
 - CutLoop warns you when it's open to your network without a password.
 - The old Studio moved to `/studio`.
+- **Automatic posts follow your YouTube privacy setting.** It's private unless you change it.
+- **No double posts.** Auto-schedule skips a clip that an account already has or may already have, and CutLoop never sends a post it couldn't mark as being sent.
+- **Late posts wait for you.** If the PC was off for days, CutLoop asks for a new time instead of sending them all at once.
+- **Upgrading from 1.8.0.** The installers find your old folder and keep using it.
+- **Your own AI stays.** Setting up another channel no longer replaces a saved Claude, Gemini or other AI and its key.
+- **Learning.** "Perfect" keeps a trim you made by hand, and a complaint about captions, pauses or music no longer counts against the moment.
+- **Docker** keeps your own caption looks, fonts, music and AI models when you rebuild it. If you added files to an older container, copy them out before you rebuild.
 
 ## [1.8.0] - 2026-12-02
 
