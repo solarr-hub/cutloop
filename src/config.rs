@@ -21,6 +21,11 @@ pub struct Settings {
     pub editor_base_url: String,
     pub editor_api_key: String,
     pub editor_model: String,
+    /// Which AI does the writing. Empty or `local` is the editor above; see `brain`.
+    pub writer: String,
+    pub openrouter_api_key: String,
+    pub openrouter_model: String,
+    pub openrouter_base_url: String,
     pub vision_provider: String,
     pub vision_base_url: String,
     pub vision_api_key: String,
@@ -39,6 +44,20 @@ pub struct Settings {
     pub tts_provider: String,
     pub elevenlabs_api_key: String,
     pub elevenlabs_voice_id: String,
+    pub elevenlabs_base_url: String,
+    pub fish_api_key: String,
+    pub fish_voice_id: String,
+    pub fish_paid: bool,
+    pub fish_base_url: String,
+    pub azure_speech_key: String,
+    pub azure_speech_region: String,
+    pub azure_speech_voice: String,
+    pub azure_speech_base_url: String,
+    /// Send every posting service to this address instead. Only for tests.
+    pub posting_base_url: String,
+    pub system_voice: String,
+    /// The service picked on the clip wall; empty until someone picks one.
+    pub voice_pick: String,
     /// Speech-to-text backend: `auto` | `openai` | `whisper_cpp` | `none`.
     pub stt_provider: String,
     pub stt_base_url: String,
@@ -152,11 +171,70 @@ pub fn root_dir() -> PathBuf {
         }
     if let Ok(custom) = std::env::var("CUTLOOP_HOME") {
         let p = PathBuf::from(custom);
-        if p.exists() {
+        if !p.as_os_str().is_empty() && (p.exists() || fs::create_dir_all(&p).is_ok()) {
             return strip_verbatim(fs::canonicalize(&p).unwrap_or(p));
         }
     }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    static USUAL: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let exe = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
+        pick_home(&here, exe.as_deref(), user_home())
+    });
+    USUAL.clone()
+}
+
+/// Has CutLoop already been living here?
+fn lived_in(p: &std::path::Path) -> bool {
+    p.join("vault").join("_global").is_dir() || p.join("data").join("cutloop.db").is_file()
+}
+
+/// One place for everything, so `cutloop status` shows the same channels from any folder. Older
+/// versions used the folder they were started from, so a folder with their data in it still wins.
+fn pick_home(here: &std::path::Path, exe: Option<&std::path::Path>, user: Option<PathBuf>) -> PathBuf {
+    if lived_in(here) {
+        return here.into();
+    }
+    if let Some(e) = exe.filter(|e| lived_in(e)) {
+        return e.into();
+    }
+    match user {
+        Some(u) if fs::create_dir_all(&u).is_ok() => u,
+        _ => here.into(),
+    }
+}
+
+fn user_home() -> Option<PathBuf> {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(windows) {
+        var("LOCALAPPDATA").map(|p| p.join("CutLoop"))
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|p| p.join("Library/Application Support/CutLoop"))
+    } else {
+        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|p| p.join(".local/share"))).map(|p| p.join("cutloop"))
+    }
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::*;
+
+    #[test]
+    fn old_folders_still_win_and_new_ones_go_to_one_place() {
+        let t = tempfile::tempdir().unwrap();
+        let d = |n: &str| {
+            let p = t.path().join(n);
+            fs::create_dir_all(&p).unwrap();
+            p
+        };
+        let (here, exe, user) = (d("here"), d("exe"), t.path().join("user"));
+        assert_eq!(pick_home(&here, Some(&exe), Some(user.clone())), user);
+        fs::create_dir_all(exe.join("vault/_global")).unwrap();
+        assert_eq!(pick_home(&here, Some(&exe), Some(user.clone())), exe);
+        fs::create_dir_all(here.join("data")).unwrap();
+        fs::write(here.join("data/cutloop.db"), "x").unwrap();
+        assert_eq!(pick_home(&here, Some(&exe), Some(user)), here);
+        assert_eq!(pick_home(&d("bare"), None, None), t.path().join("bare"));
+    }
 }
 
 pub fn env_path() -> PathBuf {
@@ -328,6 +406,10 @@ pub fn settings_from_map(env_map: &HashMap<String, String>) -> Settings {
         editor_base_url: get("EDITOR_BASE_URL", "http://127.0.0.1:11434/v1"),
         editor_api_key: get("EDITOR_API_KEY", "ollama"),
         editor_model: get("EDITOR_MODEL", "qwen3:14b"),
+        writer: get("WRITER", ""),
+        openrouter_api_key: get("OPENROUTER_API_KEY", ""),
+        openrouter_model: get("OPENROUTER_MODEL", ""),
+        openrouter_base_url: get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
         vision_provider: get("VISION_PROVIDER", "ollama"),
         vision_base_url: get("VISION_BASE_URL", "http://127.0.0.1:11434/v1"),
         vision_api_key: get("VISION_API_KEY", "ollama"),
@@ -344,8 +426,20 @@ pub fn settings_from_map(env_map: &HashMap<String, String>) -> Settings {
         tts_provider: get("TTS_PROVIDER", "kokoro"),
         elevenlabs_api_key: get("ELEVENLABS_API_KEY", ""),
         elevenlabs_voice_id: get("ELEVENLABS_VOICE_ID", ""),
+        elevenlabs_base_url: get("ELEVENLABS_BASE_URL", "https://api.elevenlabs.io"),
+        fish_api_key: get("FISH_API_KEY", ""),
+        fish_voice_id: get("FISH_VOICE_ID", ""),
+        fish_paid: get("FISH_PAID", "false") == "true",
+        fish_base_url: get("FISH_BASE_URL", "https://api.fish.audio"),
+        azure_speech_key: get("AZURE_SPEECH_KEY", ""),
+        azure_speech_region: get("AZURE_SPEECH_REGION", ""),
+        azure_speech_voice: get("AZURE_SPEECH_VOICE", ""),
+        azure_speech_base_url: get("AZURE_SPEECH_BASE_URL", ""),
+        posting_base_url: get("POSTING_BASE_URL", ""),
+        system_voice: get("SYSTEM_VOICE", ""),
+        voice_pick: get("VOICE_PICK", ""),
         stt_provider: get("STT_PROVIDER", "auto").to_lowercase(),
-        stt_base_url: get("STT_BASE_URL", "http://127.0.0.1:8080/v1"),
+        stt_base_url: get("STT_BASE_URL", ""),
         stt_api_key: get("STT_API_KEY", ""),
         stt_model: get("STT_MODEL", "whisper-1"),
         whisper_cpp_bin: get("WHISPER_CPP_BIN", "whisper-cli"),

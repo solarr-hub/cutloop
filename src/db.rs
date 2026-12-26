@@ -61,6 +61,9 @@ const MIGRATIONS: &[Migration] = &[
     m5_workflows_browser_v11,
     m6_board_comfy_advisor,
     m7_swarm_scheduler_kv,
+    m8_taste_and_watchlist,
+    m9_posting,
+    m10_numbers,
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -559,6 +562,49 @@ fn m7_swarm_scheduler_kv(c: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+fn m9_posting(c: &Connection) -> rusqlite::Result<()> {
+    add_column(c, "publish_schedule", "options_json", "TEXT NOT NULL DEFAULT '{}'")?;
+    add_column(c, "publish_schedule", "next_try", "REAL NOT NULL DEFAULT 0")?;
+    c.execute_batch("CREATE TABLE IF NOT EXISTS post_services (id TEXT PRIMARY KEY, secret_enc TEXT NOT NULL, updated_at REAL NOT NULL);")
+}
+
+fn m10_numbers(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS tracked (id TEXT PRIMARY KEY, slug TEXT NOT NULL, data_json TEXT NOT NULL, created REAL NOT NULL);
+         CREATE TABLE IF NOT EXISTS tracked_videos (
+             of TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL, seconds REAL NOT NULL,
+             posted REAL NOT NULL, exact INTEGER NOT NULL, views INTEGER NOT NULL, seen REAL NOT NULL, PRIMARY KEY (of, id)
+         );
+         CREATE TABLE IF NOT EXISTS tracked_days (of TEXT NOT NULL, day TEXT NOT NULL, views INTEGER NOT NULL, PRIMARY KEY (of, day));
+         CREATE TABLE IF NOT EXISTS talk (n INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, who TEXT NOT NULL, words TEXT NOT NULL, at REAL NOT NULL);",
+    )
+}
+
+fn m8_taste_and_watchlist(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS moment_judgements (
+             vod_id TEXT NOT NULL,
+             start_ds INTEGER NOT NULL,
+             end_ds INTEGER NOT NULL,
+             channel_slug TEXT NOT NULL,
+             data_json TEXT NOT NULL,
+             created_at REAL NOT NULL,
+             PRIMARY KEY (vod_id, start_ds, end_ds)
+         );
+         CREATE INDEX IF NOT EXISTS idx_judgements_channel ON moment_judgements(channel_slug, created_at);
+
+         CREATE TABLE IF NOT EXISTS watch_state (
+             channel_slug TEXT NOT NULL,
+             url TEXT NOT NULL,
+             last_checked REAL NOT NULL DEFAULT 0,
+             last_note TEXT NOT NULL DEFAULT '',
+             ok INTEGER NOT NULL DEFAULT 1,
+             seen_json TEXT NOT NULL DEFAULT '[]',
+             PRIMARY KEY (channel_slug, url)
+         );",
+    )
+}
+
 /// Apply pending migrations transactionally. Returns the resulting schema version.
 pub fn migrate(c: &Connection) -> Result<i64, String> {
     let current: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
@@ -1014,6 +1060,15 @@ pub fn mark_job_started(id: &str, worker: &str) {
     );
 }
 
+/// Write down which stream a running job is scanning, when it only found out after it started.
+/// Not as `vod_id`: a retry would take that for a stream that's already scanned.
+pub fn note_job_scanning(id: &str, vod_id: &str) {
+    let _ = conn().execute(
+        "UPDATE agent_jobs SET payload_json=json_set(CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END, '$.scanning', ?1) WHERE id=?2",
+        params![vod_id, id],
+    );
+}
+
 pub fn update_job_progress(id: &str, pct: f64, text: &str) {
     let _ = conn().execute(
         "UPDATE agent_jobs SET progress_pct=?1, progress_text=?2, updated_at=?3 WHERE id=?4",
@@ -1070,6 +1125,17 @@ pub fn count_active_jobs() -> usize {
 /// Jobs left `running` by a crash / restart can never finish: mark them interrupted.
 pub fn mark_interrupted_jobs_on(conn: &Connection) -> usize {
     let now = now_f64();
+    // Nor can the streams they were scanning. One with picks from an earlier scan keeps them.
+    let streams = conn.execute(
+        "UPDATE vods SET updated_at=?1,
+           signals_json=CASE WHEN candidates_json IN ('[]','null','') THEN json_set(CASE WHEN json_valid(signals_json) THEN signals_json ELSE '{}' END, '$.error', 'CutLoop was closed before this finished.') ELSE signals_json END,
+           status=CASE WHEN candidates_json IN ('[]','null','') THEN 'failed' ELSE 'ready' END
+         WHERE status='analyzing' AND EXISTS (SELECT 1 FROM agent_jobs j WHERE j.status='running' AND instr(j.payload_json, vods.id) > 0)",
+        params![now],
+    );
+    if let Err(e) = streams {
+        tracing::warn!("couldn't tidy up unfinished streams: {e}");
+    }
     conn.execute(
         "UPDATE agent_jobs SET status='interrupted', error='Interrupted by shutdown/restart — click Retry', finished_at=?1, updated_at=?1 WHERE status='running'",
         params![now],
@@ -1161,6 +1227,10 @@ pub fn get_vod(id: &str) -> Option<VodRecord> {
         .flatten()
 }
 
+pub fn delete_vod(id: &str) -> Result<(), String> {
+    conn().execute("DELETE FROM vods WHERE id=?1", params![id]).map(|_| ()).map_err(|e| e.to_string())
+}
+
 pub fn list_vods(channel: Option<&str>) -> Vec<VodRecord> {
     let c = conn();
     let Ok(mut stmt) = c.prepare(&format!("SELECT {VOD_COLS} FROM vods ORDER BY created_at DESC LIMIT 200")) else {
@@ -1171,6 +1241,87 @@ pub fn list_vods(channel: Option<&str>) -> Vec<VodRecord> {
         Some(ch) => all.into_iter().filter(|v| v.channel_slug == ch).collect(),
         None => all,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Taste judgements & watchlist state
+// ---------------------------------------------------------------------------
+
+fn deciseconds(t: f64) -> i64 {
+    (t * 10.0).round() as i64
+}
+
+pub fn save_judgement(j: &crate::taste::Judgement) -> Result<(), String> {
+    let data = serde_json::to_string(j).map_err(|e| e.to_string())?;
+    conn()
+        .execute(
+            "INSERT INTO moment_judgements (vod_id,start_ds,end_ds,channel_slug,data_json,created_at) VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(vod_id,start_ds,end_ds) DO UPDATE SET data_json=excluded.data_json, channel_slug=excluded.channel_slug",
+            params![j.vod_id, deciseconds(j.start), deciseconds(j.end), j.channel_slug, data, now_f64()],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+pub fn delete_judgement(vod_id: &str, start: f64, end: f64) -> Result<bool, String> {
+    conn()
+        .execute("DELETE FROM moment_judgements WHERE vod_id=?1 AND start_ds=?2 AND end_ds=?3", params![vod_id, deciseconds(start), deciseconds(end)])
+        .map(|n| n > 0)
+        .map_err(|e| e.to_string())
+}
+
+pub fn clear_judgements(channel: &str) -> Result<usize, String> {
+    conn().execute("DELETE FROM moment_judgements WHERE channel_slug=?1", params![channel]).map_err(|e| e.to_string())
+}
+
+/// Every judgement of a channel, oldest first.
+pub fn list_judgements(channel: &str) -> Vec<crate::taste::Judgement> {
+    conn()
+        .prepare("SELECT data_json,created_at FROM moment_judgements WHERE channel_slug=?1 ORDER BY created_at")
+        .and_then(|mut s| s.query_map(params![channel], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))).map(|rows| rows.flatten().collect::<Vec<_>>()))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(d, t)| serde_json::from_str::<crate::taste::Judgement>(&d).ok().map(|j| crate::taste::Judgement { created_at: t, ..j }))
+        .collect()
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct WatchState {
+    pub channel_slug: String,
+    pub url: String,
+    pub last_checked: f64,
+    pub last_note: String,
+    pub ok: bool,
+    /// Video URLs already picked up from this creator.
+    pub seen: Vec<String>,
+}
+
+pub fn get_watch_state(channel: &str, url: &str) -> Option<WatchState> {
+    conn()
+        .query_row("SELECT last_checked,last_note,ok,seen_json FROM watch_state WHERE channel_slug=?1 AND url=?2", params![channel, url], |r| {
+            Ok(WatchState {
+                channel_slug: channel.into(),
+                url: url.into(),
+                last_checked: r.get(0)?,
+                last_note: r.get(1)?,
+                ok: r.get::<_, i64>(2)? != 0,
+                seen: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+            })
+        })
+        .optional()
+        .ok()
+        .flatten()
+}
+
+pub fn save_watch_state(w: &WatchState) -> Result<(), String> {
+    conn()
+        .execute(
+            "INSERT INTO watch_state (channel_slug,url,last_checked,last_note,ok,seen_json) VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(channel_slug,url) DO UPDATE SET last_checked=excluded.last_checked, last_note=excluded.last_note, ok=excluded.ok, seen_json=excluded.seen_json",
+            params![w.channel_slug, w.url, w.last_checked, w.last_note, w.ok as i64, serde_json::to_string(&w.seen).unwrap_or_else(|_| "[]".into())],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1347,16 +1498,27 @@ pub struct ScheduledPost {
     pub remote_url: String,
     pub created_at: f64,
     pub updated_at: f64,
+    /// Words and choices for this one post (title, caption, who can see it).
+    #[serde(default)]
+    pub options: Value,
+    /// Don't try again before this time. The time the person picked stays in `scheduled_for`.
+    #[serde(default)]
+    pub next_try: f64,
 }
 
 pub fn create_scheduled_post(clip_id: &str, channel_slug: &str, account_id: &str, platform: &str, scheduled_for: f64) -> Result<ScheduledPost, String> {
+    create_scheduled_post_with(clip_id, channel_slug, account_id, platform, scheduled_for, &serde_json::json!({}))
+}
+
+/// Saves the choices together with the post, so the queue never sees one without the other.
+pub fn create_scheduled_post_with(clip_id: &str, channel_slug: &str, account_id: &str, platform: &str, scheduled_for: f64, options: &Value) -> Result<ScheduledPost, String> {
     let c = conn();
     let id = short_id();
     let now = now_f64();
     c.execute(
-        "INSERT INTO publish_schedule (id,clip_id,channel_slug,account_id,platform,scheduled_for,status,attempts,last_error,remote_post_id,remote_url,created_at,updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,'scheduled',0,'','','',?7,?7)",
-        params![id, clip_id, channel_slug, account_id, platform, scheduled_for, now],
+        "INSERT INTO publish_schedule (id,clip_id,channel_slug,account_id,platform,scheduled_for,status,attempts,last_error,remote_post_id,remote_url,created_at,updated_at,options_json)
+         VALUES (?1,?2,?3,?4,?5,?6,'scheduled',0,'','','',?7,?7,?8)",
+        params![id, clip_id, channel_slug, account_id, platform, scheduled_for, now, options.to_string()],
     )
     .map_err(|e| e.to_string())?;
     Ok(ScheduledPost {
@@ -1373,6 +1535,8 @@ pub fn create_scheduled_post(clip_id: &str, channel_slug: &str, account_id: &str
         remote_url: String::new(),
         created_at: now,
         updated_at: now,
+        options: options.clone(),
+        next_try: 0.0,
     })
 }
 
@@ -1391,12 +1555,14 @@ fn row_to_sched_post(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledPost> {
         remote_url: r.get(10)?,
         created_at: r.get(11)?,
         updated_at: r.get(12)?,
+        options: serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or(Value::Null),
+        next_try: r.get(14)?,
     })
 }
 
 pub fn list_scheduled_posts(channel: Option<&str>, limit: usize) -> Vec<ScheduledPost> {
     let c = conn();
-    let cols = "id,clip_id,channel_slug,account_id,platform,scheduled_for,status,attempts,last_error,remote_post_id,remote_url,created_at,updated_at";
+    let cols = "id,clip_id,channel_slug,account_id,platform,scheduled_for,status,attempts,last_error,remote_post_id,remote_url,created_at,updated_at,options_json,next_try";
     match channel {
         Some(ch) if !ch.is_empty() => c
             .prepare(&format!("SELECT {cols} FROM publish_schedule WHERE channel_slug=?1 ORDER BY scheduled_for ASC LIMIT ?2"))
@@ -1409,12 +1575,128 @@ pub fn list_scheduled_posts(channel: Option<&str>, limit: usize) -> Vec<Schedule
     }
 }
 
-pub fn due_scheduled_posts(now: f64, limit: usize) -> Vec<ScheduledPost> {
+// ---------------------------------------------------------------------------
+// The Numbers page
+// ---------------------------------------------------------------------------
+
+use crate::stats::{Row as StatRow, Tracked};
+
+pub fn save_tracked(t: &Tracked) -> Result<(), String> {
+    let j = serde_json::to_string(t).map_err(|e| e.to_string())?;
+    conn()
+        .execute("INSERT INTO tracked (id, slug, data_json, created) VALUES (?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET slug=?2, data_json=?3", params![t.id, t.slug, j, t.created])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+pub fn list_tracked(slug: Option<&str>) -> Vec<Tracked> {
     let c = conn();
-    let cols = "id,clip_id,channel_slug,account_id,platform,scheduled_for,status,attempts,last_error,remote_post_id,remote_url,created_at,updated_at";
-    c.prepare(&format!("SELECT {cols} FROM publish_schedule WHERE status='scheduled' AND scheduled_for <= ?1 ORDER BY scheduled_for ASC LIMIT ?2"))
-        .and_then(|mut s| s.query_map(params![now, limit as i64], row_to_sched_post).map(|rows| rows.flatten().collect()))
+    c.prepare("SELECT data_json FROM tracked WHERE ?1 IS NULL OR slug=?1 ORDER BY created")
+        .and_then(|mut s| s.query_map(params![slug], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().filter_map(|j| serde_json::from_str(&j).ok()).collect()))
         .unwrap_or_default()
+}
+
+pub fn get_tracked(id: &str) -> Option<Tracked> {
+    list_tracked(None).into_iter().find(|t| t.id == id)
+}
+
+pub fn drop_tracked(id: &str) -> bool {
+    let c = conn();
+    let _ = c.execute("DELETE FROM tracked_videos WHERE of=?1", params![id]);
+    let _ = c.execute("DELETE FROM tracked_days WHERE of=?1", params![id]);
+    c.execute("DELETE FROM tracked WHERE id=?1", params![id]).is_ok_and(|n| n > 0)
+}
+
+/// An exact date, once known, is never replaced by a rough one.
+pub fn save_tracked_rows(of: &str, rows: &[StatRow], now: f64) -> Result<(), String> {
+    let mut c = conn();
+    let tx = c.transaction().map_err(|e| e.to_string())?;
+    for r in rows {
+        tx.execute(
+            "INSERT INTO tracked_videos (of,id,title,url,seconds,posted,exact,views,seen) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(of,id) DO UPDATE SET title=?3, url=?4, seconds=?5, views=?8, seen=?9,
+                 posted=CASE WHEN exact=1 AND ?7=0 THEN posted ELSE ?6 END, exact=MAX(exact, ?7)",
+            params![of, r.id, r.title, r.url, r.seconds, r.posted, r.exact as i64, r.views, now],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// Newest first.
+pub fn tracked_rows(of: &str) -> Vec<StatRow> {
+    let c = conn();
+    c.prepare("SELECT id,title,url,seconds,posted,exact,views FROM tracked_videos WHERE of=?1 ORDER BY posted DESC")
+        .and_then(|mut s| {
+            s.query_map(params![of], |r| Ok(StatRow { id: r.get(0)?, title: r.get(1)?, url: r.get(2)?, seconds: r.get(3)?, posted: r.get(4)?, exact: r.get::<_, i64>(5)? != 0, views: r.get(6)? })).map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default()
+}
+
+pub fn keep_day(of: &str, day: &str) -> Result<(), String> {
+    conn()
+        .execute("INSERT INTO tracked_days (of,day,views) SELECT ?1,?2,COALESCE(SUM(views),0) FROM tracked_videos WHERE of=?1 ON CONFLICT(of,day) DO UPDATE SET views=excluded.views", params![of, day])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+pub fn tracked_days(of: &str) -> Vec<(String, i64)> {
+    let c = conn();
+    c.prepare("SELECT day,views FROM tracked_days WHERE of=?1 ORDER BY day").and_then(|mut s| s.query_map(params![of], |r| Ok((r.get(0)?, r.get(1)?))).map(|rows| rows.flatten().collect())).unwrap_or_default()
+}
+
+pub fn add_talk(slug: &str, who: &str, words: &str) -> Result<(), String> {
+    conn().execute("INSERT INTO talk (slug,who,words,at) VALUES (?1,?2,?3,?4)", params![slug, who, words, now_f64()]).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// The latest lines, oldest first.
+pub fn list_talk(slug: &str, most: usize) -> Vec<Value> {
+    let c = conn();
+    let mut v: Vec<Value> = c
+        .prepare("SELECT who,words,at FROM talk WHERE slug=?1 ORDER BY n DESC LIMIT ?2")
+        .and_then(|mut s| s.query_map(params![slug, most as i64], |r| Ok(serde_json::json!({"who": r.get::<_, String>(0)?, "words": r.get::<_, String>(1)?, "at": r.get::<_, f64>(2)?}))).map(|rows| rows.flatten().collect()))
+        .unwrap_or_default();
+    v.reverse();
+    v
+}
+
+/// Posts in one of these states, soonest first.
+pub fn scheduled_posts_in(states: &[&str]) -> Vec<ScheduledPost> {
+    list_scheduled_posts(None, i64::MAX as usize).into_iter().filter(|p| states.contains(&p.status.as_str())).collect()
+}
+
+pub fn get_scheduled_post(id: &str) -> Option<ScheduledPost> {
+    let c = conn();
+    let cols = "id,clip_id,channel_slug,account_id,platform,scheduled_for,status,attempts,last_error,remote_post_id,remote_url,created_at,updated_at,options_json,next_try";
+    c.query_row(&format!("SELECT {cols} FROM publish_schedule WHERE id=?1"), params![id], row_to_sched_post).optional().ok().flatten()
+}
+
+pub fn set_post_options(id: &str, options: &Value) {
+    let _ = conn().execute("UPDATE publish_schedule SET options_json=?2 WHERE id=?1", params![id, options.to_string()]);
+}
+
+pub fn set_post_url(id: &str, url: &str) {
+    let _ = conn().execute("UPDATE publish_schedule SET remote_url=?2 WHERE id=?1", params![id, url]);
+}
+
+pub fn set_post_next_try(id: &str, at: f64) {
+    let _ = conn().execute("UPDATE publish_schedule SET next_try=?2 WHERE id=?1", params![id, at]);
+}
+
+/// Sign-in details of a posting service, stored encrypted.
+pub fn post_service(id: &str) -> Option<Value> {
+    let enc: String = conn().query_row("SELECT secret_enc FROM post_services WHERE id=?1", params![id], |r| r.get(0)).optional().ok().flatten()?;
+    serde_json::from_str(&crate::auth::decrypt_secret(&enc).ok()?).ok()
+}
+
+pub fn set_post_service(id: &str, v: Option<&Value>) -> Result<(), String> {
+    let c = conn();
+    match v {
+        Some(v) => c.execute("INSERT INTO post_services (id,secret_enc,updated_at) VALUES (?1,?2,?3) ON CONFLICT(id) DO UPDATE SET secret_enc=?2, updated_at=?3", params![id, crate::auth::encrypt_secret(&v.to_string()), now_f64()]),
+        None => c.execute("DELETE FROM post_services WHERE id=?1", params![id]),
+    }
+    .map(|_| ())
+    .map_err(|e| e.to_string())
 }
 
 pub fn update_scheduled_post(id: &str, status: &str, attempts: i64, last_error: &str, remote_post_id: &str, remote_url: &str, next_scheduled_for: Option<f64>) {
@@ -1433,8 +1715,36 @@ pub fn update_scheduled_post(id: &str, status: &str, attempts: i64, last_error: 
     }
 }
 
+/// Move a waiting post on to `status`. False when it isn't waiting any more or that couldn't be saved,
+/// and then it must not be sent.
+pub fn claim_post(id: &str, status: &str, attempts: i64) -> bool {
+    conn()
+        .execute(
+            "UPDATE publish_schedule SET status=?2, attempts=?3, last_error='', remote_post_id='', remote_url='', updated_at=?4 WHERE id=?1 AND status='scheduled'",
+            params![id, status, attempts, now_f64()],
+        )
+        .is_ok_and(|n| n == 1)
+}
+
+/// Does this account already have this clip, lined up, out, or maybe out? A failed post counts when
+/// its note says to look before trying again, because that one may be out too.
+pub fn has_live_post(clip_id: &str, account_id: &str) -> bool {
+    conn()
+        .query_row(
+            "SELECT 1 FROM publish_schedule WHERE clip_id=?1 AND account_id=?2 AND (status IN ('scheduled','posting','handed','ready','posted','unknown') OR (status='failed' AND last_error LIKE '%before you try again%')) LIMIT 1",
+            params![clip_id, account_id],
+            |_| Ok(()),
+        )
+        .is_ok()
+}
+
 pub fn delete_scheduled_post(id: &str) -> bool {
     conn().execute("DELETE FROM publish_schedule WHERE id=?1", params![id]).map(|n| n > 0).unwrap_or(false)
+}
+
+/// Delete a post only if it's still in the state it was last seen in.
+pub fn delete_post_if(id: &str, status: &str) -> bool {
+    conn().execute("DELETE FROM publish_schedule WHERE id=?1 AND status=?2", params![id, status]).is_ok_and(|n| n > 0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2134,7 +2444,10 @@ pub fn list_model_benchmarks() -> Vec<Value> {
 pub fn upsert_stream_monitor(channel_slug: &str, platform: &str, stream_url: &str, chat_threshold: i64, status: &str) -> Result<Value, String> {
     let id = short_id();
     let now = now_f64();
-    conn()
+    let c = conn();
+    // One row per creator: saving the watchlist again must not pile up copies.
+    let _ = c.execute("DELETE FROM stream_monitors WHERE channel_slug=?1 AND stream_url=?2", params![channel_slug, stream_url]);
+    c
         .execute(
             "INSERT INTO stream_monitors (id,channel_slug,platform,stream_url,chat_threshold,status,last_clip_at,created_at) VALUES (?1,?2,?3,?4,?5,?6,0,?7)",
             params![id, channel_slug, platform, stream_url, chat_threshold.max(3), status, now],
@@ -2640,8 +2953,17 @@ mod tests {
         assert_eq!(vers[0].version, 3);
         let j = get_job_on(&c, "J1").unwrap();
         assert_eq!(j.status, "running");
+        c.execute_batch(
+            "INSERT INTO vods (id, channel_slug, status, candidates_json, created_at, updated_at) VALUES ('VOD-A','ch','analyzing','[]',1,1), ('VOD-B','ch','analyzing','[{}]',1,1), ('VOD-C','ch','analyzing','[]',1,1);
+             UPDATE agent_jobs SET payload_json='{\"vod_id\":\"VOD-A\",\"also\":\"VOD-B\"}';",
+        )
+        .unwrap();
         assert_eq!(mark_interrupted_jobs_on(&c), 1);
         assert_eq!(get_job_on(&c, "J1").unwrap().status, "interrupted");
+        let v = |id: &str| c.query_row("SELECT status, signals_json FROM vods WHERE id=?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap();
+        assert!(v("VOD-A").0 == "failed" && v("VOD-A").1.contains("closed before"));
+        assert_eq!(v("VOD-B").0, "ready", "keeps the picks it had");
+        assert_eq!(v("VOD-C").0, "analyzing", "someone else's scan is left alone");
     }
 
     #[test]

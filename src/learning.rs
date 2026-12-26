@@ -3,6 +3,7 @@
 //! Taste Vault rules (with contradiction resolution).
 
 use crate::audio_lib::resolve_asset;
+use crate::captions::Segment;
 use crate::config::{exports_dir, uploads_dir};
 use crate::db::{self, ClipRecord, FeedbackEvent};
 use crate::harvester::parse_ytdlp_progress;
@@ -15,11 +16,13 @@ use crate::vault::{
     save_channel_profile, slugify, write_note,
 };
 use chrono::Utc;
+use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::LazyLock;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use uuid::Uuid;
 
@@ -132,6 +135,107 @@ fn r2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+/// Where each learnable plan setting lives in the channel profile that new clips start from:
+/// `(rule key, plan path, profile path)`.
+const CARRY: &[(&str, &str, &str)] = &[
+    ("bgm.volume", "bgm.volume", "audio.bgm.volume"),
+    ("bgm.ducking", "bgm.ducking.ratio", "audio.bgm.ducking.ratio"),
+    ("bgm.ducking", "bgm.ducking.threshold", "audio.bgm.ducking.threshold"),
+    ("pacing.silence_trim", "silence_trim.min_silence_sec", "pacing.min_silence_sec"),
+    ("captions.size", "captions.font_size", "captions.font_size"),
+    ("captions.words_per_chunk", "captions.words_per_chunk", "captions.words_per_chunk"),
+    ("captions.position", "captions.safe_y_px", "captions.safe_y_px"),
+    ("captions.enabled", "captions.enabled", "captions.enabled"),
+    ("captions.censor", "captions.censor", "captions.censor"),
+    ("sfx.hook", "sfx.hook.enabled", "audio.sfx.hook_enabled"),
+    ("audio.loudness", "audio.target_lufs", "audio.target_lufs"),
+];
+
+/// Human name of a learned edit setting.
+pub fn edit_label(rule_key: &str) -> &'static str {
+    match rule_key {
+        "bgm.volume" => "Music volume",
+        "bgm.ducking" => "Music dips under voices",
+        "pacing.silence_trim" => "Cut pauses longer than",
+        "captions.size" => "Caption size",
+        "captions.words_per_chunk" => "Words per caption",
+        "captions.position" => "Caption height",
+        "captions.enabled" => "Captions",
+        "captions.censor" => "Bleep swearing",
+        "sfx.hook" => "Opening sound",
+        "audio.loudness" => "Overall loudness",
+        _ => "Edit",
+    }
+}
+
+/// Make an accepted fix the channel's new starting point, so the *next* clip already has it.
+/// Remembers the previous value, so it can be forgotten again. Returns the rule keys carried over.
+pub fn carry_to_profile(channel_slug: &str, old_plan: &Value, new_plan: &Value, signals: &[RuleSignal]) -> Vec<String> {
+    let mut prof = load_channel_profile(channel_slug);
+    let mut carried: Vec<String> = Vec::new();
+    for (key, plan_path, prof_path) in CARRY {
+        let (was, now) = (get_path(old_plan, plan_path), get_path(new_plan, plan_path));
+        if now.is_null() || was == now || !signals.iter().any(|s| s.key == *key) {
+            continue;
+        }
+        let first_was = match prof["learned_edits"].get(*prof_path) {
+            Some(e) => e["was"].clone(), // keep the original, not the last step
+            None => get_path(&prof, prof_path).clone(),
+        };
+        prof = deep_merge_patch(&prof, &json!({ (*prof_path): now }));
+        if !prof["learned_edits"].is_object() {
+            prof["learned_edits"] = json!({});
+        }
+        prof["learned_edits"][*prof_path] = json!({"key": key, "value": now, "was": first_was, "at": Utc::now().to_rfc3339()});
+        if !carried.iter().any(|k| k == key) {
+            carried.push(key.to_string());
+        }
+    }
+    if !carried.is_empty() && save_channel_profile(channel_slug, &prof).is_err() {
+        return Vec::new();
+    }
+    carried
+}
+
+/// Settings new clips start with because of past feedback.
+pub fn learned_edits(channel_slug: &str) -> Vec<Value> {
+    let prof = load_channel_profile(channel_slug);
+    let mut out: Vec<Value> = Vec::new();
+    for (path, e) in prof["learned_edits"].as_object().into_iter().flatten() {
+        let key = e["key"].as_str().unwrap_or("");
+        if out.iter().any(|o| o["key"] == key) {
+            continue;
+        }
+        let shown = match (key, &e["value"]) {
+            ("bgm.ducking", _) => "on".to_string(),
+            ("bgm.volume", v) => format!("{:.0}%", v.as_f64().unwrap_or(0.0) * 100.0),
+            ("pacing.silence_trim", v) => format!("{}s", v.as_f64().unwrap_or(0.0)),
+            ("audio.loudness", v) => format!("{} LUFS", v.as_f64().unwrap_or(0.0)),
+            (_, Value::Bool(b)) => if *b { "on" } else { "off" }.to_string(),
+            (_, v) => v.to_string(),
+        };
+        out.push(json!({"key": key, "path": path, "label": edit_label(key), "value": shown}));
+    }
+    out
+}
+
+/// Forget one learned edit and restore what the setting was before any feedback.
+pub fn forget_edit(channel_slug: &str, rule_key: &str) -> Result<bool, String> {
+    let mut prof = load_channel_profile(channel_slug);
+    let hits: Vec<(String, Value)> = prof["learned_edits"].as_object().into_iter().flatten().filter(|(_, e)| e["key"] == rule_key).map(|(p, e)| (p.clone(), e["was"].clone())).collect();
+    if hits.is_empty() {
+        return Ok(false);
+    }
+    for (path, was) in &hits {
+        prof = deep_merge_patch(&prof, &json!({ (path.as_str()): was }));
+        if let Some(m) = prof["learned_edits"].as_object_mut() {
+            m.remove(path);
+        }
+    }
+    save_channel_profile(channel_slug, &prof)?;
+    Ok(true)
+}
+
 /// Concrete plan changes for one structured rule signal.
 pub fn patch_for_signal(plan: &Value, sig: &RuleSignal) -> (Map<String, Value>, String) {
     let mut p = Map::new();
@@ -201,22 +305,123 @@ pub fn patch_for_signal(plan: &Value, sig: &RuleSignal) -> (Map<String, Value>, 
             p.insert("audio.target_lufs".into(), json!(nv));
             format!("Target loudness {cur} → {nv} LUFS")
         }
+        "cut.start" | "cut.end" | "cut.length" => {
+            let mut cuts = plan["cuts"].as_array().cloned().unwrap_or_default();
+            let note = shift_cuts(&mut cuts, &sig.key, inc);
+            if !note.is_empty() {
+                p.insert("cuts".into(), json!(cuts));
+            }
+            note
+        }
         _ => String::new(),
     };
     (p, note)
 }
 
-/// Deterministic local fallback editor: natural-language critique → plan patch.
-pub fn heuristic_patch(plan: &Value, critique: &str) -> (Value, String) {
-    let mut patch = Map::new();
-    let mut notes = Vec::new();
-    for sig in classify_critique(critique) {
-        let (p, n) = patch_for_signal(plan, &sig);
+/// Re-trim a clip. `cut.start`/`cut.end` *increase* = show more on that side; `cut.length`
+/// *decrease* = shorter overall.
+fn shift_cuts(cuts: &mut [Value], key: &str, more: bool) -> String {
+    let (Some(s), Some(e)) = (cuts.first().and_then(|c| c["start"].as_f64()), cuts.last().and_then(|c| c["end"].as_f64())) else {
+        return String::new();
+    };
+    let len = e - s;
+    let (ns, ne) = match (key, more) {
+        ("cut.start", true) => ((s - 5.0).max(0.0), e),
+        ("cut.start", false) => (s + (len * 0.2).min(4.0), e),
+        ("cut.end", true) => (s, e + 5.0),
+        ("cut.end", false) => (s, e - (len * 0.2).min(4.0)),
+        (_, true) => ((s - len * 0.2).max(0.0), e + len * 0.3),
+        (_, false) => (s + len * 0.12, e - len * 0.23),
+    };
+    let last = cuts.len() - 1;
+    // Never let a trim invert one of several cuts.
+    if cuts[0]["end"].as_f64().is_some_and(|x| ns >= x - 0.5) || cuts[last]["start"].as_f64().is_some_and(|x| ne <= x + 0.5) {
+        return String::new();
+    }
+    cuts[0]["start"] = json!(r2(ns));
+    cuts[last]["end"] = json!(r2(ne));
+    format!("Re-trimmed the clip {len:.0}s → {:.0}s", ne - ns)
+}
+
+static CLAUSE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)[,.;!?\n]+|\b(?:and|but)\b").unwrap());
+/// Only "the beat", because games are full of people who beat something.
+static EDIT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:captions?|subtitles?|text|fonts?|pauses?|silences?|music|bgm|songs?|sound|sfx|(?:the|this|that) beats?)\b").unwrap());
+
+/// A critique of a finished clip without the parts about how it was edited. "The pauses are too
+/// long" doesn't mean the clip is, and "the music is boring" says nothing about the moment.
+fn about_the_moment(critique: &str) -> String {
+    if !EDIT_RE.is_match(critique) {
+        return critique.to_string();
+    }
+    CLAUSE_RE.split(critique).map(str::trim).filter(|c| !c.is_empty() && !EDIT_RE.is_match(c)).collect::<Vec<_>>().join(", ")
+}
+
+/// Trimming signals in a typed critique ("you cut off the punchline").
+pub fn trim_signals(critique: &str) -> Vec<RuleSignal> {
+    crate::taste::reasons_from_note(&about_the_moment(critique))
+        .iter()
+        .filter_map(|r| {
+            Some(match r.as_str() {
+                "too_long" => RuleSignal::new("cut.length", "decrease"),
+                "too_short" => RuleSignal::new("cut.length", "increase"),
+                "started_late" | "no_context" => RuleSignal::new("cut.start", "increase"),
+                "started_early" => RuleSignal::new("cut.start", "decrease"),
+                "cut_off" => RuleSignal::new("cut.end", "increase"),
+                "ends_late" => RuleSignal::new("cut.end", "decrease"),
+                _ => return None,
+            })
+        })
+        .collect()
+}
+
+/// Every signal in a critique: how it's edited plus how it's trimmed.
+fn all_signals(critique: &str) -> Vec<RuleSignal> {
+    let mut s = classify_critique(critique);
+    s.extend(trim_signals(critique));
+    s
+}
+
+/// Patch for several signals, each one building on the last (two trims must both count).
+fn patch_for_signals(plan: &Value, signals: &[RuleSignal]) -> (Map<String, Value>, Vec<String>) {
+    let (mut cur, mut patch, mut notes) = (plan.clone(), Map::new(), Vec::new());
+    for sig in signals {
+        let (p, n) = patch_for_signal(&cur, sig);
+        cur = deep_merge_patch(&cur, &Value::Object(p.clone()));
         patch.extend(p);
         if !n.is_empty() {
             notes.push(n);
         }
     }
+    (patch, notes)
+}
+
+/// Pass feedback on a finished clip back to the taste brain, when the clip came from a stream.
+fn teach_taste(clip: &ClipRecord, good: bool, note: &str) {
+    let src = &clip.plan["source_vod"];
+    let (Some(vod_id), Some(s), Some(e)) = (src["vod_id"].as_str(), src["start"].as_f64(), src["end"].as_f64()) else {
+        return;
+    };
+    let about = about_the_moment(note);
+    let reasons = crate::taste::reasons_from_note(&about);
+    let only_edit = about.trim().is_empty() && !note.trim().is_empty();
+    // "Music too loud" is about the edit; it must not count against the moment.
+    if good || !reasons.is_empty() || (clip.status == "trashed" && !only_edit && classify_critique(note).is_empty()) {
+        // Judging again replaces what was stored, and a trim made by hand has to outlive that.
+        let by_hand = db::list_judgements(&clip.channel_slug).into_iter().find(|j| j.vod_id == vod_id && (j.start - s).abs() < 0.051 && (j.end - e).abs() < 0.051).and_then(|j| j.fix);
+        if let Ok(mut j) = crate::wall::judge(vod_id, s, e, good, &reasons, &about)
+            && j.fix.is_none()
+        {
+            j.fix = crate::taste::keep_fix(by_hand, &j.reasons);
+            if j.fix.is_some() {
+                let _ = db::save_judgement(&j);
+            }
+        }
+    }
+}
+
+/// Deterministic local fallback editor: natural-language critique → plan patch.
+pub fn heuristic_patch(plan: &Value, critique: &str) -> (Value, String) {
+    let (patch, mut notes) = patch_for_signals(plan, &all_signals(critique));
     if notes.is_empty() {
         notes.push("Logged critique into channel Taste Vault".into());
     }
@@ -298,10 +503,26 @@ async fn propose_patch(channel_slug: &str, plan: &Value, probes: &Value, critiqu
     let msgs = json!([{"role": "system", "content": sys}, {"role": "user", "content": user_msg}]);
     let tags = json!({"channel": channel_slug, "role": if is_teacher { "teacher" } else { "student" }});
     let signals = classify_critique(critique);
+    let trims = trim_signals(critique);
     match chat_json(msgs, &ep, 0.25, Some(tags)).await {
         Ok((parsed, _)) => {
             let patch = if parsed["patch"].is_object() { parsed["patch"].clone() } else { json!({}) };
-            let (patch, fixes) = enforce_direction(plan, &patch, &signals);
+            let (mut patch, mut fixes) = enforce_direction(plan, &patch, &signals);
+            if !trims.is_empty() {
+                // Small local models invent timestamps; trims are always computed, never guessed.
+                let (cut, notes) = patch_for_signals(plan, &trims);
+                for (k, v) in cut {
+                    patch[k] = v;
+                }
+                fixes.extend(notes);
+            } else if let Some(m) = patch.as_object_mut() {
+                // Only touch the cut itself when the person named a time.
+                let timed = critique.chars().any(|c| c.is_ascii_digit());
+                m.retain(|k, _| timed || (k != "cuts" && !k.starts_with("cuts.")));
+            }
+            if let Some(m) = patch.as_object_mut() {
+                m.retain(|k, _| !k.starts_with("source_") && !k.starts_with("voice_line") && !k.starts_with("opener"));
+            }
             let mut reason = parsed["reasoning"].as_str().unwrap_or("Applied model patch").to_string();
             if !fixes.is_empty() {
                 reason.push_str(&format!(" ({})", fixes.join("; ")));
@@ -350,7 +571,75 @@ async fn render_probe_inspect(ctx: &JobCtx, plan: &Value, out: &Path, prof: &Val
         json!({})
     };
     vl["render"] = report.to_json();
+    // Which parts of the stream are in the clip, so a voice can follow its moment when they change.
+    vl["render"]["kept"] = json!(report.segments);
     Ok(Inspected { report, probes, vl })
+}
+
+/// Which second of the stream plays `at` seconds into a clip made of these pieces.
+fn in_stream(pieces: &[Segment], at: f64) -> Option<f64> {
+    let mut before = 0.0;
+    for p in pieces {
+        if at < before + p.out_len() {
+            return Some(p.src_start + (at - before).max(0.0) * p.speed);
+        }
+        before += p.out_len();
+    }
+    pieces.last().map(|p| p.src_end)
+}
+
+/// Where a second of the stream ends up in a clip made of these pieces. When it was cut out, that's
+/// where the clip goes on after it. When it plays more than once, it's the time closest to `was`.
+fn in_clip(pieces: &[Segment], t: f64, was: f64) -> f64 {
+    let (mut before, mut next) = (0.0, (f64::MAX, f64::MAX));
+    let mut hits: Vec<f64> = Vec::new();
+    for p in pieces {
+        if t >= p.src_start && t < p.src_end {
+            hits.push(before + (t - p.src_start) / p.speed.max(0.01));
+        }
+        if p.src_start > t && p.src_start < next.0 {
+            next = (p.src_start, before);
+        }
+        before += p.out_len();
+    }
+    hits.into_iter().min_by(|a, b| (a - was).abs().total_cmp(&(b - was).abs())).unwrap_or(next.1.min(before))
+}
+
+/// When the voice line starts in a clip made of these pieces. It stays on its moment, or as close to
+/// it as there's still room for.
+pub fn voice_start(plan: &Value, pieces: &[Segment]) -> Result<f64, String> {
+    let v = &plan["voice_line"];
+    let sec = v["duration_sec"].as_f64().unwrap_or(0.0);
+    let total: f64 = pieces.iter().map(Segment::out_len).sum();
+    // The same bit of slack as when a voice is added.
+    if sec > total + 0.25 {
+        return Err(format!("The voice takes {sec:.0} seconds to say, and the clip would be only {total:.0} long. Take the voice off or keep more of the clip."));
+    }
+    let was = v["at_sec"].as_f64().unwrap_or(0.0);
+    let at = v["stream_sec"].as_f64().map_or(was, |t| in_clip(pieces, t, was)).max(0.0);
+    Ok(if at + sec > total + 0.25 { (total - sec).max(0.0) } else { at })
+}
+
+/// Before a new version is made: note which moment of the stream the voice is on. Versions made
+/// before the kept parts were saved leave it where it was in the clip.
+fn hold_voice(plan: &mut Value, last: &Value) {
+    let kept: Vec<Segment> = serde_json::from_value(last["render"]["kept"].clone()).unwrap_or_default();
+    if let Some(t) = plan["voice_line"]["at_sec"].as_f64().and_then(|at| in_stream(&kept, at)) {
+        plan["voice_line"]["stream_sec"] = json!(t);
+    }
+}
+
+/// After it's made: save where the voice is in this version.
+fn settle_voice(plan: &mut Value, pieces: &[Segment]) {
+    if !plan["voice_line"].is_object() {
+        return;
+    }
+    if let Ok(at) = voice_start(plan, pieces) {
+        plan["voice_line"]["at_sec"] = json!(r2(at));
+    }
+    if let Some(v) = plan["voice_line"].as_object_mut() {
+        v.remove("stream_sec");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -370,6 +659,7 @@ pub async fn job_import_render(ctx: &JobCtx, payload: &Value) -> Result<Value, S
     ensure_channel_vault(&cslug, &cslug, "General", &pipeline, &[], &layout);
     let prof = load_channel_profile(&cslug);
     let mut plan = default_plan(&pipeline, &prof, &src, &title, &layout);
+    let from_stream = payload["vod"]["vod_id"].as_str().and_then(db::get_vod);
 
     ctx.progress(3.0, "Probing source media...");
     let s2 = src.clone();
@@ -383,6 +673,14 @@ pub async fn job_import_render(ctx: &JobCtx, payload: &Value) -> Result<Value, S
         }
     } else if src_dur > 0.0 {
         plan["beats"][0]["duration_sec"] = json!(src_dur.clamp(1.0, 180.0));
+    }
+    if pipeline == "vod_clip" && (from_stream.is_some() || matches!(layout.as_str(), "auto" | "fit")) {
+        ctx.progress(5.0, "Looking for the streamer's face...");
+        let cuts = plan["cuts"].as_array().cloned().unwrap_or_default();
+        let start = cuts.iter().filter_map(|c| c["start"].as_f64()).fold(f64::MAX, f64::min);
+        let end = cuts.iter().filter_map(|c| c["end"].as_f64()).fold(0.0, f64::max);
+        let cam = serde_json::from_value(payload["cam"].clone()).ok();
+        plan["composition"] = crate::facecam::shape_clip(Path::new(&src), start.min(end), end, &layout, cam, from_stream.as_ref()).await;
     }
     if let Some(src_info) = payload["vod"].as_object() {
         plan["source_vod"] = Value::Object(src_info.clone());
@@ -446,6 +744,7 @@ pub fn apply_verdict(clip_id: &str, verdict: &str, critique: &str) -> Result<Val
         other => return Err(format!("Verdict {other} must go through the critique job")),
     }
     let saved = db::upsert_clip(&updated)?;
+    teach_taste(&saved, verdict == "APPROVE", critique);
     db::log_feedback(&FeedbackEvent {
         clip_id,
         channel_slug: &cslug,
@@ -477,6 +776,9 @@ pub async fn job_critique(ctx: &JobCtx, payload: &Value) -> Result<Value, String
     ctx.progress(4.0, if use_teacher { "Frontier Teacher drafting a patch..." } else { "Local Student drafting a patch..." });
     let (patch, mut reasoning, engine_lbl, prompt_used) = propose_patch(&cslug, &clip.plan, &clip.probes, &critique, use_teacher).await;
     let mut new_plan = deep_merge_patch(&clip.plan, &patch);
+    // What the person asked for, before any automatic retries change things they never mentioned.
+    let asked_plan = new_plan.clone();
+    hold_voice(&mut new_plan, &clip.vl_report);
     ctx.progress(10.0, &format!("Patch: {}", reasoning.chars().take(120).collect::<String>()));
 
     if clip.source_path.is_empty() || !Path::new(&clip.source_path).exists() {
@@ -507,6 +809,7 @@ pub async fn job_critique(ctx: &JobCtx, payload: &Value) -> Result<Value, String
         ins = render_probe_inspect(ctx, &new_plan, &out, &prof, &rules, &critique, true).await?;
         reasoning.push_str(&format!(" | Auto-retry {}: {ar}", attempt + 1));
     }
+    settle_voice(&mut new_plan, &ins.report.segments);
 
     log_dpo_pair(&cslug, &prompt_used, &new_plan, &clip.plan, &critique, &engine_lbl);
 
@@ -517,6 +820,8 @@ pub async fn job_critique(ctx: &JobCtx, payload: &Value) -> Result<Value, String
             signals.push(s);
         }
     }
+    let carried = carry_to_profile(&cslug, &clip.plan, &asked_plan, &signals);
+    teach_taste(&clip, false, &critique);
     let actor = if engine_lbl.starts_with("teacher") { "teacher" } else { "human" };
     let ts_slug = Utc::now().format("%Y%m%d-%H%M%S");
     let rule = record_learned_rule(
@@ -568,6 +873,7 @@ pub async fn job_critique(ctx: &JobCtx, payload: &Value) -> Result<Value, String
         "reasoning": reasoning,
         "engine": engine_lbl,
         "escalated_to_teacher": use_teacher,
+        "carried_over": carried,
         "rule": rule,
         "version_note": note,
         "summary": format!("v{new_ver}: {}", reasoning.chars().take(140).collect::<String>())
@@ -649,24 +955,53 @@ pub async fn job_manual_edit(ctx: &JobCtx, payload: &Value) -> Result<Value, Str
     let clip = db::get_clip(clip_id).ok_or_else(|| format!("Clip {clip_id} not found"))?;
     let cslug = clip.channel_slug.clone();
     let prof = load_channel_profile(&cslug);
-    let new_plan = sanitize_manual_plan(&clip.plan, &payload["plan"], &cslug);
+    // A voice line, opening words or a look belong to this one clip; there's no editing taste to learn.
+    let extra = ["voice_line", "opener", "captions", "composition", "words", "extras"].into_iter().find_map(|k| payload.get(k).map(|v| (k, v)));
+    let mut new_plan = if let Some((k, line)) = extra {
+        let mut p = clip.plan.clone();
+        p[k] = line.clone();
+        // A new shape is for the whole clip, so what the Studio set on single cuts goes.
+        if k == "composition"
+            && let Some(cuts) = p.get_mut("cuts").and_then(Value::as_array_mut)
+        {
+            for c in cuts.iter_mut().filter_map(Value::as_object_mut) {
+                for own in ["layout_mode", "facecam_crop", "gameplay_crop", "fit_crop", "focus_x"] {
+                    c.remove(own);
+                }
+            }
+        }
+        p
+    } else {
+        sanitize_manual_plan(&clip.plan, &payload["plan"], &cslug)
+    };
     if new_plan == clip.plan {
         return Err("No changes in the manual edit".into());
     }
+    hold_voice(&mut new_plan, &clip.vl_report);
     let new_ver = clip.version + 1;
     let out = export_path(&cslug, clip_id, new_ver);
     let rules = get_compiled_context(&cslug, &note_txt);
-    let ins = render_probe_inspect(ctx, &new_plan, &out, &prof, &rules, &note_txt, true).await?;
+    // New words or a new look don't need a second opinion from the vision model, which is slow and fills the graphics card.
+    let mut ins = render_probe_inspect(ctx, &new_plan, &out, &prof, &rules, &note_txt, extra.is_none()).await?;
+    settle_voice(&mut new_plan, &ins.report.segments);
+    if extra.is_some() {
+        let render = ins.vl["render"].take();
+        ins.vl = clip.vl_report.clone();
+        ins.vl["render"] = render;
+    }
 
     let prompt = format!(
         "TASTE VAULT:\n{}\n\nCURRENT PLAN:\n{}\n\nCRITIQUE:\n{note_txt}",
         get_compiled_context(&cslug, &note_txt),
         serde_json::to_string_pretty(&clip.plan).unwrap_or_default()
     );
+    let mut rule = None;
+    if extra.is_none() {
     log_dpo_pair(&cslug, &prompt, &new_plan, &clip.plan, &note_txt, "human-gold");
     log_critic_label(&cslug, clip_id, &clip.probes, "MANUAL_EDIT", &note_txt);
     let signals = signals_from_plan_diff(&clip.plan, &new_plan);
-    let rule = record_learned_rule(
+    carry_to_profile(&cslug, &clip.plan, &new_plan, &signals);
+    rule = record_learned_rule(
         &cslug,
         &NewRule {
             subfolder: "patterns",
@@ -693,6 +1028,7 @@ pub async fn job_manual_edit(ctx: &JobCtx, payload: &Value) -> Result<Value, Str
         new_plan: &new_plan,
         distilled_by: "human-gold",
     });
+    }
     let saved = db::upsert_clip(&ClipRecord {
         status: "pending".into(),
         version: new_ver,
@@ -754,6 +1090,7 @@ pub async fn job_reference_clone(ctx: &JobCtx, payload: &Value) -> Result<Value,
             let rdir = uploads_dir().join("references").join(&cslug);
             fs::create_dir_all(&rdir).map_err(|e| e.to_string())?;
             let out = rdir.join(format!("ref_{}.mp4", &Uuid::new_v4().simple().to_string()[..8]));
+            crate::installer::ready_for_link(ctx, &url).await;
             ytdlp_download(ctx, &url, &out, 2.0, 40.0).await?;
             out
         }
@@ -883,6 +1220,45 @@ mod tests {
         assert_eq!(p["cuts"][0]["start"], 0.0);
         assert_eq!(p["cuts"][0]["speed"], 2.0);
         assert_eq!(p["audio"]["target_lufs"], -8.0);
+    }
+
+    #[test]
+    fn complaints_about_the_edit_leave_the_moment_alone() {
+        for say in ["the pauses are too long", "captions stay on screen too long", "The music is boring", "the beat is lame"] {
+            assert!(trim_signals(say).is_empty(), "{say}");
+            assert!(crate::taste::reasons_from_note(&about_the_moment(say)).is_empty(), "{say}");
+        }
+        // Only that part of what was said is skipped.
+        assert_eq!(trim_signals("the music is boring and it started too late"), vec![RuleSignal::new("cut.start", "increase")]);
+        assert_eq!(trim_signals("Too long. Captions are fine"), vec![RuleSignal::new("cut.length", "decrease")]);
+        assert_eq!(trim_signals("you cut off before he beat the boss"), vec![RuleSignal::new("cut.end", "increase")]);
+        let plan = json!({"cuts": [{"start": 10.0, "end": 40.0}], "silence_trim": {"min_silence_sec": 0.4}});
+        let (p, _) = heuristic_patch(&plan, "the pauses are too long");
+        assert!(p["cuts"].is_null() && p["silence_trim.min_silence_sec"].as_f64().unwrap() < 0.4, "{p}");
+    }
+
+    #[test]
+    fn a_voice_follows_its_moment() {
+        let s = |a: f64, b: f64| Segment { src_start: a, src_end: b, speed: 1.0 };
+        let (old, new) = (json!({"render": {"kept": [s(100.0, 130.0)]}}), [s(100.0, 110.0), s(116.0, 130.0)]);
+        let moved = |at: f64, last: &Value, pieces: &[Segment]| {
+            let mut p = json!({"voice_line": {"at_sec": at, "duration_sec": 3.0}});
+            hold_voice(&mut p, last);
+            settle_voice(&mut p, pieces);
+            assert!(p["voice_line"]["stream_sec"].is_null());
+            p["voice_line"]["at_sec"].as_f64().unwrap()
+        };
+        assert_eq!(moved(26.0, &old, &new), 20.0);
+        assert_eq!(moved(5.0, &old, &new), 5.0);
+        assert_eq!(moved(12.0, &old, &new), 10.0, "its moment was cut, so it goes where the clip carries on");
+        assert_eq!(moved(26.0, &old, &[s(100.0, 128.0)]), 25.0, "no room for all of it any more");
+        assert_eq!(moved(26.0, &json!({}), &new), 21.0, "a version from before this still keeps its voice");
+        assert_eq!(moved(7.5, &old, &[s(100.0, 130.0)]), 7.5);
+        assert!(voice_start(&json!({"voice_line": {"at_sec": 0.0, "duration_sec": 3.0}}), &[s(0.0, 2.0)]).unwrap_err().contains("Take the voice off"));
+        let mut none = json!({"cuts": []});
+        hold_voice(&mut none, &old);
+        settle_voice(&mut none, &new);
+        assert_eq!(none, json!({"cuts": []}));
     }
 
     #[test]

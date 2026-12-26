@@ -2,6 +2,50 @@
 
 All notable changes to **CutLoop** are documented in this file.
 
+## [1.9.0] - not released yet
+
+### Added
+- **The clip wall** is the front page. Paste a stream, get the best moments as cards, tap Good or Bad.
+- **Clips viewers made.** CutLoop finds the Twitch clips people made of a stream, places each one by its sound, and offers those first. It works for recordings and YouTube uploads too, once you type the Twitch name.
+- **Clips I like.** Paste a link to a clip you wish you'd made. The AI on your PC reads it before judging new moments.
+- **New channel**: five taps to a plan with a niche, names, first videos and settings that suit your PC. "Pick for me" on every question.
+- **Numbers**: views, uploads and channels in one place, what to do next, and which habits go with more views. It stays quiet when luck could explain it.
+- **Notes**: 48 starter notes on niches, formats, skills and platforms, plus your own. Plain files that open in Obsidian.
+- **Study a niche** reads YouTube's public search and says how it looks.
+- **Go online** puts the dashboard on your own domain through Cloudflare. It needs a CutLoop password first.
+- **Terminal version**: `cutloop start`, `status`, `track`, `study`, `tell`, `notes`, `address` and `ui`.
+- **Caption looks**: 16 to pick from, each playing on your own stream. Make your own, use your own fonts, share one as a small file.
+- **Change a clip** without starting over: cross out words, fix spelling, another shape, zoom, progress bar, a name, or go back to an older version.
+- **The face finder** frames the camera and the game by itself. Draw the box yourself if it's wrong. On Windows it uses the one built into Windows.
+- **Search** everything that was said and clip it. **Make all** turns every Good into a clip in one tap.
+- **Game mode** waits while a game is full screen. **Free up space** shows what's using the disk.
+- **Posting calendar**, **voices**, **titles and first lines**, and a choice of **writing AI**.
+- One-line installers for Windows, Windows Server, Mac, Linux, Linux servers and Proxmox. Each checks the download against its checksum.
+- Builds for Linux on ARM and Macs with Intel.
+
+### Changed
+- **Guesses are called guesses.** When nobody clipped or replayed a stream, CutLoop looks for stretches that stay lively, and an AI that reads what was said nudges the order. On 20 streams it had never seen, 14.5% of these picks were moments viewers had clipped. The old way got 10.5% and luck gets 5.7%, so that's not clearly better than before.
+- **The replay graph counts for real.** On YouTube, the parts viewers went back to now come before any guess. They used to be one hint among several, and on a real two-hour stream only two of ten picks used them. Now all ten do.
+- **Fewer picks, honest reasons.** Ten a stream instead of 24. A card says who clipped it, or that it's a guess. "Suddenly loud" is gone.
+- **YouTube links work again.** YouTube now makes downloaders run its own script. CutLoop fetches the small helper for that (Deno, from its official releases, checksum checked), also if you installed CutLoop before this version. If a download fails, it updates its downloader and tries once more.
+- **Captions on a Mac.** Homebrew's usual FFmpeg can't draw them any more, so making a clip failed. CutLoop now installs and uses the full one, and notices when the FFmpeg you have can't do captions.
+- **The listener is offered when it's missing.** CutLoop used to assume a speech server was running on your computer, so the Clips page never told you the listener wasn't installed. If you do run your own on port 8080, put its address in the settings.
+- A stream that was being scanned when CutLoop closed no longer says "analyzing" forever.
+- Twitch and YouTube downloads fetch several pieces at once, about 3.6 times faster on one real stream.
+- **New AI picks.** One model now writes and looks, so there's one download, and each pick fits its computer. The old list had two names Ollama doesn't have, and a 9.3 GB model for 8 GB cards.
+- **Lighter.** On one real clip with four cuts, making the video went from 2.5 GB of memory to 0.8 GB. Checking a finished 19 second clip takes about a third of the processor time it did. Long streams are listened to ten minutes at a time, helper programs run at low priority, and the AI leaves the graphics card 45 seconds after it's done.
+- New installs keep everything in one folder (`%LOCALAPPDATA%\CutLoop`, `~/Library/Application Support/CutLoop` or `~/.local/share/cutloop`). If you already have CutLoop data next to the program or in the folder you start it from, it stays there.
+- The Linux server installer sets a password. It used to put CutLoop on your network with no lock.
+- CutLoop warns you when it's open to your network without a password.
+- The old Studio moved to `/studio`.
+- **Automatic posts follow your YouTube privacy setting.** It's private unless you change it.
+- **No double posts.** Auto-schedule skips a clip that an account already has or may already have, and CutLoop never sends a post it couldn't mark as being sent.
+- **Late posts wait for you.** If the PC was off for days, CutLoop asks for a new time instead of sending them all at once.
+- **Upgrading from 1.8.0.** The installers find your old folder and keep using it.
+- **Your own AI stays.** Setting up another channel no longer replaces a saved Claude, Gemini or other AI and its key.
+- **Learning.** "Perfect" keeps a trim you made by hand, and a complaint about captions, pauses or music no longer counts against the moment.
+- **Docker** keeps your own caption looks, fonts, music and AI models when you rebuild it. If you added files to an older container, copy them out before you rebuild.
+
 ## [1.8.0] - 2026-12-02
 
 ### Added

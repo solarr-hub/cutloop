@@ -33,7 +33,7 @@ pub fn channel_dir(slug: &str) -> PathBuf {
     vault_dir().join("channels").join(slugify(slug))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VaultNote {
     pub rel_path: String,
     pub id: String,
@@ -767,7 +767,7 @@ pub fn consolidate_channel_rules(channel_slug: &str) -> Result<String, String> {
         format!("compiled_at: {now}"),
         format!("tags: [rules, compiled, {cslug}]"),
         "---".to_string(),
-        format!("# Compiled Rules — {}", prof["display_name"].as_str().unwrap_or(&cslug)),
+        format!("# What CutLoop learned for {}", prof["display_name"].as_str().unwrap_or(&cslug)),
         String::new(),
         "## Core Targets".into(),
         "- Inherits universal physics from [[core_rules]].".into(),

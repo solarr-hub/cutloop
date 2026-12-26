@@ -178,7 +178,7 @@ pub async fn run_workflow_for_clip(workflow_id: &str, clip_id: &str, dry_run: bo
                 });
                 let accounts: Vec<db::SocialAccount> = db::list_social_accounts(Some(&clip.channel_slug))
                     .into_iter()
-                    .filter(|a| a.enabled)
+                    .filter(|a| a.enabled && a.platform != "reminder")
                     .collect();
                 let now = db::now_f64();
                 let day_key = Utc::now().format("%Y-%m-%d").to_string();
@@ -188,7 +188,7 @@ pub async fn run_workflow_for_clip(workflow_id: &str, clip_id: &str, dry_run: bo
                     outcomes.push(browser_publisher::build_mobile_ready_pack(&clip, &pkg, "youtube_shorts"));
                 } else {
                     for acc in &accounts {
-                        if db::check_and_record_published_hash(&hash, &acc.id, &clip.id, &acc.platform, false) {
+                        if db::has_live_post(&clip.id, &acc.id) || db::check_and_record_published_hash(&hash, &acc.id, &clip.id, &acc.platform, false) {
                             outcomes.push(json!({"account": acc.account_name, "skipped": "Duplicate clip already published/scheduled to this account"}));
                             continue;
                         }
@@ -197,13 +197,17 @@ pub async fn run_workflow_for_clip(workflow_id: &str, clip_id: &str, dry_run: bo
                                 let iso = chrono::DateTime::from_timestamp(slot as i64, 0)
                                     .map(|dt| dt.to_rfc3339())
                                     .unwrap_or_default();
-                                let res = browser_publisher::publish_with_fallback(acc, &clip, &pkg, &iso, &run_id, &drivers, dry_run).await;
+                                // For real: the posting queue sends it, once, and checks that it went out.
+                                let res = if dry_run {
+                                    browser_publisher::publish_with_fallback(acc, &clip, &pkg, &iso, &run_id, &drivers, true).await
+                                } else {
+                                    db::create_scheduled_post(&clip.id, &clip.channel_slug, &acc.id, &acc.platform, slot).map(|p| json!({"driver": "queue", "post_id": p.id}))
+                                };
                                 match res {
                                     Ok(out) => {
                                         if !dry_run {
                                             db::check_and_record_published_hash(&hash, &acc.id, &clip.id, &acc.platform, true);
                                             db::update_rate_limit_after_post(&acc.id, &day_key, slot);
-                                            let _ = db::create_scheduled_post(&clip.id, &clip.channel_slug, &acc.id, &acc.platform, slot);
                                         }
                                         outcomes.push(json!({"account": acc.account_name, "platform": acc.platform, "scheduled_for": iso, "result": out}));
                                     }

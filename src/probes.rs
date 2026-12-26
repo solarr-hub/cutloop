@@ -94,6 +94,15 @@ pub fn media_duration(path: &Path) -> f64 {
     duration_from_meta(&ffprobe_json(path))
 }
 
+/// Width and height as shown, with a phone video's rotation applied.
+pub fn picture_size(path: &Path) -> Option<(f64, f64)> {
+    let meta = ffprobe_json(path);
+    let v = meta["streams"].as_array()?.iter().find(|s| s["codec_type"] == "video")?;
+    let (w, h) = (v["width"].as_f64()?, v["height"].as_f64()?);
+    let turned = v["side_data_list"].as_array().into_iter().flatten().filter_map(|d| d["rotation"].as_f64()).any(|r| (r.abs() - 90.0).abs() < 1.0 || (r.abs() - 270.0).abs() < 1.0);
+    (w > 0.0 && h > 0.0).then_some(if turned { (h, w) } else { (w, h) })
+}
+
 pub fn has_audio_stream(path: &Path) -> bool {
     ffprobe_json(path)["streams"]
         .as_array()
@@ -153,12 +162,20 @@ fn compute_sharpness(video_path: &Path) -> f64 {
         return 50.0;
     };
     let out_pat = tmp.path().join("s_%02d.jpg");
-    let _ = crate::util::cmd("ffmpeg")
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(video_path)
-        .args(["-vf", "fps=1/4,scale=360:-2", "-frames:v", "5"])
-        .arg(&out_pat)
-        .output();
+    // Key frames alone are enough here, and skip decoding the whole clip. A clip too short for that is cheap anyway.
+    for only in [&["-skip_frame", "nokey"][..], &[]] {
+        let _ = crate::util::cmd("ffmpeg")
+            .args(["-y", "-hide_banner", "-loglevel", "error"])
+            .args(only)
+            .arg("-i")
+            .arg(video_path)
+            .args(["-vf", "fps=1/4,scale=360:-2", "-frames:v", "5"])
+            .arg(&out_pat)
+            .output();
+        if tmp.path().join("s_01.jpg").is_file() {
+            break;
+        }
+    }
     let mut scores = Vec::new();
     if let Ok(entries) = std::fs::read_dir(tmp.path()) {
         for entry in entries.flatten() {
@@ -190,7 +207,7 @@ pub fn run_signal_probes(video_path: &Path) -> Value {
     let fps = vstream["r_frame_rate"].as_str().and_then(parse_frame_rate).unwrap_or(30.0);
 
     // Audio loudness (volumedetect + EBU R128) + dead-air detection in a single pass
-    let stderr = if has_audio {
+    let listen = || if has_audio {
         crate::util::cmd("ffmpeg")
             .args(["-hide_banner", "-nostats", "-i"])
             .arg(video_path)
@@ -201,25 +218,31 @@ pub fn run_signal_probes(video_path: &Path) -> Value {
     } else {
         String::new()
     };
+    // Visual scene-cut cadence. Frames nothing else is built from are skipped: the same cuts for a third of the work.
+    let look = || {
+        crate::util::cmd("ffmpeg")
+            .args(["-hide_banner", "-nostats", "-skip_frame", "noref", "-skip_loop_filter", "all", "-i"])
+            .arg(video_path)
+            .args(["-vf", "scale=320:-2:flags=fast_bilinear,select='gt(scene,0.28)',showinfo", "-an", "-f", "null", "-"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stderr).to_string())
+            .unwrap_or_default()
+    };
+    let (stderr, sc_err, sharpness) = std::thread::scope(|s| {
+        let (a, b) = (s.spawn(listen), s.spawn(look));
+        let sharp = compute_sharpness(video_path);
+        (a.join().unwrap_or_default(), b.join().unwrap_or_default(), sharp)
+    });
     let (mean_db, max_db) = parse_volumedetect(&stderr);
     let (lufs, lra, true_peak) = parse_ebur128_summary(&stderr);
     let silences = parse_silences(&stderr, dur);
     let dead_air: f64 = silences.iter().map(|(s, e)| e - s).sum();
     let silence_ratio = if dur > 0.0 { round_to(dead_air / dur, 3) } else { 0.0 };
 
-    // Visual scene-cut cadence
-    let sc_err = crate::util::cmd("ffmpeg")
-        .args(["-hide_banner", "-nostats", "-i"])
-        .arg(video_path)
-        .args(["-vf", "scale=320:-2,select='gt(scene,0.28)',showinfo", "-an", "-f", "null", "-"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stderr).to_string())
-        .unwrap_or_default();
     let cuts = count_scene_cuts(&sc_err);
     let cuts_per_min = if dur > 0.0 { round_to((cuts as f64 / dur) * 60.0, 1) } else { 0.0 };
 
     let size_mb = std::fs::metadata(video_path).map(|m| round_to(m.len() as f64 / (1024.0 * 1024.0), 2)).unwrap_or(0.0);
-    let sharpness = compute_sharpness(video_path);
     let peak_ref = true_peak.unwrap_or(max_db);
 
     json!({

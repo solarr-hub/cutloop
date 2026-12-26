@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CutLoop</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#24101d">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="manifest" href="/static/manifest.json">
+<link rel="stylesheet" href="/static/wall.css">
+<link rel="stylesheet" href="/static/hub.css">
+</head>
+<body>
+<form id="lock" class="lock" hidden>
+  <h1>CutLoop is locked</h1>
+  <label for="lockPass">Password</label>
+  <input id="lockPass" type="password" autocomplete="current-password" required>
+  <button class="btn go">Unlock</button>
+  <p id="lockErr" role="alert"></p>
+</form>
+<div id="app" hidden>
+  <header class="top">
+    <a class="logo" href="/" aria-label="CutLoop home">
+      <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M35 13.5A15.5 15.5 0 1 0 39.5 24" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="butt"/><path class="cut" d="M29 5l15 13" stroke-width="4"/></svg>
+      CutLoop
+    </a>
+    <nav class="pages" aria-label="Pages"><a href="/">Clips</a><a href="/numbers">Numbers</a><a href="/notes">Notes</a><a href="/address">Go online</a><a href="/start">New<span>&nbsp;channel</span></a></nav>
+  </header>
+  <main id="page" class="page"></main>
+</div>
+<div id="toast" class="toast" role="status" hidden></div>
+<script src="/static/hub.js"></script>
+</body>
+</html>

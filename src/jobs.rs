@@ -27,6 +27,7 @@ pub const KNOWN_KINDS: &[&str] = &[
     "manual_edit",
     "reference_clone",
     "vod_harvest",
+    "like_clip",
     "publish_package",
     "pack_install",
     "pack_generate",
@@ -239,6 +240,7 @@ async fn run_handler(ctx: &JobCtx, job: &JobRecord) -> Result<Value, String> {
         "manual_edit" => crate::learning::job_manual_edit(ctx, &job.payload).await,
         "reference_clone" => crate::learning::job_reference_clone(ctx, &job.payload).await,
         "vod_harvest" => crate::harvester::job_harvest(ctx, &job.payload).await,
+        "like_clip" => crate::judge::job_like(ctx, &job.payload).await,
         "install_deps" => crate::installer::job_install(ctx, &job.payload).await,
         "publish_package" => crate::publisher::job_package(ctx, &job.payload).await,
         "pack_install" => crate::packs::job_pack_install(ctx, &job.payload).await,
@@ -274,6 +276,12 @@ pub async fn execute(job: JobRecord) {
     }
 }
 
+/// Whether a job waits for a game to end. Installing something was asked for just now, and posting
+/// has a time to keep.
+fn gives_way(kind: &str) -> bool {
+    !matches!(kind, "install_deps" | "publish_package")
+}
+
 async fn run_permitted(sem: Arc<Semaphore>, job: JobRecord) {
     let Ok(permit) = sem.acquire_owned().await else { return };
     tokio::spawn(async move {
@@ -301,6 +309,24 @@ pub fn start_workers() {
     for j in db::jobs_with_status("queued") {
         let _ = tx.send(j.id);
     }
+    // Jobs that give way to a game wait in a line of their own, so an install is never stuck behind them.
+    let (later, mut waiting) = mpsc::unbounded_channel::<String>();
+    let (sem_later, mut shutdown_later) = (sem.clone(), shutdown_signal());
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_later.changed() => break,
+                msg = waiting.recv() => {
+                    let Some(id) = msg else { break };
+                    crate::calm::wait().await;
+                    // That can take hours, so look again.
+                    let Some(job) = db::get_job(&id) else { continue };
+                    if job.status != "queued" { continue; }
+                    run_permitted(sem_later.clone(), job).await;
+                }
+            }
+        }
+    });
     let mut shutdown = shutdown_signal();
     tokio::spawn(async move {
         loop {
@@ -310,7 +336,11 @@ pub fn start_workers() {
                     let Some(id) = msg else { break };
                     let Some(job) = db::get_job(&id) else { continue };
                     if job.status != "queued" { continue; }
-                    run_permitted(sem.clone(), job).await;
+                    if gives_way(&job.kind) {
+                        let _ = later.send(id);
+                    } else {
+                        run_permitted(sem.clone(), job).await;
+                    }
                 }
             }
         }

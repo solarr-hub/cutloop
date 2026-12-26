@@ -1,0 +1,54 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The two Windows machines are Windows Server 2022 and 2025.
+        os: [windows-2022, windows-2025, ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: FFmpeg
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get update -q && sudo apt-get install -yq ffmpeg ;;
+            # The plain one can't draw captions. This is also what CutLoop installs on a Mac.
+            macOS) brew install ffmpeg-full && echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH" ;;
+            Windows) choco install ffmpeg -y --no-progress ;;
+          esac
+      - run: cargo test --locked
+      - name: Run it from nothing
+        shell: bash
+        run: |
+          export CUTLOOP_HOME="$RUNNER_TEMP/home"
+          cargo run --locked -- version
+          printf 'cars\n1\n\n\nTest channel\n' | cargo run --locked -- start
+          cargo run --locked -- status
+
+  scripts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck scripts/*.sh
+      # People paste install.ps1 straight from the web, where a byte order mark at the start breaks it.
+      # Reading the bytes matters: Get-Content would hide the mark.
+      - name: install.ps1 can be pasted
+        shell: pwsh
+        run: |
+          $bytes = [IO.File]::ReadAllBytes("$PWD/scripts/install.ps1")
+          if ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { throw 'install.ps1 starts with a byte order mark. Save it as UTF-8 without one.' }
+          [scriptblock]::Create([Text.Encoding]::UTF8.GetString($bytes)) | Out-Null

@@ -104,13 +104,9 @@ pub async fn dub_clip_to_language(clip: &ClipRecord, lang_code: &str, voice_over
 // ---------------------------------------------------------------------------
 
 pub fn detect_chat_hype_spike(messages: &[String], threshold: usize) -> Value {
-    let hype_words = ["clip it", "clip", "wtf", "lmao", "no way", "insane", "omg", "bruh", "crazy", "w", "pog"];
     let hits = messages
         .iter()
-        .filter(|m| {
-            let l = m.to_lowercase();
-            hype_words.iter().any(|w| l.contains(w))
-        })
+        .filter(|m| crate::chat::is_hype(m))
         .count();
     json!({
         "total_messages": messages.len(),

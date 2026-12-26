@@ -45,7 +45,7 @@ impl Segment {
 // Style
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CaptionStyle {
     pub enabled: bool,
     pub font: String,
@@ -55,7 +55,8 @@ pub struct CaptionStyle {
     pub outline_color: String,
     pub outline: f64,
     pub shadow: f64,
-    /// `pure_white` | `karaoke` | `highlight`
+    /// `pure_white` (whole line) | `karaoke` (fills up) | `highlight` (one word lit) | `build` (words appear)
+    #[serde(rename = "style")]
     pub mode: String,
     pub words_per_chunk: usize,
     pub safe_y_px: i64,
@@ -67,6 +68,28 @@ pub struct CaptionStyle {
     pub censor_level: String,
     pub profanity_extra: Vec<String>,
     pub profanity_allow: Vec<String>,
+    /// Which look this came from, for showing it as picked.
+    pub look: String,
+    pub italic: bool,
+    pub spacing: f64,
+    /// Lean in degrees, positive leans up to the right.
+    pub tilt: f64,
+    /// How the words arrive: `none` | `rise` | `slam` | `bounce` | `shake`
+    pub motion: String,
+    /// Size of the lit word in percent.
+    pub active_scale: u32,
+    /// `none` | `word` (behind the lit word) | `line` (behind everything)
+    pub boxed: String,
+    pub box_color: String,
+    /// Glow size in pixels, 0 = off.
+    pub glow: f64,
+    pub glow_color: String,
+    /// Red and cyan ghost images this many pixels apart, 0 = off.
+    pub split: f64,
+    /// Lit-word colours used in turn, one per caption. Empty = `highlight_color`.
+    pub palette: Vec<String>,
+    /// Always colour the strongest word of a caption.
+    pub keywords: bool,
 }
 
 impl Default for CaptionStyle {
@@ -89,8 +112,31 @@ impl Default for CaptionStyle {
             censor_level: "standard".into(),
             profanity_extra: Vec::new(),
             profanity_allow: Vec::new(),
+            look: String::new(),
+            italic: false,
+            spacing: 0.0,
+            tilt: 0.0,
+            motion: "none".into(),
+            active_scale: 112,
+            boxed: "none".into(),
+            box_color: "#7A3CFF".into(),
+            glow: 0.0,
+            glow_color: "#00E0FF".into(),
+            split: 0.0,
+            palette: Vec::new(),
+            keywords: false,
         }
     }
+}
+
+/// Everything a look decides. Swearing, on/off and the rest stay as the channel has them.
+pub const LOOK_KEYS: &[&str] = &[
+    "look", "style", "font", "font_size", "color", "highlight_color", "outline_color", "outline", "shadow", "words_per_chunk", "safe_y_px", "uppercase", "italic", "spacing", "tilt", "motion",
+    "active_scale", "boxed", "box_color", "glow", "glow_color", "split", "palette", "keywords",
+];
+
+fn is_color(c: &str) -> bool {
+    c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|x| x.is_ascii_hexdigit())
 }
 
 fn str_list(v: &Value) -> Vec<String> {
@@ -108,11 +154,27 @@ impl CaptionStyle {
         let mode = match mode.as_str() {
             "white" | "pure_white" | "plain" => "pure_white".to_string(),
             "karaoke" => "karaoke".to_string(),
+            "build" => "build".to_string(),
             _ => "highlight".to_string(),
         };
+        let num = |k: &str, def: f64, lo: f64, hi: f64| c[k].as_f64().filter(|v| v.is_finite()).unwrap_or(def).clamp(lo, hi);
+        let one_of = |k: &str, all: &[&str]| c[k].as_str().filter(|v| all.contains(v)).unwrap_or(all[0]).to_string();
         CaptionStyle {
+            look: s("look", "").chars().filter(|c| c.is_alphanumeric() || *c == '-').take(60).collect(),
+            italic: c["italic"].as_bool().unwrap_or(false),
+            spacing: num("spacing", 0.0, -5.0, 30.0),
+            tilt: num("tilt", 0.0, -15.0, 15.0),
+            motion: one_of("motion", &["none", "rise", "slam", "bounce", "shake"]),
+            active_scale: num("active_scale", d.active_scale as f64, 80.0, 160.0) as u32,
+            boxed: one_of("boxed", &["none", "word", "line"]),
+            box_color: s("box_color", &d.box_color),
+            glow: num("glow", 0.0, 0.0, 40.0),
+            glow_color: s("glow_color", &d.glow_color),
+            split: num("split", 0.0, 0.0, 20.0),
+            palette: c["palette"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|v| is_color(v)).take(8).map(String::from).collect(),
+            keywords: c["keywords"].as_bool().unwrap_or(false),
             enabled: c["enabled"].as_bool().unwrap_or(d.enabled),
-            font: s("font", &d.font),
+            font: s("font", &d.font).chars().filter(|c| !c.is_control() && !matches!(c, ',' | '{' | '}' | '\\')).take(80).collect(),
             font_size: c["font_size"].as_u64().map(|v| v.clamp(24, 220) as u32).unwrap_or(d.font_size),
             color: s("color", &d.color),
             highlight_color: s("highlight_color", &d.highlight_color),
@@ -327,28 +389,73 @@ fn display_word(w: &Word, style: &CaptionStyle) -> String {
     ass_escape(&t)
 }
 
+/// Words worth colouring on their own: numbers, shouting, and things people say when it goes off.
+fn strength(word: &str) -> usize {
+    const LOUD: &[&str] = &[
+        "never", "always", "insane", "crazy", "impossible", "worst", "best", "dead", "died", "killed", "won", "lost", "win", "free", "secret", "money", "million", "thousand", "hundred", "zero", "huge", "broken",
+        "banned", "holy", "clutch", "finally", "unbelievable", "nothing", "everything", "literally", "wow", "god",
+    ];
+    let t = normalize_token(word);
+    if t.chars().any(|c| c.is_ascii_digit()) {
+        return 100;
+    }
+    if LOUD.contains(&t.as_str()) {
+        return 60;
+    }
+    if word.trim_end().ends_with('!') { 40 + t.len() } else { 0 }
+}
+
+/// Which layer of a caption is being written.
+#[derive(Clone, Copy, PartialEq)]
+enum Layer {
+    Box,
+    Glow,
+    Ghost,
+    Text,
+}
+
 /// Build a complete `.ass` subtitle file for a 1080x1920 vertical render.
 pub fn build_ass(words: &[Word], style: &CaptionStyle) -> String {
+    build_ass_on(words, style, 1920)
+}
+
+/// The same on a canvas 1080 wide and `height` tall.
+pub fn build_ass_on(words: &[Word], style: &CaptionStyle, height: u32) -> String {
     let (primary, secondary) = if style.mode == "karaoke" {
         (ass_color(&style.highlight_color), ass_color(&style.color))
     } else {
         (ass_color(&style.color), ass_color(&style.highlight_color))
     };
     let mut out = String::new();
-    out.push_str("[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 0\nScaledBorderAndShadow: yes\nYCbCr Matrix: TV.709\n\n");
+    out.push_str(&format!("[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: {height}\nWrapStyle: 0\nScaledBorderAndShadow: yes\nYCbCr Matrix: TV.709\n\n"));
     out.push_str("[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n");
+    let font = style.font.replace(',', " ");
+    let (ital, sp, size) = (if style.italic { -1 } else { 0 }, style.spacing, style.font_size);
     out.push_str(&format!(
-        "Style: Default,{},{},{primary},{secondary},{},&H80000000,-1,0,0,0,100,100,0,0,1,{:.1},{:.1},5,70,70,0,1\n\n",
-        style.font.replace(',', " "),
-        style.font_size,
+        "Style: Default,{font},{size},{primary},{secondary},{},&H80000000,-1,{ital},0,0,100,100,{sp:.1},0,1,{:.1},{:.1},5,70,70,0,1\n",
         ass_color(&style.outline_color),
         style.outline,
         style.shadow
     ));
-    out.push_str("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+    if style.boxed != "none" {
+        out.push_str(&format!("Style: Box,{font},{size},{primary},{secondary},{},&H80000000,-1,{ital},0,0,100,100,{sp:.1},0,3,{:.1},0,5,70,70,0,1\n", ass_color(&style.box_color), (size as f64 * 0.15).max(8.0)));
+    }
+    out.push_str("\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
 
-    let pos = format!("{{\\an5\\pos(540,{})}}", style.safe_y_px);
-    let hl = ass_color(&style.highlight_color);
+    let mut layers = Vec::new();
+    if style.boxed != "none" {
+        layers.push(Layer::Box);
+    }
+    if style.glow > 0.0 {
+        layers.push(Layer::Glow);
+    }
+    if style.split > 0.0 {
+        layers.push(Layer::Ghost);
+    }
+    layers.push(Layer::Text);
+    // Growing the whole line and one word at once would fight over the same setting.
+    let scale = if matches!(style.motion.as_str(), "slam" | "bounce") { 100 } else { style.active_scale };
+
     let chunks = chunk_words(words, style.words_per_chunk, 0.65);
     for (ci, chunk) in chunks.iter().enumerate() {
         let start = chunk[0].start;
@@ -356,38 +463,125 @@ pub fn build_ass(words: &[Word], style: &CaptionStyle) -> String {
         let next_start = chunks.get(ci + 1).map(|c| c[0].start).unwrap_or(f64::MAX);
         let end = natural_end.min(next_start).max(start + 0.05);
         let texts: Vec<String> = chunk.iter().map(|w| display_word(w, style)).collect();
-        match style.mode.as_str() {
-            "pure_white" => {
-                out.push_str(&format!("Dialogue: 0,{},{},Default,,0,0,0,,{pos}{}\n", ass_time(start), ass_time(end), texts.join(" ")));
-            }
-            "karaoke" => {
-                let mut line = String::new();
-                for (i, w) in chunk.iter().enumerate() {
-                    let until = chunk.get(i + 1).map(|n| n.start).unwrap_or(w.end);
-                    let k = (((until - w.start).max(0.01)) * 100.0).round() as u64;
-                    if i > 0 {
-                        line.push(' ');
-                    }
-                    line.push_str(&format!("{{\\kf{k}}}{}", texts[i]));
-                }
-                out.push_str(&format!("Dialogue: 0,{},{},Default,,0,0,0,,{pos}{line}\n", ass_time(start), ass_time(end)));
-            }
-            _ => {
-                // Highlight: one event per active word, active word recolored + popped.
-                for (i, w) in chunk.iter().enumerate() {
-                    let ws = if i == 0 { start } else { w.start };
-                    let we = chunk.get(i + 1).map(|n| n.start).unwrap_or(end).min(end).max(ws + 0.02);
-                    let line: Vec<String> = texts
-                        .iter()
-                        .enumerate()
-                        .map(|(j, t)| if j == i { format!("{{\\c{hl}\\fscx112\\fscy112}}{t}{{\\r}}") } else { t.clone() })
-                        .collect();
-                    out.push_str(&format!("Dialogue: 0,{},{},Default,,0,0,0,,{pos}{}\n", ass_time(ws), ass_time(we), line.join(" ")));
+        let hl = ass_color(if style.palette.is_empty() { &style.highlight_color } else { &style.palette[ci % style.palette.len()] });
+        let key = if style.keywords { (0..chunk.len()).max_by_key(|i| (strength(&chunk[*i].text), chunk.len() - i)).filter(|i| strength(&chunk[*i].text) > 0) } else { None };
+
+        // Whole-line styles get one event, the others one per word.
+        let frames: Vec<(f64, f64, Option<usize>)> = if matches!(style.mode.as_str(), "pure_white" | "karaoke") {
+            vec![(start, end, None)]
+        } else {
+            (0..chunk.len())
+                .map(|i| {
+                    let ws = if i == 0 { start } else { chunk[i].start };
+                    (ws, chunk.get(i + 1).map(|n| n.start).unwrap_or(end).min(end).max(ws + 0.02), Some(i))
+                })
+                .collect()
+        };
+        for (fi, (ws, we, active)) in frames.iter().enumerate() {
+            for (li, layer) in layers.iter().enumerate() {
+                let body: Vec<String> = texts
+                    .iter()
+                    .enumerate()
+                    .map(|(j, t)| {
+                        let lit = *active == Some(j);
+                        let hidden = style.mode == "build" && active.is_some_and(|a| j > a);
+                        let (mut on, mut off) = (String::new(), String::new());
+                        if hidden {
+                            on.push_str("\\alpha&HFF&");
+                            // `\alpha` sets all four at once, so put back what this layer had.
+                            off.push_str(match layer {
+                                Layer::Box => "\\1a&HFF&\\3a&HFF&",
+                                Layer::Glow => "\\1a&HFF&\\3a&H00&\\4a&HFF&",
+                                _ => "\\1a&H00&\\3a&H00&\\4a&H80&",
+                            });
+                        } else {
+                            if lit && scale != 100 {
+                                on.push_str(&format!("\\fscx{scale}\\fscy{scale}"));
+                                off.push_str("\\fscx100\\fscy100");
+                            }
+                            match layer {
+                                Layer::Text if lit || (active.is_none() && key == Some(j) && style.mode != "karaoke") || (style.mode == "build" && key == Some(j)) => {
+                                    on.push_str(&format!("\\c{hl}"));
+                                    off.push_str(&format!("\\c{primary}"));
+                                }
+                                Layer::Box if style.boxed == "line" || lit => {
+                                    on.push_str("\\3a&H00&");
+                                    off.push_str("\\3a&HFF&");
+                                }
+                                Layer::Glow if lit && !style.palette.is_empty() => {
+                                    on.push_str(&format!("\\3c{hl}"));
+                                    off.push_str(&format!("\\3c{}", ass_color(&style.glow_color)));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if style.mode == "karaoke" {
+                            let w = &chunk[j];
+                            let until = chunk.get(j + 1).map(|n| n.start).unwrap_or(w.end);
+                            on.push_str(&format!("\\kf{}", ((until - w.start).max(0.01) * 100.0).round() as u64));
+                            if *layer != Layer::Box {
+                                off.clear();
+                            }
+                        }
+                        if on.is_empty() { t.clone() } else if off.is_empty() { format!("{{{on}}}{t}") } else { format!("{{{on}}}{t}{{{off}}}") }
+                    })
+                    .collect();
+                // A box behind the whole line has to cover the spaces too.
+                let body = if *layer == Layer::Box && style.boxed == "line" { format!("{{\\3a&H00&}}{}", texts.join(" ")) } else { body.join(" ") };
+                let ghosts: &[(f64, &str)] = if *layer == Layer::Ghost { &[(-1.0, "&H003C2BFF"), (1.0, "&H00FFE600")] } else { &[(0.0, "")] };
+                for (dx, tint) in ghosts {
+                    let x = 540.0 + dx * style.split;
+                    let base = match layer {
+                        Layer::Box => "\\1a&HFF&\\3a&HFF&".to_string(),
+                        Layer::Glow => format!("\\1a&HFF&\\4a&HFF&\\bord{:.0}\\blur{:.0}\\3c{}", style.glow * 0.8, style.glow, ass_color(&style.glow_color)),
+                        Layer::Ghost => format!("\\c{tint}\\bord0\\shad0"),
+                        Layer::Text => String::new(),
+                    };
+                    let place = arrive(style, x, fi == 0, (*we - *ws) * 1000.0);
+                    let style_name = if *layer == Layer::Box { "Box" } else { "Default" };
+                    out.push_str(&format!("Dialogue: {li},{},{},{style_name},,0,0,0,,{{\\an5{place}{base}}}{body}\n", ass_time(*ws), ass_time(*we)));
                 }
             }
         }
     }
     out
+}
+
+/// Position, lean, and how the caption moves in. Only its first word's event moves.
+fn arrive(style: &CaptionStyle, x: f64, first: bool, ms: f64) -> String {
+    let (y, lean) = (style.safe_y_px, style.tilt);
+    let mut s = if first && style.motion == "rise" { format!("\\move({x:.0},{},{x:.0},{y},0,{:.0})\\fad(80,0)", y + 46, ms.min(130.0)) } else { format!("\\pos({x:.0},{y})") };
+    if lean != 0.0 {
+        s.push_str(&format!("\\frz{lean:.1}"));
+    }
+    if first {
+        let t = |of: f64| (ms.min(200.0) * of).round();
+        match style.motion.as_str() {
+            "slam" => s.push_str(&format!("\\fscx165\\fscy165\\t(0,{},\\fscx100\\fscy100)", t(0.55))),
+            "bounce" => s.push_str(&format!("\\fscx62\\fscy62\\t(0,{},\\fscx114\\fscy114)\\t({},{},\\fscx100\\fscy100)", t(0.5), t(0.5), t(0.9))),
+            _ => {}
+        }
+    }
+    if style.motion == "shake" {
+        let t = |of: f64| (ms.min(240.0) * of).round();
+        s.push_str(&format!("\\t(0,{},\\frz{:.1})\\t({},{},\\frz{:.1})\\t({},{},\\frz{:.1})", t(0.25), lean + 3.0, t(0.25), t(0.65), lean - 3.0, t(0.65), t(1.0), lean));
+    }
+    s
+}
+
+/// Add one more style, next to the others. Never by the events: a packed font sits right before them,
+/// and anything put there is read as part of the font.
+pub fn add_style(ass: &str, style: &str) -> String {
+    ass.replacen("\nStyle: ", &format!("\nStyle: {style}\nStyle: "), 1)
+}
+
+/// Add the opening words to a subtitle file: a label near the top for the first `secs` seconds.
+pub fn with_opener(ass: &str, text: &str, secs: f64, style: &CaptionStyle) -> String {
+    let text = text.split_whitespace().map(|w| if style.censor && is_profane(w, style) { mask_word(w) } else { w.to_string() }).collect::<Vec<_>>().join(" ");
+    // Cream label, dark words, so it never reads as one more caption.
+    let look = format!("Opener,{},84,&H0019102A,&H0019102A,&H00CFE3F6,&H00CFE3F6,-1,0,0,0,100,100,0,0,3,20,0,8,110,110,330,1", style.font.replace(',', " "));
+    let out = add_style(ass, &look);
+    format!("{out}Dialogue: 5,{},{},Opener,,0,0,0,,{{\\fad(90,180)}}{}\n", ass_time(0.0), ass_time(secs), ass_escape(&text))
 }
 
 /// SubRip captions (for platform uploads), censored like the burned-in captions.
@@ -502,9 +696,9 @@ pub fn transcript_cache_path(media: &Path) -> PathBuf {
     media.with_file_name(format!(".{stem}.{len}-{mtime}.transcript.json"))
 }
 
-async fn extract_wav(media: &Path, dest: &Path) -> Result<(), String> {
+async fn extract_wav(media: &Path, dest: &Path, from: f64, len: f64) -> Result<(), String> {
     let out = crate::util::tokio_cmd("ffmpeg")
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-ss", &format!("{from:.3}"), "-t", &format!("{len:.3}"), "-i"])
         .arg(media)
         .args(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
         .arg(dest)
@@ -570,35 +764,148 @@ async fn transcribe_whisper_cpp(wav: &Path) -> Result<Transcript, String> {
     Ok(parse_whisper_cpp_json(&v))
 }
 
-/// Is any STT backend configured?
+/// Up to 1.8.0, saving the settings page also saved this address, server or not.
+const OLD_STT_URL: &str = "http://127.0.0.1:8080/v1";
+
+/// Is there something to listen with: the installed listener, or a server somebody set up?
 pub fn stt_configured() -> bool {
     let s = load_settings();
+    let server = !s.stt_base_url.is_empty();
+    // The old address only counts if something answers there.
+    let answers = || {
+        s.stt_base_url.trim_end_matches('/') != OLD_STT_URL
+            || std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], 8080)), Duration::from_millis(200)).is_ok()
+    };
     match s.stt_provider.as_str() {
         "none" | "off" | "disabled" => false,
-        "whisper_cpp" => !s.whisper_cpp_model.trim().is_empty(),
-        "openai" => !s.stt_base_url.trim().is_empty(),
-        _ => !s.stt_base_url.trim().is_empty() || !s.whisper_cpp_model.trim().is_empty(),
+        "whisper_cpp" => crate::installer::whisper_ready(),
+        "openai" => server,
+        _ => crate::installer::whisper_ready() || (server && answers()),
     }
+}
+
+/// Long recordings are heard ten minutes at a time, so memory stays flat and a crash loses little.
+const PIECE_SEC: f64 = 600.0;
+/// Each piece hears a little past its edges, so a word on the seam is whole in one of them.
+const SEAM_SEC: f64 = 3.0;
+
+async fn cached(path: &Path) -> Option<Transcript> {
+    serde_json::from_str(&tokio::fs::read_to_string(path).await.ok()?).ok()
+}
+
+fn part_cache_path(media: &Path, from: f64, to: f64) -> PathBuf {
+    let whole = transcript_cache_path(media);
+    let name = whole.file_name().map(|n| n.to_string_lossy().replace(".transcript.json", &format!(".{from:.0}-{to:.0}.part.json"))).unwrap_or_default();
+    whole.with_file_name(name)
 }
 
 /// Transcribe a media file with word timestamps (cached next to the media, keyed by size+mtime).
 pub async fn transcribe(media: &Path) -> Result<Transcript, String> {
+    transcribe_with(media, |_| ()).await
+}
+
+/// Like [`transcribe`], telling `heard` what share is done (0..1) after every piece.
+pub async fn transcribe_with(media: &Path, heard: impl Fn(f64)) -> Result<Transcript, String> {
     let cache = transcript_cache_path(media);
-    if let Ok(raw) = tokio::fs::read_to_string(&cache).await
-        && let Ok(t) = serde_json::from_str::<Transcript>(&raw) {
-            return Ok(t);
+    if let Some(t) = cached(&cache).await {
+        return Ok(t);
+    }
+    let m = media.to_path_buf();
+    let dur = tokio::task::spawn_blocking(move || crate::probes::media_duration(&m)).await.unwrap_or(0.0);
+    let result = if dur <= PIECE_SEC * 1.5 {
+        hear(media, 0.0, 1e6).await?
+    } else {
+        let pieces = (dur / PIECE_SEC).round().max(1.0) as usize;
+        let mut all = Transcript::default();
+        let mut parts = Vec::new();
+        for i in 0..pieces {
+            crate::calm::wait().await;
+            let (from, to) = (i as f64 * PIECE_SEC, if i + 1 == pieces { dur } else { (i + 1) as f64 * PIECE_SEC });
+            let part = part_cache_path(media, from, to);
+            let t = match cached(&part).await {
+                Some(t) => t,
+                None => {
+                    let t = hear(media, (from - SEAM_SEC).max(0.0), if i + 1 == pieces { 1e6 } else { to + SEAM_SEC }).await?;
+                    let _ = tokio::fs::write(&part, serde_json::to_vec(&t).unwrap_or_default()).await;
+                    t
+                }
+            };
+            parts.push(part);
+            all.engine = t.engine;
+            join_piece(&mut all.words, t.words, from, if i + 1 == pieces { f64::MAX } else { to });
+            heard((i + 1) as f64 / pieces as f64);
         }
+        all.text = all.words.iter().map(|w| w.text.trim()).collect::<Vec<_>>().join(" ");
+        for p in parts {
+            let _ = tokio::fs::remove_file(p).await;
+        }
+        all
+    };
+    if let Ok(raw) = serde_json::to_string(&result) {
+        let _ = tokio::fs::write(&cache, raw).await;
+    }
+    Ok(result)
+}
+
+/// Keep a piece's own words: the ones whose middle is inside it.
+fn join_piece(all: &mut Vec<Word>, piece: Vec<Word>, from: f64, to: f64) {
+    let last = all.last().map(|w| (normalize_token(&w.text), w.start));
+    let mine = piece.into_iter().filter(|w| { let mid = (w.start + w.end) / 2.0; mid >= from && mid < to });
+    // Two listens can disagree by a hair about a word on the seam.
+    all.extend(mine.skip_while(|w| last.as_ref().is_some_and(|(t, s)| (w.start - s).abs() < 0.3 && normalize_token(&w.text) == *t)));
+}
+
+/// Just the words between two times. Uses the whole transcript when there is one, and otherwise
+/// listens to that part only: a 30-second clip shouldn't need a five-hour listen.
+pub async fn transcribe_part(media: &Path, start: f64, end: f64) -> Result<Transcript, String> {
+    let within = |mut t: Transcript| {
+        t.words.retain(|w| w.end > start - 0.5 && w.start < end + 0.5);
+        t.text = t.words.iter().map(|w| w.text.trim()).collect::<Vec<_>>().join(" ");
+        t
+    };
+    if let Some(t) = cached(&transcript_cache_path(media)).await {
+        return Ok(within(t));
+    }
+    let (from, to) = ((start - 2.0).max(0.0).floor(), (end + 2.0).ceil());
+    let part = part_cache_path(media, from, to);
+    if let Some(t) = cached(&part).await {
+        return Ok(within(t));
+    }
+    let t = hear(media, from, to).await?;
+    let _ = tokio::fs::write(&part, serde_json::to_vec(&t).unwrap_or_default()).await;
+    Ok(within(t))
+}
+
+/// "five" and "-star" are one word on screen.
+fn whole_words(words: Vec<Word>) -> Vec<Word> {
+    let mut out: Vec<Word> = Vec::with_capacity(words.len());
+    for w in words {
+        let t = w.text.trim();
+        match out.last_mut() {
+            Some(p) if t.starts_with('-') && t.chars().nth(1).is_some_and(char::is_alphanumeric) && w.start - p.end < 0.15 => {
+                p.text = format!("{}{t}", p.text.trim_end());
+                p.end = w.end;
+            }
+            _ => out.push(w),
+        }
+    }
+    out
+}
+
+/// Listen to one stretch, with word times on the media's own clock.
+async fn hear(media: &Path, from: f64, to: f64) -> Result<Transcript, String> {
     let s = load_settings();
     if matches!(s.stt_provider.as_str(), "none" | "off" | "disabled") {
         return Err("Speech-to-text disabled (STT_PROVIDER=none)".into());
     }
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let wav = tmp.path().join("audio.wav");
-    extract_wav(media, &wav).await?;
+    extract_wav(media, &wav, from, to - from).await?;
 
-    let result = match s.stt_provider.as_str() {
+    let mut result = match s.stt_provider.as_str() {
         "openai" => transcribe_openai(&wav).await,
         "whisper_cpp" => transcribe_whisper_cpp(&wav).await,
+        _ if s.stt_base_url.is_empty() => transcribe_whisper_cpp(&wav).await,
         _ => match transcribe_openai(&wav).await {
             Ok(t) => Ok(t),
             Err(http_err) => transcribe_whisper_cpp(&wav)
@@ -606,8 +913,10 @@ pub async fn transcribe(media: &Path) -> Result<Transcript, String> {
                 .map_err(|cli_err| format!("No STT backend available. HTTP: {http_err} | whisper.cpp: {cli_err}")),
         },
     }?;
-    if let Ok(raw) = serde_json::to_string(&result) {
-        let _ = tokio::fs::write(&cache, raw).await;
+    result.words = whole_words(result.words);
+    for w in &mut result.words {
+        w.start += from;
+        w.end += from;
     }
     Ok(result)
 }
@@ -719,6 +1028,57 @@ mod tests {
     }
 
     #[test]
+    fn looks_draw_the_layers_they_ask_for() {
+        let words = vec![w(0.0, 0.4, "he"), w(0.4, 0.8, "got"), w(0.8, 1.2, "900")];
+        let of = |v: Value| build_ass(&words, &CaptionStyle::from_value(&v));
+        let lines = |a: &str| a.matches("Dialogue:").count();
+
+        let boxed = of(json!({"boxed": "word"}));
+        assert_eq!(lines(&boxed), 6, "a box and the text for each word");
+        assert!(boxed.contains("Style: Box,") && boxed.contains("Dialogue: 0,") && boxed.contains("Dialogue: 1,"));
+
+        let all = of(json!({"boxed": "line", "glow": 12, "split": 5, "style": "white"}));
+        assert_eq!(lines(&all), 5, "box, glow, two ghosts, text");
+
+        // Words still to come are there but invisible, so nothing jumps sideways as they appear.
+        let build = of(json!({"style": "build"}));
+        assert_eq!(lines(&build), 3);
+        assert!(build.lines().filter(|l| l.starts_with("Dialogue")).all(|l| l.contains("HE") && l.contains("900")));
+        assert_eq!(build.matches("\\alpha&HFF&").count(), 3);
+
+        // Numbers stand out when asked.
+        assert!(of(json!({"style": "white", "keywords": true, "highlight_color": "#112233"})).contains("{\\c&H00332211}900"));
+        assert!(!of(json!({"style": "white", "highlight_color": "#112233"})).contains("&H00332211}900"));
+        // One colour per caption, in turn.
+        let pal = of(json!({"words_per_chunk": 1, "palette": ["#FF0000", "nonsense", "#00FF00"]}));
+        assert!(pal.contains("&H000000FF}HE") && pal.contains("&H0000FF00}GOT") && pal.contains("&H000000FF}900"));
+        for m in ["rise", "slam", "bounce", "shake"] {
+            assert_ne!(of(json!({"motion": m})), of(json!({})), "{m} does something");
+        }
+        assert_eq!(of(json!({"motion": "explode", "boxed": "circle"})), of(json!({})), "unknown values are ignored");
+    }
+
+    #[test]
+    fn a_look_cannot_smuggle_commands_into_the_subtitle_file() {
+        let st = CaptionStyle::from_value(&json!({"font": "Evil,99,&H{\\pos(0,0)}\nDialogue: 0", "tilt": 900, "glow": -4, "look": "../x", "color": "}{\\fs900"}));
+        assert!(!st.font.contains([',', '{', '}', '\\', '\n']));
+        assert_eq!((st.tilt, st.glow, st.look.as_str()), (15.0, 0.0, "x"));
+        let ass = build_ass(&[w(0.0, 0.4, "hi")], &st);
+        assert_eq!(ass.lines().filter(|l| l.starts_with("Dialogue:")).count(), 1);
+        assert!(!ass.contains("fs900"));
+    }
+
+    #[test]
+    fn a_style_survives_being_saved_and_read_back() {
+        let st = CaptionStyle::from_value(&json!({"enabled": true, "style": "karaoke", "boxed": "line", "palette": ["#ABCDEF"], "motion": "slam", "tilt": 3.5, "keywords": true}));
+        let v = serde_json::to_value(&st).unwrap();
+        assert_eq!(CaptionStyle::from_value(&v), st);
+        for k in LOOK_KEYS {
+            assert!(!v[*k].is_null(), "{k} is saved");
+        }
+    }
+
+    #[test]
     fn style_from_profile_value() {
         let st = CaptionStyle::from_value(&json!({"enabled": true, "style": "white", "words_per_chunk": 9, "safe_y_px": 5000, "censor_mode": "MUTE", "profanity_extra": ["Heck"]}));
         assert!(st.enabled);
@@ -750,5 +1110,17 @@ mod tests {
     fn srt_is_censored() {
         let srt = build_srt(&[w(0.0, 0.5, "oh"), w(0.5, 1.0, "shit")], &CaptionStyle::default());
         assert!(srt.starts_with("1\n00:00:00,000 --> 00:00:01,000\noh s***"));
+    }
+
+    #[test]
+    fn pieces_join_without_losing_or_doubling_a_word() {
+        let w = |t: &str, s: f64, e: f64| Word { start: s, end: e, text: t.into() };
+        let mut all = Vec::new();
+        join_piece(&mut all, vec![w("one", 598.0, 598.4), w("seam", 599.6, 600.1), w("late", 601.0, 601.5)], 0.0, 600.0);
+        // The next piece heard "seam" a touch later, on its own side of the line.
+        join_piece(&mut all, vec![w("one", 598.0, 598.4), w("Seam", 599.75, 600.3), w("late", 601.0, 601.5)], 600.0, f64::MAX);
+        assert_eq!(all.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["one", "seam", "late"]);
+        let j = whole_words(vec![w("five", 0.0, 0.3), w("-star", 0.3, 0.6), w("- no", 1.0, 1.2), w("-", 1.3, 1.4), w("’cause", 3.0, 3.4)]);
+        assert_eq!(j.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["five-star", "- no", "-", "’cause"]);
     }
 }

@@ -134,7 +134,7 @@ pub fn fallback_package(clip: &ClipRecord, transcript: &str, profile: &Value) ->
     let mut tags: Vec<String> = kws.iter().take(5).cloned().collect();
     tags.extend(niche_tags(profile));
     let hook: String = transcript.split_whitespace().take(18).collect::<Vec<_>>().join(" ");
-    let title = if clip.title.trim().is_empty() { kws.first().cloned().unwrap_or_else(|| "Must-see moment".into()) } else { clip.title.trim().to_string() };
+    let title = if clip.title.trim().is_empty() { kws.first().cloned().unwrap_or_else(|| "Must-see moment".into()) } else { crate::titles::without_time(clip.title.trim()).to_string() };
     let desc = if hook.is_empty() { format!("{title} — watch till the end!") } else { format!("{hook}… 👀 Watch till the end!") };
     let base = json!({"title": title, "description": desc, "hashtags": tags});
     let mut platforms = serde_json::Map::new();
@@ -159,7 +159,7 @@ pub async fn generate_package(clip: &ClipRecord, ctx: &JobCtx) -> Value {
     let vault = get_compiled_context(&clip.channel_slug, &format!("{} titles hashtags", clip.title));
     let ep = editor_endpoint(Some(&profile));
     ctx.progress(40.0, &format!("Writing platform copy with {}...", ep.model));
-    let sys = "You are CutLoop's short-form packaging strategist. Write scroll-stopping, honest copy (no clickbait lies). Return STRICT JSON: {\"youtube_shorts\":{\"title\":\"<=70 chars\",\"description\":\"...\",\"hashtags\":[\"#..\"]},\"tiktok\":{\"description\":\"caption\",\"hashtags\":[]},\"instagram_reels\":{\"description\":\"caption\",\"hashtags\":[]}}";
+    let sys = format!("You are CutLoop's short-form packaging strategist. Write honest copy that makes people stop scrolling. {} Return STRICT JSON: {{\"youtube_shorts\":{{\"title\":\"<=70 chars\",\"description\":\"...\",\"hashtags\":[\"#..\"]}},\"tiktok\":{{\"description\":\"caption\",\"hashtags\":[]}},\"instagram_reels\":{{\"description\":\"caption\",\"hashtags\":[]}}}}", crate::titles::RULES);
     let user = format!(
         "CHANNEL: {} ({})\nCLIP TITLE: {}\nTASTE VAULT:\n{}\n\nTRANSCRIPT:\n{}",
         profile["display_name"].as_str().unwrap_or(&clip.channel_slug),
@@ -387,7 +387,7 @@ pub async fn push_webhook(clip: &ClipRecord, pkg: &Value) -> Result<Value, Strin
         mac.update(body.as_bytes());
         req = req.header("X-CutLoop-Signature", format!("sha256={}", hex::encode(mac.finalize().into_bytes())));
     }
-    let resp = req.body(body).send().await.map_err(|e| format!("Webhook unreachable: {e}"))?;
+    let resp = req.body(body).send().await.map_err(|e| format!("Webhook unreachable: {}", e.without_url()))?;
     let code = resp.status().as_u16();
     let text = resp.text().await.unwrap_or_default();
     if code >= 400 {
@@ -868,7 +868,8 @@ pub async fn push_to_account(acc: &db::SocialAccount, clip: &ClipRecord, pkg: &V
                 "package": pkg
             }))
             .map_err(|e| e.to_string())?;
-            let resp = http(30)?.post(url).header("Content-Type", "application/json").body(body).send().await.map_err(|e| e.to_string())?;
+            // The address is the secret here, so it stays out of the message.
+            let resp = http(30)?.post(url).header("Content-Type", "application/json").body(body).send().await.map_err(|e| e.without_url().to_string())?;
             let code = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
             if code >= 400 {
@@ -1057,7 +1058,7 @@ async fn push_instagram_account(clip: &ClipRecord, pkg: &Value, creds: &Value) -
         Ok(r) => r.json().await.unwrap_or(json!({})),
         Err(e) => {
             db::revoke_one_time_token(&one_time_tok);
-            return Err(e.to_string());
+            return Err(e.without_url().to_string());
         }
     };
     let Some(container_id) = create["id"].as_str() else {
@@ -1073,7 +1074,8 @@ async fn push_instagram_account(clip: &ClipRecord, pkg: &Value, creds: &Value) -
             .query(&[("fields", "status_code"), ("access_token", access)])
             .send()
             .await
-            .map_err(|e| e.to_string())?
+            // The token is in the address, so the address stays out of the message.
+            .map_err(|e| e.without_url().to_string())?
             .json()
             .await
             .unwrap_or(json!({}));
@@ -1093,7 +1095,7 @@ async fn push_instagram_account(clip: &ClipRecord, pkg: &Value, creds: &Value) -
         .form(&[("creation_id", container_id), ("access_token", access)])
         .send()
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.without_url().to_string())?
         .json()
         .await
         .map_err(|e| e.to_string())?;
@@ -1103,15 +1105,18 @@ async fn push_instagram_account(clip: &ClipRecord, pkg: &Value, creds: &Value) -
 
 /// Schedule a clip across every enabled social account for its channel with natural spacing + jitter.
 pub fn auto_schedule_clip(clip: &ClipRecord, posts_per_day: u32, jitter_min: u32) -> Vec<db::ScheduledPost> {
-    let accounts: Vec<db::SocialAccount> = db::list_social_accounts(Some(&clip.channel_slug)).into_iter().filter(|a| a.enabled).collect();
+    let accounts: Vec<db::SocialAccount> = db::list_social_accounts(Some(&clip.channel_slug)).into_iter().filter(|a| a.enabled && a.platform != "reminder").collect();
     let existing = db::list_scheduled_posts(Some(&clip.channel_slug), 200);
     let interval_sec = (86_400.0 / (posts_per_day.max(1) as f64)).max(1800.0);
     let now = db::now_f64();
     let mut created = Vec::new();
     for (idx, acc) in accounts.into_iter().enumerate() {
+        if db::has_live_post(&clip.id, &acc.id) {
+            continue;
+        }
         let last_for_acc = existing
             .iter()
-            .filter(|p| p.account_id == acc.id && p.status == "scheduled")
+            .filter(|p| p.account_id == acc.id && matches!(p.status.as_str(), "scheduled" | "posting" | "handed"))
             .map(|p| p.scheduled_for)
             .fold(now, f64::max);
         let jitter = ((idx as u32 * 7 + 3) % jitter_min.max(1)) as f64 * 60.0;

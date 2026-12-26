@@ -5,10 +5,20 @@ services:
     restart: unless-stopped
     ports:
       - "8420:8420"
-    env_file:
-      - .env
     volumes:
+      # Your settings, and the password once you set one. Make it first: cp .env.example .env
+      - ./.env:/app/.env
       - ./vault:/app/vault
       - ./data:/app/data
       - ./exports:/app/exports
       - ./uploads:/app/uploads
+      # Your own caption looks, fonts, music and b-roll, and the programs CutLoop installed.
+      - ./looks:/app/looks
+      - ./fonts:/app/fonts
+      - ./assets_library:/app/assets_library
+      - ./tools:/app/tools
+      # AI models downloaded by Ollama.
+      - ollama:/root/.ollama
+
+volumes:
+  ollama:

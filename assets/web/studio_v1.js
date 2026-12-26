@@ -230,7 +230,7 @@
       if (step2Note) step2Note.innerHTML = `<strong>☁️ Cloud AI selected!</strong> Paste your API key below (you can also switch between Claude, Gemini, or OpenRouter in Advanced Settings).`;
       applySelectedTierToInputs();
     } else {
-      const rec = hwCache?.recommended_tier || "gpu_8_12gb";
+      const rec = hwCache?.recommended_tier || "cpu_16gb";
       selectedTierId = rec.includes("openrouter") || rec.includes("claude") || rec.includes("gemini") || rec.includes("antigravity") ? "cpu_16gb" : rec;
       instBox?.classList.remove("hidden");
       keyWrap?.classList.add("hidden");
@@ -883,7 +883,8 @@
       method: "POST",
       body: JSON.stringify({ posts_per_day: Number($("asPerDay").value) || 2, jitter_min: 20 }),
     });
-    showToast(`Auto-scheduled across ${(r.scheduled || []).length} connected account(s)!`);
+    const n = (r.scheduled || []).length;
+    showToast(n ? `Auto-scheduled across ${n} connected account(s)!` : "Nothing new to schedule. Your accounts already have this clip, or none are connected.");
     loadSocialTab();
   });
 

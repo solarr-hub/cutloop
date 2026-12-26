@@ -1050,7 +1050,7 @@
     plan.bgm = { ...(plan.bgm || {}), track, enabled: !!track, volume: Number($("edBgmVol").value), ducking: { ...(plan.bgm?.ducking || {}), enabled: $("edDuck").value === "true" } };
     const hook = $("edHook").value;
     plan.sfx = { ...(plan.sfx || {}), hook: { ...(plan.sfx?.hook || {}), file: hook, enabled: !!hook } };
-    plan.captions = { ...(plan.captions || {}), style: $("edCapStyle").value, words_per_chunk: clamp(Number($("edCapWords").value) || 3, 1, 6), enabled: $("edCapOn").value === "true", censor: $("edCensor").value === "true" };
+    plan.captions = { ...(plan.captions || {}), style: $("edCapStyle").value || plan.captions?.style, words_per_chunk: clamp(Number($("edCapWords").value) || 3, 1, 6), enabled: $("edCapOn").value === "true", censor: $("edCensor").value === "true" };
     try {
       const r = await api(`/api/clips/${E.clipId}/manual-edit`, { method: "POST", body: JSON.stringify({ plan, note: $("edNote").value }) });
       onJobEvent({ job_id: r.job.id, kind: "manual_edit", clip_id: E.clipId, channel_slug: r.job.channel_slug, status: "queued", pct: 0, text: "Queued" });
@@ -1442,8 +1442,8 @@
     try { await saveEnv(u, "Saved publishing & scaling settings"); Object.keys(secrets).forEach((id) => { $(id).value = ""; }); loadProviders(); } catch (err) { toast(err.message); }
   });
   const PRESETS = {
-    ollama: { prov: "ollama", url: "http://127.0.0.1:11434/v1", model: "qwen3:14b", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen2.5vl:7b" },
-    cpu128: { prov: "ollama", url: "http://127.0.0.1:11434/v1", model: "qwen3:30b-a3b", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen2.5vl:7b" },
+    ollama: { prov: "ollama", url: "http://127.0.0.1:11434/v1", model: "qwen3.5:4b", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen3.5:4b" },
+    cpu128: { prov: "ollama", url: "http://127.0.0.1:11434/v1", model: "qwen3.6:35b-a3b", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen3.6:35b-a3b" },
     lmstudio: { prov: "lmstudio", url: "http://127.0.0.1:1234/v1", model: "qwen3-coder-30b-a3b", vurl: "http://127.0.0.1:1234/v1", vmodel: "qwen2.5-vl-7b" },
     vllm_glm: { prov: "vllm", url: "http://127.0.0.1:8000/v1", model: "glm-5.2", vurl: "http://127.0.0.1:8001/v1", vmodel: "Qwen/Qwen2.5-Omni-7B" },
     openpipe: { prov: "openpipe", url: "https://app.openpipe.ai/api/v1", model: "openpipe:your-model", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen2.5vl:7b" },

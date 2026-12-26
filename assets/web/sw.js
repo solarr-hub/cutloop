@@ -1,6 +1,6 @@
 // CutLoop PWA Service Worker — fast app-shell caching for mobile & desktop installability
-const CACHE_NAME = "cutloop-shell-v1";
-const SHELL_URLS = ["/", "/static/styles.css", "/static/studio.css", "/static/app.js", "/static/icon.svg", "/static/manifest.json"];
+const CACHE_NAME = "cutloop-shell-v8";
+const SHELL_URLS = ["/", "/numbers", "/notes", "/address", "/start", "/static/wall.css", "/static/hub.css", "/static/wall.js", "/static/extras.js", "/static/hub.js", "/static/icon.svg", "/static/manifest.json"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -19,7 +19,7 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   // Never cache live API calls, SSE streams, or Range media streams
-  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/media/") || event.request.method !== "GET") {
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/media/") || url.pathname.startsWith("/public/") || event.request.method !== "GET") {
     return;
   }
   event.respondWith(

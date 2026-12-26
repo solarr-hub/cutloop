@@ -32,6 +32,9 @@ pub struct Endpoint {
 
 pub fn editor_endpoint(channel_profile: Option<&Value>) -> Endpoint {
     let s = load_settings();
+    if let Some(ep) = crate::brain::endpoint(&s) {
+        return ep;
+    }
     let custom_model = channel_profile.and_then(|p| p["models"]["editor_model"].as_str()).unwrap_or("").trim();
     let custom_lora = channel_profile.and_then(|p| p["models"]["editor_lora"].as_str()).unwrap_or("").trim();
     let slug = channel_profile.and_then(|p| p["slug"].as_str()).unwrap_or("").trim();
@@ -318,6 +321,8 @@ async fn ollama_native_chat(messages: &Value, ep: &Endpoint, temperature: f32, j
         "stream": false,
         // Structured JSON tasks: skip long hidden "thinking" so replies are fast and never truncated.
         "think": false,
+        // Give the graphics memory back soon after the last question instead of holding it for five minutes.
+        "keep_alive": "45s",
         "options": {"temperature": temperature, "num_ctx": num_ctx, "num_predict": max_toks.min(num_ctx / 2)}
     });
     if json_mode {
@@ -339,6 +344,41 @@ async fn ollama_native_chat(messages: &Value, ep: &Endpoint, temperature: f32, j
     }
     let data: Value = resp.json().await.map_err(|e| e.to_string())?;
     Ok(data["message"]["content"].as_str().unwrap_or("").trim().to_string())
+}
+
+/// One digit, read finer than a digit: a model torn between 6 and 7 counts as 6.5. That's what
+/// makes the marks of a small model worth sorting by.
+pub async fn rate(messages: Value, ep: &Endpoint) -> Result<f64, String> {
+    let root = ep.base_url.trim_end_matches('/').trim_end_matches("/v1");
+    let mut body = json!({
+        "model": ep.model, "messages": to_ollama_messages(&messages), "stream": false, "think": false, "keep_alive": "45s",
+        "logprobs": true, "top_logprobs": 20,
+        "options": {"temperature": 0, "num_ctx": 4096, "num_predict": 1}
+    });
+    let c = client(120)?;
+    let mut r = c.post(format!("{root}/api/chat")).json(&body).send().await.map_err(|e| e.to_string())?;
+    if r.status().as_u16() == 400 {
+        // Models that never think refuse to be told not to.
+        body.as_object_mut().map(|o| o.remove("think"));
+        r = c.post(format!("{root}/api/chat")).json(&body).send().await.map_err(|e| e.to_string())?;
+    }
+    if !r.status().is_success() {
+        return Err(format!("HTTP {}", r.status().as_u16()));
+    }
+    expected_digit(&r.json().await.map_err(|e| e.to_string())?).ok_or("it didn't give a mark".into())
+}
+
+fn expected_digit(v: &Value) -> Option<f64> {
+    let digit = |t: &str| t.trim().parse::<u32>().ok().filter(|d| *d < 10 && t.trim().len() == 1).map(f64::from);
+    let (mut sum, mut all) = (0.0, 0.0);
+    for t in v["logprobs"][0]["top_logprobs"].as_array().into_iter().flatten() {
+        if let (Some(d), Some(p)) = (t["token"].as_str().and_then(digit), t["logprob"].as_f64()) {
+            sum += d * p.exp();
+            all += p.exp();
+        }
+    }
+    // Older versions of Ollama don't say how sure it was.
+    if all > 0.0 { Some(sum / all) } else { v["message"]["content"].as_str().and_then(digit) }
 }
 
 /// Convert OpenAI-style chat messages (including base64 `image_url` parts) into Anthropic's
@@ -610,6 +650,13 @@ async fn antigravity_native_chat(messages: &Value, ep: &Endpoint, json_mode: boo
 
 pub async fn chat_completion(messages: Value, ep: &Endpoint, temperature: f32, json_mode: bool, openpipe_tags: Option<Value>) -> Result<String, String> {
     let max_toks = load_settings().llamacpp_max_tokens.clamp(256, 65536);
+    if ep.name.starts_with("cli-") {
+        let content = crate::brain::ask(&ep.name, &messages, json_mode).await?;
+        if let Some(tags) = openpipe_tags {
+            log_openpipe(&messages, &content, tags).await;
+        }
+        return Ok(content);
+    }
     if is_antigravity(&ep.name, &ep.base_url) {
         let content = antigravity_native_chat(&messages, ep, json_mode).await?;
         if let Some(tags) = openpipe_tags {
@@ -646,7 +693,8 @@ pub async fn chat_completion(messages: Value, ep: &Endpoint, temperature: f32, j
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    if resp.status().as_u16() == 400 && json_mode {
+    // OpenRouter says 404 when no model behind a name can promise JSON.
+    if matches!(resp.status().as_u16(), 400 | 404) && json_mode {
         if let Some(obj) = body.as_object_mut() {
             obj.remove("response_format");
         }

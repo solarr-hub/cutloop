@@ -12,7 +12,7 @@
 //!   On Windows, Ollama uses the official `winget` package when `winget` is available.
 //! * Archives are extracted with zip-slip protection.
 
-use crate::config::{load_settings, root_dir, save_env_updates};
+use crate::config::{Settings, load_settings, root_dir, save_env_updates};
 use crate::jobs::JobCtx;
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -56,8 +56,13 @@ pub fn extra_tool_dirs() -> Vec<PathBuf> {
             v.push(local.join("Programs").join("Ollama"));
         }
     } else if cfg!(target_os = "macos") {
-        v.push(PathBuf::from("/opt/homebrew/bin"));
-        v.push(PathBuf::from("/usr/local/bin"));
+        // Homebrew keeps the FFmpeg that can draw captions out of its usual folder, so it goes first.
+        for brew in ["/opt/homebrew", "/usr/local"] {
+            v.push(PathBuf::from(brew).join("opt/ffmpeg-full/bin"));
+        }
+        for brew in ["/opt/homebrew", "/usr/local"] {
+            v.push(PathBuf::from(brew).join("bin"));
+        }
     } else if let Ok(home) = std::env::var("HOME") {
         v.push(PathBuf::from(home).join(".local").join("bin"));
     }
@@ -93,6 +98,28 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Does this FFmpeg have a filter? Some builds leave out `ass`, which draws the captions.
+/// Homebrew's plain `ffmpeg` is one of them.
+fn has_filter(ffmpeg: &Path, name: &str) -> bool {
+    crate::util::cmd(ffmpeg)
+        .args(["-hide_banner", "-h", &format!("filter={name}")])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == format!("Filter {name}")))
+}
+
+/// FFmpeg is here, and it can do everything CutLoop asks of it.
+pub fn ffmpeg_ready() -> bool {
+    // Only a yes is remembered, so installing a better one is noticed.
+    static GOOD: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    let (Some(ffmpeg), Some(_)) = (find_tool("ffmpeg"), find_tool("ffprobe")) else { return false };
+    let mut good = GOOD.lock().unwrap_or_else(|p| p.into_inner());
+    if good.as_ref() != Some(&ffmpeg) && has_filter(&ffmpeg, "ass") {
+        *good = Some(ffmpeg.clone());
+    }
+    good.as_ref() == Some(&ffmpeg)
+}
+
 fn whisper_dir() -> PathBuf {
     tools_dir().join("whisper")
 }
@@ -109,7 +136,8 @@ pub fn find_whisper_cli(dir: &Path) -> Option<PathBuf> {
     named(&exe_name("whisper-cli")).or_else(|| named(&exe_name("main")))
 }
 
-fn whisper_ready() -> bool {
+/// The listener is installed: both the program and its speech model are where the settings say.
+pub fn whisper_ready() -> bool {
     let s = load_settings();
     // A config pointing at the deprecated `main` stub (with `whisper-cli` next to it) needs repair.
     let stub = Path::new(&s.whisper_cpp_bin).file_stem().is_some_and(|n| n == "main")
@@ -129,24 +157,29 @@ pub fn normalize_model(name: &str) -> String {
     if n.contains(':') { n } else { format!("{n}:latest") }
 }
 
-/// Rough Q4 download size in GB for well-known models (for disk checks & the UI).
+/// Download size in GB, from Ollama's own registry (for disk checks and the setup page).
 pub fn approx_model_gb(name: &str) -> f64 {
     let n = normalize_model(name);
     let table: &[(&str, f64)] = &[
-        ("qwen3:4b", 2.6),
-        ("qwen3:8b", 5.2),
-        ("qwen3:14b", 9.3),
-        ("qwen3:30b-a3b", 19.0),
-        ("qwen3:32b", 20.0),
-        ("qwen3-coder:30b-a3b", 19.0),
+        ("qwen3-vl:2b-instruct", 1.93),
+        ("qwen3-vl:4b-instruct", 3.34),
+        ("qwen3-vl:8b-instruct", 6.19),
+        ("qwen3.5:2b", 2.68),
+        ("qwen3.5:4b", 3.32),
+        ("qwen3.5:9b", 6.55),
+        ("qwen3.6:27b", 17.77),
+        ("qwen3.6:35b-a3b", 22.62),
+        ("gemma4:12b-it-qat", 7.15),
+        ("gemma4:26b-a4b-it-qat", 15.63),
+        ("ministral-3:3b", 2.95),
+        ("ministral-3:8b", 6.02),
         ("qwen2.5vl:3b", 3.2),
         ("qwen2.5vl:7b", 6.0),
-        ("qwen2.5vl:32b", 21.0),
-        ("gemma3:4b", 3.3),
-        ("gemma3:12b", 8.1),
-        ("gemma3:27b", 17.0),
-        ("llama3.3:70b", 43.0),
-        ("minicpm-v:latest", 5.5),
+        ("qwen3:4b", 2.5),
+        ("qwen3:8b", 5.2),
+        ("qwen3:14b", 9.3),
+        ("qwen3:30b-a3b", 18.56),
+        ("qwen3:32b", 20.0),
     ];
     table.iter().find(|(k, _)| *k == n).map(|(_, v)| *v).unwrap_or(8.0)
 }
@@ -157,18 +190,51 @@ pub fn recommended_models(tier_id: &str) -> (String, String) {
     let tier = tiers.iter().find(|t| t["id"] == tier_id);
     match tier {
         Some(t) if t["provider"] == "ollama" => (
-            t["editor_model"].as_str().unwrap_or("qwen3:8b").to_string(),
-            t["vision_model"].as_str().unwrap_or("qwen2.5vl:7b").to_string(),
+            t["editor_model"].as_str().unwrap_or("qwen3.5:4b").to_string(),
+            t["vision_model"].as_str().unwrap_or("qwen3.5:4b").to_string(),
         ),
         // Non-Ollama tiers (llama.cpp / vLLM / cloud) still get a solid local Ollama fallback.
-        _ => ("qwen3:14b".into(), "qwen2.5vl:7b".into()),
+        _ if tier_id.starts_with("cluster") => ("qwen3.6:27b".into(), "qwen3.6:27b".into()),
+        _ => ("qwen3-vl:2b-instruct".into(), "qwen3-vl:2b-instruct".into()),
     }
+}
+
+/// Is this role set to Ollama? Anything else is an AI the person set up themselves.
+pub fn uses_ollama(provider: &str) -> bool {
+    provider.is_empty() || provider.eq_ignore_ascii_case("ollama")
+}
+
+/// The Ollama here.
+fn local_ollama(url: &str) -> bool {
+    url.contains("127.0.0.1:11434") || url.contains("localhost:11434")
+}
+
+/// Does the Ollama here have the models CutLoop is set to ask for? With any other AI there's
+/// nothing to check.
+fn saved_models_here(s: &Settings, have: &[String]) -> bool {
+    let ok = |provider: &str, url: &str, model: &str| !uses_ollama(provider) || !local_ollama(url) || have.contains(&normalize_model(model));
+    !uses_ollama(&s.editor_provider) || (ok(&s.editor_provider, &s.editor_base_url, &s.editor_model) && ok(&s.vision_provider, &s.vision_base_url, &s.vision_model))
+}
+
+/// What to save once the models are here. An AI the person set up themselves keeps its address and
+/// key, unless they asked for these models by name.
+fn model_settings(s: &Settings, editor: (&str, bool), vision: (&str, bool)) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    for (role, provider, (model, named)) in [("EDITOR", &s.editor_provider, editor), ("VISION", &s.vision_provider, vision)] {
+        if named || uses_ollama(provider) {
+            env.insert(format!("{role}_PROVIDER"), "ollama".to_string());
+            env.insert(format!("{role}_BASE_URL"), format!("{OLLAMA_URL}/v1"));
+            env.insert(format!("{role}_API_KEY"), "ollama".to_string());
+            env.insert(format!("{role}_MODEL"), model.to_string());
+        }
+    }
+    env
 }
 
 /// Fallback chain if a model name is not in the Ollama library (e.g. renamed upstream).
 fn model_fallbacks(primary: &str, vision: bool) -> Vec<String> {
     let mut v = vec![primary.to_string()];
-    let extra: &[&str] = if vision { &["qwen2.5vl:7b", "qwen2.5vl:3b", "gemma3:4b"] } else { &["qwen3:14b", "qwen3:8b", "qwen3:4b"] };
+    let extra: &[&str] = if vision { &["qwen3-vl:4b-instruct", "qwen2.5vl:3b", "qwen3-vl:2b-instruct"] } else { &["qwen3-vl:4b-instruct", "qwen3:4b", "qwen3-vl:2b-instruct"] };
     for e in extra {
         if !v.iter().any(|x| normalize_model(x) == normalize_model(e)) {
             v.push((*e).to_string());
@@ -409,7 +475,7 @@ fn arch_is_arm() -> bool {
 // Components
 // ---------------------------------------------------------------------------
 
-pub const COMPONENTS: &[&str] = &["ffmpeg", "yt_dlp", "ollama", "whisper", "models", "cloudflared"];
+pub const COMPONENTS: &[&str] = &["ffmpeg", "yt_dlp", "ollama", "whisper", "models", "cloudflared", "obsidian"];
 
 fn winget_available() -> bool {
     crate::util::cmd("winget").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
@@ -428,26 +494,29 @@ async fn brew_install(formula: &str) -> Result<(), String> {
 /// Status of every component (fast; no network except Ollama on localhost).
 pub async fn component_report() -> Value {
     let hw = crate::onboarding::scan_hardware_and_deps().await;
-    let tier = hw["recommended_tier"].as_str().unwrap_or("gpu_8_12gb").to_string();
+    let tier = hw["recommended_tier"].as_str().unwrap_or("cpu_16gb").to_string();
     let (editor, vision) = recommended_models(&tier);
     let alive = ollama_alive().await;
     let installed_models = if alive { ollama_models().await } else { Vec::new() };
     let has = |m: &str| installed_models.contains(&normalize_model(m));
-    let ffmpeg = find_tool("ffmpeg").is_some() && find_tool("ffprobe").is_some();
+    let ffmpeg = ffmpeg_ready();
     let ollama_bin = find_tool("ollama").is_some();
     let os = std::env::consts::OS;
     let whisper_supported = whisper_asset_name().is_some() || (cfg!(target_os = "macos") && brew_available());
-    let models_gb = (if has(&editor) { 0.0 } else { approx_model_gb(&editor) }) + (if has(&vision) { 0.0 } else { approx_model_gb(&vision) });
+    let models_gb = (if has(&editor) { 0.0 } else { approx_model_gb(&editor) }) + (if vision == editor || has(&vision) { 0.0 } else { approx_model_gb(&vision) });
     let free_gb = free_disk_gb(&home_dir());
     let comps = vec![
         json!({"id": "ffmpeg", "name": "FFmpeg (video engine)", "required": true, "installed": ffmpeg, "approx_mb": 140, "supported": true}),
-        json!({"id": "yt_dlp", "name": "yt-dlp (downloads VODs & reference Shorts)", "required": true, "installed": find_tool("yt-dlp").is_some(), "approx_mb": 18, "supported": true}),
+        json!({"id": "yt_dlp", "name": "yt-dlp (downloads VODs & reference Shorts)", "required": true, "installed": find_tool("yt-dlp").is_some() && find_tool("deno").is_some(), "approx_mb": 62, "supported": true}),
         json!({"id": "ollama", "name": "Ollama (free local AI engine)", "required": true, "installed": ollama_bin || alive, "running": alive, "approx_mb": if cfg!(windows) { 1200 } else { 1600 }, "supported": true}),
         json!({"id": "whisper", "name": "Whisper speech-to-text (word captions)", "required": false, "installed": whisper_ready(), "approx_mb": 160, "supported": whisper_supported,
-               "note": if whisper_supported { "" } else { "No prebuilt whisper.cpp for this OS/CPU — point STT_BASE_URL at a faster-whisper server instead." }}),
-        json!({"id": "models", "name": format!("AI models: {editor} (editor) + {vision} (VL Eyes)"), "required": true, "installed": has(&editor) && has(&vision),
+               "note": if whisper_supported { "" } else if cfg!(target_os = "macos") { "The listener needs Homebrew on a Mac. Get it from https://brew.sh, then try again." } else { "No prebuilt whisper.cpp for this OS/CPU — point STT_BASE_URL at a faster-whisper server instead." }}),
+        json!({"id": "models", "name": if editor == vision { format!("Local AI ({editor}), writes and looks") } else { format!("Local AI ({editor} writes, {vision} looks)") }, "required": true, "installed": has(&editor) && has(&vision) && saved_models_here(&load_settings(), &installed_models),
                "editor_model": editor, "vision_model": vision, "approx_mb": (models_gb * 1000.0) as u64, "supported": true}),
         json!({"id": "cloudflared", "name": "Cloudflare Tunnel (optional — phone access outside Wi-Fi)", "required": false, "optional": true, "installed": find_tool("cloudflared").is_some(), "approx_mb": 40, "supported": true}),
+        json!({"id": "obsidian", "name": "Obsidian (optional — a nice way to read CutLoop's notes)", "required": false, "optional": true, "installed": crate::library::obsidian_app().is_some(), "approx_mb": 340,
+               "supported": (cfg!(windows) && winget_available()) || (cfg!(target_os = "macos") && brew_available()) || (cfg!(target_os = "linux") && find_tool("flatpak").is_some()),
+               "note": "From Obsidian's own site: https://obsidian.md/download"}),
     ];
     let missing_mb: u64 = comps
         .iter()
@@ -471,7 +540,7 @@ fn home_dir() -> PathBuf {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(root_dir)
 }
 
-fn free_disk_gb(path: &Path) -> f64 {
+pub fn free_disk_gb(path: &Path) -> f64 {
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let canon = crate::util::absolute(path);
     disks
@@ -484,12 +553,12 @@ fn free_disk_gb(path: &Path) -> f64 {
 }
 
 async fn install_ffmpeg(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
-    if find_tool("ffmpeg").is_some() && find_tool("ffprobe").is_some() {
+    if ffmpeg_ready() {
         return Ok("already installed".into());
     }
     if cfg!(target_os = "macos") {
-        brew_install("ffmpeg").await.map_err(|e| format!("{e}. Install Homebrew (https://brew.sh) then retry."))?;
-        return Ok("installed with Homebrew".into());
+        brew_install("ffmpeg-full").await.map_err(|e| format!("{e}. Install Homebrew (https://brew.sh) then retry."))?;
+        return if ffmpeg_ready() { Ok("installed with Homebrew".into()) } else { Err("Homebrew installed FFmpeg, but it can't draw captions".into()) };
     }
     let name = if cfg!(windows) {
         "ffmpeg-master-latest-win64-gpl.zip"
@@ -520,6 +589,85 @@ async fn install_ffmpeg(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Stri
 }
 
 async fn install_ytdlp(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
+    let mid = from + (to - from) * 0.3;
+    let said = fetch_ytdlp(ctx, from, mid).await?;
+    // Twitch and the rest work without it, so a hiccup here doesn't undo the downloader.
+    if let Err(e) = install_deno(ctx, mid, to).await {
+        tracing::warn!("couldn't install the YouTube helper: {e}");
+    }
+    Ok(said)
+}
+
+/// The official build of Deno for this computer.
+fn deno_asset_name() -> Option<&'static str> {
+    Some(match (std::env::consts::OS, arch_is_arm()) {
+        ("windows", false) => "deno-x86_64-pc-windows-msvc.zip",
+        ("windows", true) => "deno-aarch64-pc-windows-msvc.zip",
+        ("macos", false) => "deno-x86_64-apple-darwin.zip",
+        ("macos", true) => "deno-aarch64-apple-darwin.zip",
+        ("linux", false) => "deno-x86_64-unknown-linux-gnu.zip",
+        ("linux", true) => "deno-aarch64-unknown-linux-gnu.zip",
+        _ => return None,
+    })
+}
+
+/// YouTube makes downloaders run its own script before it hands over a video. yt-dlp uses Deno for
+/// that and finds it by itself once it sits in the tools folder.
+async fn install_deno(ctx: &JobCtx, from: f64, to: f64) -> Result<(), String> {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    if find_tool("deno").is_some() {
+        return Ok(());
+    }
+    let name = deno_asset_name().ok_or("no Deno build for this computer")?;
+    ctx.step("Getting a small helper YouTube links need...");
+    let assets = github_release("denoland/deno", None).await?;
+    let asset = assets.iter().find(|a| a.name == name).ok_or(format!("Deno build {name} not found"))?;
+    let dl = tools_dir().join("downloads").join(name);
+    download(ctx, "the YouTube helper", &asset.url, &dl, asset.sha256.as_deref(), from, to).await?;
+    let ex = tools_dir().join("downloads").join("deno-extract");
+    let _ = tokio::fs::remove_dir_all(&ex).await;
+    extract_any(&dl, &ex).await?;
+    let src = find_file(&ex, &exe_name("deno")).ok_or("deno missing from its archive")?;
+    tokio::fs::create_dir_all(tools_bin()).await.map_err(|e| e.to_string())?;
+    let dst = tools_bin().join(exe_name("deno"));
+    tokio::fs::copy(&src, &dst).await.map_err(|e| e.to_string())?;
+    make_executable(&dst);
+    let _ = tokio::fs::remove_dir_all(&ex).await;
+    let _ = tokio::fs::remove_file(&dl).await;
+    Ok(())
+}
+
+fn is_youtube(url: &str) -> bool {
+    let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).unwrap_or_default();
+    ["youtube.com", "youtu.be", "youtube-nocookie.com"].iter().any(|h| host == *h || host.ends_with(&format!(".{h}")))
+}
+
+/// Make sure this link can be downloaded. People who set CutLoop up before YouTube changed get the
+/// missing piece here, without having to know about it.
+pub async fn ready_for_link(ctx: &JobCtx, url: &str) {
+    if is_youtube(url) && find_tool("yt-dlp").is_some()
+        && let Err(e) = install_deno(ctx, 1.0, 2.0).await {
+            tracing::warn!("couldn't install the YouTube helper: {e}");
+        }
+}
+
+/// Sites change and old downloaders stop working. Bring CutLoop's own copy up to date (never one
+/// the person installed themselves). True when there's a newer one to try again with.
+pub async fn update_ytdlp() -> bool {
+    let Some(bin) = find_tool("yt-dlp").filter(|p| p.starts_with(tools_bin())) else { return false };
+    let version = || async {
+        let out = crate::util::tokio_cmd(&bin).arg("--version").stdin(Stdio::null()).kill_on_drop(true).output().await.ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let before = version().await;
+    let run = crate::util::tokio_cmd(&bin).args(["--ignore-config", "-U"]).stdin(Stdio::null()).kill_on_drop(true).output();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(120), run).await;
+    let after = version().await;
+    after.is_some() && after != before
+}
+
+async fn fetch_ytdlp(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
     if find_tool("yt-dlp").is_some() {
         return Ok("already installed".into());
     }
@@ -540,6 +688,28 @@ async fn install_ytdlp(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Strin
     download(ctx, "yt-dlp", &asset.url, &dst, sha.as_deref(), from, to).await?;
     make_executable(&dst);
     Ok(format!("installed to {}", dst.display()))
+}
+
+/// Obsidian through the system's own package manager, so it comes from its maker and updates itself.
+async fn install_obsidian(ctx: &JobCtx) -> Result<String, String> {
+    ctx.step("Obsidian: installing (this can take a few minutes)...");
+    let (bin, args): (&str, &[&str]) = if cfg!(windows) {
+        ("winget", &["install", "--id", "Obsidian.Obsidian", "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"])
+    } else if cfg!(target_os = "macos") {
+        ("brew", &["install", "--cask", "obsidian"])
+    } else {
+        ("flatpak", &["install", "--user", "--noninteractive", "flathub", "md.obsidian.Obsidian"])
+    };
+    if cfg!(target_os = "linux") {
+        let _ = crate::util::tokio_cmd("flatpak").args(["remote-add", "--user", "--if-not-exists", "flathub", "https://dl.flathub.org/repo/flathub.flatpakrepo"]).output().await;
+    }
+    let run = crate::util::tokio_cmd(bin).args(args).stdin(Stdio::null()).kill_on_drop(true).output();
+    let out = tokio::time::timeout(Duration::from_secs(1200), run).await.map_err(|_| "It took too long".to_string())?.map_err(|e| e.to_string())?;
+    if crate::library::obsidian_app().is_some() {
+        return Ok("installed".into());
+    }
+    tracing::warn!(code = ?out.status.code(), "Obsidian didn't install");
+    Err("That didn't work. Get it from https://obsidian.md/download instead".into())
 }
 
 async fn install_cloudflared(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
@@ -568,14 +738,16 @@ async fn install_cloudflared(ctx: &JobCtx, from: f64, to: f64) -> Result<String,
 
 /// Choose the portable Ollama archive for this OS/arch from a release's assets.
 pub fn pick_ollama_asset(assets: &[Asset]) -> Option<&Asset> {
-    let prefix = if cfg!(windows) {
-        if arch_is_arm() { "ollama-windows-arm64" } else { "ollama-windows-amd64" }
-    } else if cfg!(target_os = "macos") {
-        "ollama-darwin"
-    } else if arch_is_arm() {
-        "ollama-linux-arm64"
-    } else {
-        "ollama-linux-amd64"
+    ollama_asset_for(assets, std::env::consts::OS, arch_is_arm())
+}
+
+fn ollama_asset_for<'a>(assets: &'a [Asset], os: &str, arm: bool) -> Option<&'a Asset> {
+    let prefix = match (os, arm) {
+        ("windows", true) => "ollama-windows-arm64",
+        ("windows", false) => "ollama-windows-amd64",
+        ("macos", _) => "ollama-darwin",
+        (_, true) => "ollama-linux-arm64",
+        (_, false) => "ollama-linux-amd64",
     };
     let ok_ext = |n: &str| n.ends_with(".zip") || n.ends_with(".tgz") || n.ends_with(".tar.zst") || n.ends_with(".tar.gz");
     // Prefer the plain build (not -rocm / -jetpack variants).
@@ -624,6 +796,10 @@ async fn install_ollama(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Stri
     ctx.step("Ollama: looking up the latest official release...");
     let assets = github_release("ollama/ollama", None).await?;
     let asset = pick_ollama_asset(&assets).ok_or("No Ollama build published for this OS/architecture")?.clone();
+    // `tar` needs a separate program for these. Say so before a big download, not after.
+    if asset.name.ends_with(".tar.zst") && find_tool("zstd").is_none() {
+        return Err("Unpacking Ollama needs zstd, which isn't on this computer. Install it (on Debian or Ubuntu: sudo apt install zstd), then try again.".into());
+    }
     let sha = expected_sha(&assets, &asset, Some("sha256sum.txt")).await;
     let dl = tools_dir().join("downloads").join(&asset.name);
     download(ctx, "Ollama", &asset.url, &dl, sha.as_deref(), from, to - 3.0).await?;
@@ -680,8 +856,7 @@ pub fn stop_managed_ollama() {
 /// start it so a reboot never leaves the AI offline.
 pub async fn autostart_ollama_if_configured() {
     let s = load_settings();
-    let local = |u: &str| u.contains("127.0.0.1:11434") || u.contains("localhost:11434");
-    if (local(&s.editor_base_url) || local(&s.vision_base_url)) && find_tool("ollama").is_some() && !ollama_alive().await {
+    if (local_ollama(&s.editor_base_url) || local_ollama(&s.vision_base_url)) && find_tool("ollama").is_some() && !ollama_alive().await {
         match ensure_ollama_running().await {
             Ok(()) => tracing::info!("local Ollama auto-started"),
             Err(e) => tracing::warn!(error = %e, "could not auto-start Ollama"),
@@ -735,7 +910,7 @@ async fn pull_model(ctx: &JobCtx, model: &str, from: f64, to: f64) -> Result<(),
 async fn install_models(ctx: &JobCtx, editor: &str, vision: &str, from: f64, to: f64) -> Result<(String, String), String> {
     ensure_ollama_running().await?;
     let have = ollama_models().await;
-    let need_gb: f64 = [editor, vision].iter().filter(|m| !have.contains(&normalize_model(m))).map(|m| approx_model_gb(m)).sum();
+    let need_gb: f64 = [editor, vision][..if editor == vision { 1 } else { 2 }].iter().filter(|m| !have.contains(&normalize_model(m))).map(|m| approx_model_gb(m)).sum();
     let free = free_disk_gb(&home_dir());
     if need_gb > 0.0 && free < need_gb + 3.0 {
         return Err(format!("Not enough disk space for the AI models: need ~{need_gb:.0} GB + 3 GB headroom, only {free:.0} GB free"));
@@ -820,6 +995,20 @@ async fn huggingface_lfs_sha(url: &str) -> Option<String> {
     (h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())).then_some(h)
 }
 
+/// Parts somebody asked for that can't be installed on this computer, each with the reason.
+fn cannot_install(report: &Value, requested: &[String]) -> Vec<(String, String)> {
+    report["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["installed"] != true && c["supported"] != true && requested.iter().any(|r| c["id"] == r.as_str()))
+        .map(|c| {
+            let why = c["note"].as_str().filter(|n| !n.is_empty()).unwrap_or("That can't be installed on this computer.");
+            (c["id"].as_str().unwrap_or("").to_string(), why.to_string())
+        })
+        .collect()
+}
+
 /// Install the requested components (default: everything required that is missing).
 /// Continues past individual failures and reports each one.
 pub async fn install(ctx: &JobCtx, requested: &[String], editor: Option<&str>, vision: Option<&str>) -> Result<Value, String> {
@@ -834,19 +1023,28 @@ pub async fn install(ctx: &JobCtx, requested: &[String], editor: Option<&str>, v
         .filter_map(|c| c["id"].as_str().map(String::from))
         .collect();
     let comp = |id: &str| report["components"].as_array().and_then(|a| a.iter().find(|c| c["id"] == id).cloned()).unwrap_or(json!({}));
+    let (editor_named, vision_named) = (editor.is_some(), vision.is_some());
     let editor = editor.map(String::from).unwrap_or_else(|| comp("models")["editor_model"].as_str().unwrap_or("qwen3:8b").to_string());
     let vision = vision.map(String::from).unwrap_or_else(|| comp("models")["vision_model"].as_str().unwrap_or("qwen2.5vl:7b").to_string());
 
     // Ollama must exist before models; order matters.
     let order: Vec<&str> = COMPONENTS.iter().copied().filter(|c| missing.iter().any(|m| m == c)).collect();
+    let cannot = cannot_install(&report, requested);
     if order.is_empty() {
-        ctx.progress(100.0, "Everything is already installed");
-        return Ok(json!({"installed": [], "failed": [], "skipped": [], "summary": "Everything is already installed"}));
+        let why = cannot.iter().map(|(_, why)| why.as_str()).collect::<Vec<_>>().join(" ");
+        // Nothing they asked for can be installed here, so say why.
+        if !cannot.is_empty() && cannot.len() == requested.len() {
+            return Err(why);
+        }
+        let summary = if why.is_empty() { "Everything is already installed".to_string() } else { format!("The rest is already installed. {why}") };
+        ctx.progress(100.0, &summary);
+        return Ok(json!({"installed": [], "failed": [], "skipped": [], "summary": summary}));
     }
-    let weights: HashMap<&str, f64> = [("ffmpeg", 10.0), ("yt_dlp", 3.0), ("ollama", 20.0), ("whisper", 7.0), ("models", 55.0), ("cloudflared", 3.0)].into_iter().collect();
+    let weights: HashMap<&str, f64> = [("ffmpeg", 10.0), ("yt_dlp", 3.0), ("ollama", 20.0), ("whisper", 7.0), ("models", 55.0), ("cloudflared", 3.0), ("obsidian", 8.0)].into_iter().collect();
     let total: f64 = order.iter().map(|c| weights[c]).sum();
     let mut at = 0.0;
-    let (mut installed, mut failed) = (Vec::new(), Vec::new());
+    let mut installed = Vec::new();
+    let mut failed: Vec<Value> = cannot.into_iter().map(|(id, why)| json!({"id": id, "error": why})).collect();
     for c in &order {
         let from = at / total * 100.0;
         at += weights[c];
@@ -858,21 +1056,10 @@ pub async fn install(ctx: &JobCtx, requested: &[String], editor: Option<&str>, v
             "ollama" => install_ollama(ctx, from, to).await,
             "whisper" => install_whisper(ctx, from, to).await,
             "cloudflared" => install_cloudflared(ctx, from, to).await,
+            "obsidian" => install_obsidian(ctx).await,
             "models" => match install_models(ctx, &editor, &vision, from, to).await {
                 Ok((e, v)) => {
-                    let mut env = HashMap::new();
-                    for (k, val) in [
-                        ("EDITOR_PROVIDER", "ollama".to_string()),
-                        ("EDITOR_BASE_URL", format!("{OLLAMA_URL}/v1")),
-                        ("EDITOR_API_KEY", "ollama".to_string()),
-                        ("EDITOR_MODEL", e.clone()),
-                        ("VISION_PROVIDER", "ollama".to_string()),
-                        ("VISION_BASE_URL", format!("{OLLAMA_URL}/v1")),
-                        ("VISION_API_KEY", "ollama".to_string()),
-                        ("VISION_MODEL", v.clone()),
-                    ] {
-                        env.insert(k.to_string(), val);
-                    }
+                    let env = model_settings(&load_settings(), (e.as_str(), editor_named), (v.as_str(), vision_named));
                     save_env_updates(&env).map(|_| format!("editor {e} + VL Eyes {v} ready"))
                 }
                 Err(e) => Err(e),
@@ -905,7 +1092,9 @@ pub async fn job_install(ctx: &JobCtx, payload: &Value) -> Result<Value, String>
     let requested: Vec<String> = payload["components"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
     let res = install(ctx, &requested, payload["editor_model"].as_str().filter(|s| !s.is_empty()), payload["vision_model"].as_str().filter(|s| !s.is_empty())).await?;
     if res["failed"].as_array().is_some_and(|f| !f.is_empty()) && res["installed"].as_array().is_some_and(|i| i.is_empty()) {
-        return Err(res["summary"].as_str().unwrap_or("Install failed").to_string());
+        // Nothing worked, so say why, not only which ones.
+        let why: Vec<String> = res["failed"].as_array().into_iter().flatten().map(|f| format!("{} ({})", f["id"].as_str().unwrap_or(""), f["error"].as_str().unwrap_or(""))).collect();
+        return Err(format!("These didn't install: {}", why.join(", ")));
     }
     Ok(res)
 }
@@ -913,6 +1102,28 @@ pub async fn job_install(ctx: &JobCtx, payload: &Value) -> Result<Value, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn youtube_links_are_known() {
+        for u in ["https://www.youtube.com/watch?v=a", "https://youtu.be/a", "https://m.YouTube.com/live/a"] {
+            assert!(is_youtube(u), "{u}");
+        }
+        for u in ["https://www.twitch.tv/videos/1", "https://notyoutube.com/a", "https://youtube.com.example.org/a", "nope"] {
+            assert!(!is_youtube(u), "{u}");
+        }
+    }
+
+    #[test]
+    fn an_ffmpeg_without_captions_is_not_ready() {
+        assert!(ffmpeg_ready(), "these tests need an FFmpeg with libass; on a Mac that's Homebrew's ffmpeg-full");
+        assert!(!has_filter(&find_tool("ffmpeg").unwrap(), "left_out_of_this_build"));
+        assert!(!has_filter(Path::new("no-such-ffmpeg"), "ass"));
+        let dirs = extra_tool_dirs();
+        let at = |end: &str| dirs.iter().position(|d| d.ends_with(end)).unwrap();
+        if cfg!(target_os = "macos") {
+            assert!(at("opt/ffmpeg-full/bin") < at("homebrew/bin"), "the full one has to win over the plain one");
+        }
+    }
 
     #[test]
     fn checksum_listing_formats() {
@@ -931,20 +1142,31 @@ mod tests {
         let rel = json!({"assets": [
             {"name": "ollama-windows-amd64.zip", "browser_download_url": "https://github.com/x/a.zip", "size": 10, "digest": format!("sha256:{d}")},
             {"name": "ollama-windows-amd64-rocm.zip", "browser_download_url": "https://github.com/x/b.zip", "size": 20},
-            {"name": "ollama-linux-amd64.tgz", "browser_download_url": "https://github.com/x/c.tgz", "size": 30},
-            {"name": "ollama-darwin.zip", "browser_download_url": "https://github.com/x/d.zip", "size": 40},
+            {"name": "ollama-windows-arm64.zip", "browser_download_url": "https://github.com/x/c.zip", "size": 30},
+            {"name": "ollama-linux-amd64-rocm.tar.zst", "browser_download_url": "https://github.com/x/d.tar.zst", "size": 40},
+            {"name": "ollama-linux-amd64.tar.zst", "browser_download_url": "https://github.com/x/e.tar.zst", "size": 50},
+            {"name": "ollama-linux-arm64-jetpack6.tar.zst", "browser_download_url": "https://github.com/x/f.tar.zst", "size": 60},
+            {"name": "ollama-linux-arm64.tar.zst", "browser_download_url": "https://github.com/x/g.tar.zst", "size": 70},
+            {"name": "ollama-darwin.tgz", "browser_download_url": "https://github.com/x/h.tgz", "size": 80},
+            {"name": "Ollama.dmg", "browser_download_url": "https://github.com/x/i.dmg", "size": 90},
             {"name": "sha256sum.txt", "browser_download_url": "https://github.com/x/s.txt", "size": 1}
         ]});
         let assets = parse_release_assets(&rel);
-        assert_eq!(assets.len(), 5);
+        assert_eq!(assets.len(), 10);
         assert_eq!(assets[0].sha256.as_deref(), Some(d.as_str()));
         assert_eq!(assets[1].sha256, None);
-        let pick = pick_ollama_asset(&assets).unwrap();
-        if cfg!(windows) {
-            assert_eq!(pick.name, "ollama-windows-amd64.zip", "plain build preferred over -rocm");
-        } else if cfg!(target_os = "linux") {
-            assert_eq!(pick.name, "ollama-linux-amd64.tgz");
+        // Every computer CutLoop runs on, whichever one runs the test. The plain build wins over -rocm and -jetpack.
+        for (os, arm, want) in [
+            ("windows", false, "ollama-windows-amd64.zip"),
+            ("windows", true, "ollama-windows-arm64.zip"),
+            ("linux", false, "ollama-linux-amd64.tar.zst"),
+            ("linux", true, "ollama-linux-arm64.tar.zst"),
+            ("macos", false, "ollama-darwin.tgz"),
+            ("macos", true, "ollama-darwin.tgz"),
+        ] {
+            assert_eq!(ollama_asset_for(&assets, os, arm).map(|a| a.name.as_str()), Some(want), "{os}, arm: {arm}");
         }
+        assert!(pick_ollama_asset(&assets).is_some(), "this computer has a build");
     }
 
     #[test]
@@ -971,14 +1193,54 @@ mod tests {
         assert_eq!(normalize_model("qwen3:14b"), "qwen3:14b");
         assert_eq!(approx_model_gb("qwen3:14b"), 9.3);
         assert_eq!(approx_model_gb("unknown-model:1b"), 8.0);
-        let f = model_fallbacks("qwen2.5-omni:7b", true);
-        assert_eq!(f[0], "qwen2.5-omni:7b");
-        assert!(f.contains(&"qwen2.5vl:7b".to_string()));
-        assert_eq!(model_fallbacks("qwen3:14b", false).iter().filter(|m| *m == "qwen3:14b").count(), 1, "no duplicate fallback");
-        let (e, v) = recommended_models("gpu_8_12gb");
-        assert_eq!((e.as_str(), v.as_str()), ("qwen3:14b", "qwen2.5vl:7b"));
-        let (e2, _) = recommended_models("cluster_48_500gb");
-        assert_eq!(e2, "qwen3:14b", "non-Ollama tiers get a local Ollama fallback");
+        let f = model_fallbacks("qwen3.5:9b", true);
+        assert_eq!(f[0], "qwen3.5:9b");
+        assert!(f.contains(&"qwen2.5vl:3b".to_string()));
+        assert_eq!(model_fallbacks("qwen3:4b", false).iter().filter(|m| *m == "qwen3:4b").count(), 1, "no duplicate fallback");
+        let (e, v) = recommended_models("gpu_8gb");
+        assert_eq!((e.as_str(), v.as_str()), ("qwen3.5:4b", "qwen3.5:4b"));
+        assert_eq!(recommended_models("cluster_48_500gb").0, "qwen3.6:27b", "non-Ollama tiers get a local Ollama fallback");
+        assert_eq!(recommended_models("openrouter_cloud").0, "qwen3-vl:2b-instruct");
+    }
+
+    fn settings(pairs: &[(&str, &str)]) -> Settings {
+        crate::config::settings_from_map(&pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
+    }
+
+    #[test]
+    fn a_saved_ai_and_its_key_are_kept() {
+        let s = settings(&[("EDITOR_PROVIDER", "anthropic"), ("EDITOR_API_KEY", "theirs"), ("VISION_PROVIDER", "ollama")]);
+        let env = model_settings(&s, ("qwen3.5:4b", false), ("qwen3.5:4b", false));
+        assert!(!env.keys().any(|k| k.starts_with("EDITOR_")), "{env:?}");
+        assert_eq!(env["VISION_MODEL"], "qwen3.5:4b");
+        // Picking a model by name in the Studio's setup is a choice to switch.
+        let env = model_settings(&s, ("qwen3:4b", true), ("qwen3.5:4b", false));
+        assert_eq!((env["EDITOR_PROVIDER"].as_str(), env["EDITOR_MODEL"].as_str()), ("ollama", "qwen3:4b"));
+        assert_eq!(model_settings(&settings(&[("EDITOR_PROVIDER", "ollama"), ("VISION_PROVIDER", "ollama")]), ("a", false), ("b", false)).len(), 8);
+    }
+
+    #[test]
+    fn models_count_only_when_the_saved_names_are_there() {
+        let have = vec!["qwen3.5:4b".to_string()];
+        let here = ("EDITOR_BASE_URL", "http://127.0.0.1:11434/v1");
+        let eyes = ("VISION_BASE_URL", "http://127.0.0.1:11434/v1");
+        let with = |provider, editor, vision| settings(&[here, eyes, ("EDITOR_PROVIDER", provider), ("VISION_PROVIDER", "ollama"), ("EDITOR_MODEL", editor), ("VISION_MODEL", vision)]);
+        assert!(!saved_models_here(&with("ollama", "qwen3:14b", "qwen2.5vl:7b"), &have), "what a new install asks for isn't there");
+        assert!(!saved_models_here(&with("ollama", "qwen3.5:4b", "qwen2.5vl:7b"), &have));
+        assert!(saved_models_here(&with("ollama", "qwen3.5:4b", "qwen3.5:4b"), &have));
+        assert!(saved_models_here(&with("anthropic", "claude", "qwen2.5vl:7b"), &have), "someone else's AI isn't Ollama's to have");
+    }
+
+    #[test]
+    fn a_part_that_cannot_be_installed_says_why() {
+        let report = json!({"components": [
+            {"id": "ffmpeg", "installed": false, "supported": true},
+            {"id": "whisper", "installed": false, "supported": false, "note": "It needs Homebrew."},
+            {"id": "obsidian", "installed": true, "supported": false, "note": "x"}
+        ]});
+        let ask = |ids: &[&str]| cannot_install(&report, &ids.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(ask(&["ffmpeg", "whisper", "obsidian"]), [("whisper".to_string(), "It needs Homebrew.".to_string())]);
+        assert!(ask(&[]).is_empty(), "nobody asked for it");
     }
 
     #[test]
