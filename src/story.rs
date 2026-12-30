@@ -4,7 +4,10 @@
 //! one, and have something happen in between. Clips with little or no talking get no opinion at
 //! all, because a great silent moment is still a great moment.
 
-use crate::captions::{Word, normalize_token};
+use crate::captions::{SENTENCE_ENDS, Word, normalize_token};
+
+/// Question marks, also the wide and the Arabic one.
+const ASKS: &[char] = &['?', '\u{ff1f}', '\u{61f}'];
 
 /// One spoken line: the words `from..to` of the transcript.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,7 +44,7 @@ pub fn lines(words: &[Word]) -> Vec<Line> {
     for (i, w) in words.iter().enumerate() {
         let t = w.text.trim_end().trim_end_matches(['"', '\'', '\u{201d}', ')']);
         let trails = t.ends_with("...") || t.ends_with('\u{2026}') || t.ends_with(['-', ',']);
-        let stop = t.ends_with(['.', '!', '?']) && !trails;
+        let stop = t.ends_with(SENTENCE_ENDS) && !trails;
         let gap = words.get(i + 1).map_or(f64::MAX, |n| n.start - w.end);
         // Some stretches come back with no punctuation at all: settle for smaller pauses there.
         if stop || trails && !t.ends_with(',') || gap > 0.8 || (i - from > 24 && gap > 0.3) {
@@ -58,7 +61,7 @@ pub fn lines(words: &[Word]) -> Vec<Line> {
 pub fn opens(words: &[Word], l: &Line) -> f64 {
     let said: Vec<String> = words[l.from..l.to].iter().map(|w| normalize_token(&w.text)).filter(|w| !w.is_empty()).collect();
     let Some(first) = said.iter().find(|w| !is(FILLER, w)) else { return 0.4 };
-    let asks = words[l.to - 1].text.trim_end().ends_with('?');
+    let asks = words[l.to - 1].text.trim_end().ends_with(ASKS);
     let mark: f64 = if is(LEANS, first) {
         0.2
     } else if is(POINTS, first) {
@@ -113,7 +116,7 @@ pub fn stands_alone(words: &[Word], ls: &[Line], start: f64, end: f64) -> Option
     let open = if first.start < start - 0.3 { 0.0 } else { opens(words, first) };
     let close = if last.end > end + 0.3 { 0.0 } else { last.closed };
     // Something asked, or something exclaimed, with more said after it.
-    let turn = heard[..heard.len() - 1].iter().any(|l| words[l.to - 1].text.trim_end().ends_with(['?', '!']));
+    let turn = heard[..heard.len() - 1].iter().any(|l| words[l.to - 1].text.trim_end().ends_with(|c| c == '!' || c == '\u{ff01}' || ASKS.contains(&c)));
     Some(0.45 * open + 0.4 * close + if turn { 0.15 } else { 0.0 })
 }
 
@@ -142,6 +145,9 @@ mod tests {
         assert_eq!(say, ["How is a gold in here?", "No idea.", "I was gonna", "but I don't...", "Whatever, man."]);
         assert_eq!(l.iter().map(|l| l.closed).collect::<Vec<_>>(), [1.0, 1.0, 0.2, 0.2, 1.0]);
         assert!(lines(&[]).is_empty());
+        // Japanese, Hindi and Arabic end their sentences too.
+        let ends = lines(&talk("\u{306d}\u{ff1f} \u{306f}\u{3044}\u{3002} \u{939}\u{93e}\u{901}\u{964} \u{645}\u{627}\u{61f}"));
+        assert_eq!(ends.iter().map(|l| l.closed).collect::<Vec<_>>(), [1.0; 4]);
     }
 
     #[test]

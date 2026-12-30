@@ -1,7 +1,7 @@
 //! Small touches on top of a clip: a zoom on the big moment, a progress bar, the streamer's name.
 
 use crate::captions::{CaptionStyle, Segment};
-use crate::{db, jobs, vault};
+use crate::{db, facecam, vault, wall};
 use axum::extract::{Path as AxPath, Query};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -25,9 +25,22 @@ pub struct Extras {
 impl Extras {
     pub fn of(v: &Value) -> Self {
         let mut e: Extras = serde_json::from_value(v.clone()).unwrap_or_default();
-        e.name = e.name.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(40).collect();
+        e.name = tidy_name(&e.name);
         e
     }
+
+    /// What a new clip of this stream starts with, from its channel's profile. The zoom and the bar
+    /// are for everybody, a name only for the streamer it was typed for. The single name older
+    /// versions kept could be anybody's, so it's not used.
+    pub fn for_new_clip(profile: &Value, stream: Option<&db::VodRecord>) -> Self {
+        let saved = &profile["extras"];
+        let who = stream.map(facecam::streamer).unwrap_or_default();
+        Extras { name: tidy_name(saved["names"][&who].as_str().unwrap_or("")), ..Extras::of(saved) }
+    }
+}
+
+fn tidy_name(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(40).collect()
 }
 
 const STEP: f64 = 0.1;
@@ -73,7 +86,8 @@ pub async fn big_moments(src: &Path, segments: &[Segment]) -> Vec<f64> {
     let out = crate::util::tokio_cmd("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-ss", &format!("{lo:.3}"), "-t", &format!("{:.3}", hi - lo), "-i"])
         .arg(src)
-        .args(["-vn", "-ac", "1", "-ar", &RATE.to_string(), "-f", "s16le", "-"])
+        // A gap in the sound becomes silence, or every zoom after it would come early.
+        .args(["-vn", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", &RATE.to_string(), "-f", "s16le", "-"])
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output()
@@ -114,7 +128,7 @@ pub fn bar_filters(from: &str, to: &str, total: f64, style: &CaptionStyle) -> Ve
 /// Add the name to finished captions. On a split clip it sits on the seam.
 pub fn with_name(ass: &str, name: &str, comp: &Value, total: f64, style: &CaptionStyle) -> String {
     let y = if comp["mode"] == "split_facecam" { (1920.0 * comp["split_ratio_top"].as_f64().unwrap_or(0.44).clamp(0.2, 0.8)).round() } else { 215.0 };
-    let look = format!("Name,{},46,&H00FFFFFF,&H00FFFFFF,&H50101010,&H50101010,-1,0,0,0,100,100,1,0,3,14,0,5,40,40,40,1", style.font.replace(',', " "));
+    let look = format!("Name,{},46,&H00FFFFFF,&H00FFFFFF,&H50101010,&H50101010,-1,0,0,0,100,100,1,0,3,14,0,5,40,40,40,-1", style.font.replace(',', " "));
     let clean: String = name.chars().map(|c| match c { '{' => '(', '}' => ')', '\\' => '/', c => c }).collect();
     let clock = |t: f64| format!("{}:{:02}:{:05.2}", (t / 3600.0) as u32, ((t % 3600.0) / 60.0) as u32, t % 60.0);
     let out = crate::captions::add_style(ass, &look);
@@ -131,11 +145,19 @@ fn fail(code: StatusCode, m: impl Into<String>) -> Response {
 struct Who {
     #[serde(default)]
     channel: String,
+    /// The stream a clip would come from.
+    #[serde(default)]
+    vod: String,
 }
 
-/// What new clips get.
+/// What new clips get. Without a stream, the name is only there when just one streamer has one.
 async fn api_get(Query(q): Query<Who>) -> Response {
-    Json(json!(Extras::of(&vault::load_channel_profile(&vault::slugify(&q.channel))["extras"]))).into_response()
+    let profile = vault::load_channel_profile(&vault::slugify(&q.channel));
+    let mut e = Extras::for_new_clip(&profile, db::get_vod(&q.vod).as_ref());
+    if q.vod.is_empty() && let Some(names) = profile["extras"]["names"].as_object().filter(|n| n.len() == 1) {
+        e.name = names.values().filter_map(Value::as_str).map(tidy_name).collect();
+    }
+    Json(json!(e)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -146,22 +168,42 @@ struct Set {
     always: bool,
 }
 
+/// Start a channel's new clips with these. False when there's a name and nobody knows whose it is.
+fn keep(clip: &db::ClipRecord, new: &Extras) -> Result<bool, String> {
+    let stream = clip.plan["source_vod"]["vod_id"].as_str().and_then(db::get_vod);
+    let who = stream.as_ref().map(facecam::streamer).unwrap_or_default();
+    let mut p = vault::load_channel_profile(&clip.channel_slug);
+    let mut names = p["extras"]["names"].as_object().cloned().unwrap_or_default();
+    if new.name.is_empty() {
+        names.remove(&who);
+    } else if !who.is_empty() {
+        names.insert(who.clone(), json!(new.name));
+    }
+    p["extras"] = json!({"zoom": new.zoom, "bar": new.bar, "names": names});
+    vault::save_channel_profile(&clip.channel_slug, &p)?;
+    Ok(new.name.is_empty() || !who.is_empty())
+}
+
 async fn api_set(AxPath(id): AxPath<String>, Json(b): Json<Set>) -> Response {
-    let Some(clip) = db::get_clip(&id) else { return fail(StatusCode::NOT_FOUND, "That clip is gone.") };
+    let clip = match wall::to_change(&id) {
+        Ok(c) => c,
+        Err((code, m)) => return fail(code, m),
+    };
     let new = Extras::of(&b.extras);
+    let mut note = None;
     if b.always {
-        let mut p = vault::load_channel_profile(&clip.channel_slug);
-        p["extras"] = json!(new);
-        if let Err(e) = vault::save_channel_profile(&clip.channel_slug, &p) {
-            return fail(StatusCode::INTERNAL_SERVER_ERROR, e);
+        match keep(&clip, &new) {
+            Ok(true) => {}
+            Ok(false) => note = Some("I don't know whose stream this is, so the name is only for this clip."),
+            Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e),
         }
     }
     if Extras::of(&clip.plan["extras"]) == new {
-        return if b.always { Json(json!({"ok": true, "job_id": null})).into_response() } else { fail(StatusCode::BAD_REQUEST, "Nothing is changed yet.") };
+        return if b.always { Json(json!({"ok": true, "job_id": null, "note": note})).into_response() } else { fail(StatusCode::BAD_REQUEST, "Nothing is changed yet.") };
     }
-    match jobs::enqueue("manual_edit", &clip.channel_slug, &clip.id, json!({"clip_id": clip.id, "extras": new, "note": "extras"})).await {
-        Ok(j) => Json(json!({"ok": true, "job_id": j.id})).into_response(),
-        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
+    match wall::change(&clip, json!({"extras": new, "note": "extras"})).await {
+        Ok(j) => Json(json!({"ok": true, "job_id": j, "note": note})).into_response(),
+        Err((code, m)) => fail(code, m),
     }
 }
 
@@ -205,6 +247,7 @@ mod tests {
         let base = crate::captions::build_ass(&[], &st);
         let a = with_name(&base, "@x{\\b1}", &json!({"mode": "split_facecam", "split_ratio_top": 0.4}), 12.5, &st);
         assert!(a.contains("\\pos(540,768)}@x(/b1)") && a.contains("0:00:12.50") && a.contains("Style: Name,"));
+        assert!(a.lines().any(|l| l.starts_with("Style: Name,") && l.ends_with(",40,40,40,-1")), "every alphabet, like the captions");
         assert_eq!(a.matches("[Events]").count(), 1);
     }
 }

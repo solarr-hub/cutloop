@@ -5,7 +5,7 @@
 //! the system. Elsewhere a vision model can be asked, and a box drawn by hand always wins.
 
 use crate::util::tokio_cmd;
-use crate::{db, harvester, jobs, vault};
+use crate::{db, harvester, vault, wall};
 use axum::extract::{Path as AxPath, Query};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -311,25 +311,38 @@ fn drawn(plan: &Value) -> Option<Area> {
 }
 
 fn remembered(channel: &str, creator: &str) -> Option<Area> {
+    kept_for(&vault::load_channel_profile(channel)["layout"]["cams"], creator)
+}
+
+fn kept_for(cams: &Value, creator: &str) -> Option<Area> {
     if creator.is_empty() {
         return None;
     }
-    serde_json::from_value::<Area>(vault::load_channel_profile(channel)["layout"]["cams"][creator].clone()).ok().filter(Area::valid)
+    // Older boxes are under a shortened name. Everybody whose name had no plain letters
+    // shared "channel", so that one could be anybody's.
+    let short = vault::slugify(creator);
+    let old = if creator.is_ascii() && short != "channel" { &cams[&short] } else { &Value::Null };
+    [&cams[creator], old].into_iter().find_map(|a| serde_json::from_value::<Area>(a.clone()).ok().filter(Area::valid))
 }
 
-fn creator_of(vod: &db::VodRecord) -> String {
-    vault::slugify(vod.signals["creator"].as_str().unwrap_or(""))
+/// What to remember a streamer by, in any alphabet. Empty when nobody knows whose stream it is, and
+/// then nothing may be remembered.
+pub fn streamer(vod: &db::VodRecord) -> String {
+    vod.signals["creator"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
 /// Keep a hand-drawn box for this streamer, for moments where no face can be found.
 pub fn remember(vod: &db::VodRecord, a: &Area) {
-    let who = creator_of(vod);
+    let who = streamer(vod);
     if who.is_empty() || !a.valid() {
         return;
     }
     let mut p = vault::load_channel_profile(&vod.channel_slug);
     if !p["layout"].is_object() {
         p["layout"] = json!({});
+    }
+    if !p["layout"]["cams"].is_object() {
+        p["layout"]["cams"] = json!({});
     }
     p["layout"]["cams"][&who] = json!(a);
     let _ = vault::save_channel_profile(&vod.channel_slug, &p);
@@ -371,7 +384,7 @@ pub async fn shape_clip(src: &Path, start: f64, end: f64, shape: &str, by_hand: 
     let wants_face = matches!(shape, "auto" | "split_facecam" | "full_facecam");
     let found = if wants_face && by_hand.is_none() { look_once(src, start, end).await } else { None };
     // A remembered box is only a stand-in when the person asked for the face themselves.
-    let by_hand = by_hand.or_else(|| if found.is_none() && wants_face && shape != "auto" { vod.and_then(|v| remembered(&v.channel_slug, &creator_of(v))) } else { None });
+    let by_hand = by_hand.or_else(|| if found.is_none() && wants_face && shape != "auto" { vod.and_then(|v| remembered(&v.channel_slug, &streamer(v))) } else { None });
     compose(shape, found, by_hand, w, h)
 }
 
@@ -392,7 +405,7 @@ async fn api_cam(Query(q): Query<CamQuery>) -> Response {
         return fail(StatusCode::BAD_REQUEST, "That isn't a valid part of the stream");
     }
     let found = look_once(Path::new(&vod.source_path), q.start.max(0.0), q.end).await;
-    let kept = if found.is_none() { remembered(&vod.channel_slug, &creator_of(&vod)) } else { None };
+    let kept = if found.is_none() { remembered(&vod.channel_slug, &streamer(&vod)) } else { None };
     Json(json!({
         "box": found.map(|f| f.cam).or(kept), "big": found.is_some_and(|f| f.big),
         "by": if found.is_some() { "found" } else if kept.is_some() { "remembered" } else { "nobody" },
@@ -409,12 +422,15 @@ struct ShapeReq {
 
 /// Give a finished clip another shape.
 async fn api_shape(AxPath(id): AxPath<String>, Json(b): Json<ShapeReq>) -> Response {
-    let Some(clip) = db::get_clip(&id) else { return fail(StatusCode::NOT_FOUND, "That clip is gone.") };
+    let clip = match wall::to_change(&id) {
+        Ok(c) => c,
+        Err((code, m)) => return fail(code, m),
+    };
     if !SHAPES.contains(&b.shape.as_str()) {
         return fail(StatusCode::BAD_REQUEST, "Pick a shape first.");
     }
     if !Path::new(&clip.source_path).is_file() {
-        return fail(StatusCode::CONFLICT, "The stream's video was deleted, so this clip can't be changed.");
+        return fail(StatusCode::CONFLICT, wall::VIDEO_GONE);
     }
     let cuts = clip.plan["cuts"].as_array().cloned().unwrap_or_default();
     let start = cuts.iter().filter_map(|c| c["start"].as_f64()).fold(f64::MAX, f64::min);
@@ -429,9 +445,9 @@ async fn api_shape(AxPath(id): AxPath<String>, Json(b): Json<ShapeReq>) -> Respo
     if comp["no_face"] == json!(true) {
         return fail(StatusCode::CONFLICT, "I can't see a face in this clip. Draw a box around the camera and I'll use that.");
     }
-    match jobs::enqueue("manual_edit", &clip.channel_slug, &clip.id, json!({"clip_id": clip.id, "composition": comp, "note": "new shape"})).await {
-        Ok(j) => Json(json!({"ok": true, "job_id": j.id})).into_response(),
-        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
+    match wall::change(&clip, json!({"composition": comp, "note": "new shape"})).await {
+        Ok(j) => Json(json!({"ok": true, "job_id": j})).into_response(),
+        Err((code, m)) => fail(code, m),
     }
 }
 
@@ -549,6 +565,15 @@ mod tests {
             assert_eq!(drawn(&json!({"composition": compose(shape, Some(small), None, 1920.0, 1080.0)})), None);
         }
         assert_eq!(drawn(&json!({})), None);
+    }
+
+    #[test]
+    fn a_kept_box_is_only_for_the_streamer_it_was_drawn_for() {
+        let a = |x: f64| json!({"x": x, "y": 0.1, "w": 0.2, "h": 0.2});
+        let cams = json!({"": a(0.1), "channel": a(0.2), "big-bob": a(0.3), "anna": a(0.4), "ゆき": a(0.5)});
+        let x = |who: &str| kept_for(&cams, who).map(|a| a.x);
+        assert_eq!((x("anna"), x("ゆき"), x("big bob")), (Some(0.4), Some(0.5), Some(0.3)));
+        assert_eq!((x(""), x("そら"), x("!!!"), x("ben")), (None, None, None, None));
     }
 
     #[tokio::test]
