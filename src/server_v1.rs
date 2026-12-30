@@ -684,18 +684,33 @@ async fn api_brain_export(AxPath(slug): AxPath<String>) -> Response {
     }
 }
 
-async fn api_brain_import(AxPath(slug): AxPath<String>, mut mp: Multipart) -> Response {
-    while let Ok(Some(field)) = mp.next_field().await {
-        if let Ok(bytes) = field.bytes().await
-            && !bytes.is_empty()
-        {
-            match cluster::import_channel_brain(&bytes, &slug) {
-                Ok(v) => return ok(v),
-                Err(e) => return bad(e),
-            }
+/// The first file in a form that comes in whole. `upload_body_limit` is what it may weigh.
+async fn one_file(mut mp: Multipart) -> Result<Option<axum::body::Bytes>, Response> {
+    let failed = |e: axum::extract::multipart::MultipartError| {
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({"error": "That file is too big. It can be up to 64 MB."}))).into_response()
+        } else {
+            bad("The connection dropped before the whole file arrived. Try again.")
+        }
+    };
+    while let Some(field) = mp.next_field().await.map_err(failed)? {
+        let bytes = field.bytes().await.map_err(failed)?;
+        if !bytes.is_empty() {
+            return Ok(Some(bytes));
         }
     }
-    bad("Upload a .zip Channel Brain file")
+    Ok(None)
+}
+
+async fn api_brain_import(AxPath(slug): AxPath<String>, mp: Multipart) -> Response {
+    match one_file(mp).await {
+        Ok(Some(bytes)) => match cluster::import_channel_brain(&bytes, &slug) {
+            Ok(v) => ok(v),
+            Err(e) => bad(e),
+        },
+        Ok(None) => bad("Upload a .zip Channel Brain file"),
+        Err(e) => e,
+    }
 }
 
 async fn api_list_packs() -> Response {
@@ -778,7 +793,7 @@ async fn service_worker_js() -> Response {
 }
 
 // ---------------------------------------------------------------------------
-// Phase 8: Durable Workflows, Chrome CDP Auto-Scheduler, Zernio & Single-Use IG Media Token
+// Phase 8: Durable Workflows & Single-Use IG Media Token
 // ---------------------------------------------------------------------------
 
 async fn public_once_media(AxPath(token): AxPath<String>) -> Response {
@@ -795,9 +810,7 @@ async fn api_workflows_list() -> Response {
     workflows::ensure_default_workflow();
     ok(json!({
         "definitions": db::list_workflow_defs(),
-        "runs": db::list_workflow_runs(30),
-        "chrome_available": browser_publisher::find_chrome_binary().is_some(),
-        "chrome_profile_dir": browser_publisher::chrome_profile_dir().to_string_lossy()
+        "runs": db::list_workflow_runs(30)
     }))
 }
 
@@ -814,8 +827,6 @@ struct SaveWorkflowReq {
     cron_expr: String,
     #[serde(default)]
     steps: Value,
-    #[serde(default)]
-    driver_chain: Value,
     #[serde(default = "default_true")]
     enabled: bool,
 }
@@ -825,8 +836,7 @@ fn default_trig() -> String {
 
 async fn api_workflow_save(Json(b): Json<SaveWorkflowReq>) -> Response {
     let steps = if b.steps.is_array() { b.steps } else { json!(workflows::DEFAULT_STEPS) };
-    let drivers = if b.driver_chain.is_array() { b.driver_chain } else { json!(["chrome_cdp", "zernio", "official_api", "mobile_pack"]) };
-    match db::save_workflow_def(&b.id, &b.name, &b.channel_slug, &b.trigger_kind, &b.cron_expr, &steps, &drivers, b.enabled) {
+    match db::save_workflow_def(&b.id, &b.name, &b.channel_slug, &b.trigger_kind, &b.cron_expr, &steps, &json!([]), b.enabled) {
         Ok(v) => ok(json!({"ok": true, "workflow": v})),
         Err(e) => bad(e),
     }
@@ -851,25 +861,6 @@ async fn api_workflow_run(Json(b): Json<RunWorkflowReq>) -> Response {
     }
 }
 
-#[derive(Deserialize, Default)]
-struct BrowserLoginReq {
-    #[serde(default)]
-    platform: Option<String>,
-}
-
-async fn api_browser_login(body: Option<Json<BrowserLoginReq>>) -> Response {
-    let plat = body.and_then(|b| b.0.platform);
-    match browser_publisher::open_login_browser(plat.as_deref()) {
-        Ok(v) => ok(v),
-        Err(e) => bad(e),
-    }
-}
-
-async fn api_browser_unpause(AxPath(account_id): AxPath<String>) -> Response {
-    db::unpause_account_cdp(&account_id);
-    ok(json!({"ok": true, "account_id": account_id}))
-}
-
 async fn api_mobile_ready_pack(AxPath(clip_id): AxPath<String>, Query(q): Query<PlatformQ>) -> Response {
     let Some(clip) = db::get_clip(&clip_id) else {
         return not_found("Clip not found");
@@ -879,15 +870,6 @@ async fn api_mobile_ready_pack(AxPath(clip_id): AxPath<String>, Query(q): Query<
         publisher::fallback_package(&clip, "", &prof)
     });
     ok(browser_publisher::build_mobile_ready_pack(&clip, &pkg, &q.platform))
-}
-
-async fn api_debug_screenshot(AxPath(name): AxPath<String>) -> Response {
-    let safe = crate::util::sanitize_filename(&name);
-    let path = browser_publisher::debug_screenshots_dir().join(safe);
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => ([(header::CONTENT_TYPE, "image/png")], bytes).into_response(),
-        Err(_) => not_found("Screenshot not found"),
-    }
 }
 
 async fn api_clip_ratings_history(AxPath(clip_id): AxPath<String>) -> Response {
@@ -932,23 +914,22 @@ async fn api_clip_dedupe(AxPath(clip_id): AxPath<String>) -> Response {
     ok(res)
 }
 
-async fn api_clip_voice_critique(AxPath(clip_id): AxPath<String>, mut mp: Multipart) -> Response {
-    while let Ok(Some(field)) = mp.next_field().await {
-        if let Ok(bytes) = field.bytes().await
-            && !bytes.is_empty()
-        {
-            let tmp = config::uploads_dir().join(format!("vc_{}.webm", uuid::Uuid::new_v4().simple()));
-            if tokio::fs::write(&tmp, &bytes).await.is_ok() {
-                let res = nextgen::process_voice_critique(&clip_id, &tmp).await;
-                let _ = tokio::fs::remove_file(&tmp).await;
-                return match res {
-                    Ok(v) => ok(v),
-                    Err(e) => bad(e),
-                };
-            }
-        }
+async fn api_clip_voice_critique(AxPath(clip_id): AxPath<String>, mp: Multipart) -> Response {
+    let bytes = match one_file(mp).await {
+        Ok(Some(b)) => b,
+        Ok(None) => return bad("Upload a voice critique audio clip"),
+        Err(e) => return e,
+    };
+    let tmp = config::uploads_dir().join(format!("vc_{}.webm", uuid::Uuid::new_v4().simple()));
+    if let Err(e) = tokio::fs::write(&tmp, &bytes).await {
+        return bad(format!("Couldn't save the voice note: {e}"));
     }
-    bad("Upload a voice critique audio clip")
+    let res = nextgen::process_voice_critique(&clip_id, &tmp).await;
+    let _ = tokio::fs::remove_file(&tmp).await;
+    match res {
+        Ok(v) => ok(v),
+        Err(e) => bad(e),
+    }
 }
 
 async fn api_list_competitors(Query(q): Query<ChannelFilter>) -> Response {
@@ -1534,7 +1515,7 @@ fn default_autopilot_cfg() -> Value {
         "clip_count": 3,
         "min_sec": 30,
         "max_sec": 75,
-        "layout_mode": "full_action",
+        "layout_mode": "auto",
         "check_every_hours": 6
     })
 }
@@ -1556,7 +1537,9 @@ async fn api_autopilot_get(Query(q): Query<ChannelFilter>) -> Response {
             dst.insert(k.clone(), v.clone());
         }
     }
-    let accounts = db::list_social_accounts(Some(&ch));
+    cfg["layout_mode"] = json!(crate::watchlist::layout_of(&cfg));
+    // A reminder isn't somewhere a clip can go on its own.
+    let accounts: Vec<_> = db::list_social_accounts(Some(&ch)).into_iter().filter(|a| a.platform != "reminder").collect();
     ok(json!({
         "channel_slug": ch,
         "config": cfg,
@@ -1584,7 +1567,7 @@ struct AutopilotConfigReq {
     min_sec: u64,
     #[serde(default = "default_max_sec")]
     max_sec: u64,
-    #[serde(default = "default_layout_full")]
+    #[serde(default = "default_layout")]
     layout_mode: String,
     #[serde(default = "default_check_hours")]
     check_every_hours: u64,
@@ -1592,7 +1575,7 @@ struct AutopilotConfigReq {
 fn default_clip_count() -> u64 { 3 }
 fn default_min_sec() -> u64 { 30 }
 fn default_max_sec() -> u64 { 75 }
-fn default_layout_full() -> String { "full_action".into() }
+fn default_layout() -> String { "auto".into() }
 fn default_check_hours() -> u64 { 6 }
 
 async fn api_autopilot_save(Json(b): Json<AutopilotConfigReq>) -> Response {
@@ -1623,6 +1606,7 @@ async fn api_autopilot_save(Json(b): Json<AutopilotConfigReq>) -> Response {
         "min_sec": b.min_sec.clamp(10, 180),
         "max_sec": b.max_sec.clamp(15, 300),
         "layout_mode": b.layout_mode,
+        "layout_chosen": true,
         "check_every_hours": b.check_every_hours.clamp(1, 48),
     });
     prof["autopilot"] = cfg.clone();
@@ -1653,7 +1637,7 @@ struct AutopilotRunReq {
     min_sec: u64,
     #[serde(default = "default_max_sec")]
     max_sec: u64,
-    #[serde(default = "default_layout_full")]
+    #[serde(default = "default_layout")]
     layout_mode: String,
 }
 
@@ -1749,13 +1733,10 @@ pub fn v1_routes() -> Router {
         .route("/api/remote/stop", post(api_remote_stop))
         .route("/api/auth/revoke-sessions", post(api_revoke_sessions))
         .route("/api/system/shutdown", post(api_shutdown_studio))
-        // Phase 8: Durable Workflows, Chrome CDP Auto-Scheduler, Zernio & Mobile Export Pack
+        // Phase 8: Durable Workflows & Mobile Export Pack
         .route("/api/workflows", get(api_workflows_list).post(api_workflow_save))
         .route("/api/workflows/run", post(api_workflow_run))
-        .route("/api/browser/login", post(api_browser_login))
-        .route("/api/browser/unpause/{id}", post(api_browser_unpause))
         .route("/api/publish/{id}/mobile-pack", get(api_mobile_ready_pack))
-        .route("/api/debug/screenshot/{name}", get(api_debug_screenshot))
         // Next-10 Power Features
         .route("/api/clips/{id}/dub", post(api_clip_dub))
         .route("/api/clips/{id}/beats", get(api_clip_beats))
