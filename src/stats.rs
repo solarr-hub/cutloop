@@ -178,9 +178,10 @@ fn read_at(t: &Tracked) -> f64 {
     day.and_then(|d| d.and_hms_opt(0, 0, 0)).and_then(|d| Local.from_local_datetime(&d).earliest()).map_or(0.0, |d| d.timestamp() as f64)
 }
 
-fn same_day(a: f64, b: f64) -> bool {
+/// Read before today, and due to be read again. Two hours ago isn't old just because midnight passed.
+fn stale(read: f64, now: f64) -> bool {
     let day = |t: f64| Local.timestamp_opt(t as i64, 0).single().map(|d| d.date_naive());
-    day(a) == day(b)
+    now - read > READ_EVERY && day(read) != day(now)
 }
 
 fn ago(then: f64, now: f64) -> String {
@@ -196,10 +197,13 @@ fn ago(then: f64, now: f64) -> String {
     }
 }
 
-/// Channels worth reading now that nobody has the app open to do it. One that failed gets another go.
+/// Channels worth reading now that nobody has the app open to do it. One that failed gets another go,
+/// after the ones that have waited longer, so a slow failure can't use up all the time.
 pub fn due() -> Vec<Tracked> {
     let now = db::now_f64();
-    db::list_tracked(None).into_iter().filter(|t| now - t.checked > if t.error.is_empty() { READ_EVERY } else { 60.0 }).collect()
+    let mut l: Vec<Tracked> = db::list_tracked(None).into_iter().filter(|t| now - t.checked > if t.error.is_empty() { READ_EVERY } else { 60.0 }).collect();
+    l.sort_by(|a, b| a.checked.total_cmp(&b.checked));
+    l
 }
 
 /// Read every channel that's due. What goes wrong is kept with the channel.
@@ -274,7 +278,7 @@ fn tip(what: String, why: String) -> Advice {
 }
 
 /// A few things worth doing next, each with its reason. `rows` are newest first, and `now` is when
-/// they were read. `old` is how long ago that was, if it wasn't today: nobody knows what was posted
+/// they were read. `old` is how long ago that was, if they're stale: nobody knows what was posted
 /// since, so it never says to post something.
 pub fn advice(name: &str, rows: &[Row], found: &[Pattern], now: f64, old: Option<&str>) -> Vec<Advice> {
     let mut out = Vec::new();
@@ -344,7 +348,7 @@ pub fn page(slug: Option<&str>) -> Value {
         let read = read_at(t);
         let now = if read > 0.0 { read } else { today };
         let when = ago(now, today);
-        let old = !same_day(now, today);
+        let old = stale(now, today);
         let rows = db::tracked_rows(&t.id);
         let (u, found) = (usual(&rows, now), found_in(&rows, now));
         let total: i64 = rows.iter().map(|r| r.views).sum();
@@ -377,7 +381,7 @@ pub fn page(slug: Option<&str>) -> Value {
     videos.sort_by(|a, b| b["posted"].as_f64().unwrap_or(0.0).total_cmp(&a["posted"].as_f64().unwrap_or(0.0)));
     json!({
         "channels": cards, "todo": todo, "videos": videos, "days": together(&by_day),
-        "total": {"views": views, "videos": ups, "month": month, "channels": own, "read": oldest, "old": !same_day(oldest, today)},
+        "total": {"views": views, "videos": ups, "month": month, "channels": own, "read": oldest, "old": stale(oldest, today)},
         "mine": vault::list_channels().iter().map(|c| json!({"slug": c["slug"], "name": c["display_name"], "plan": c["profile"]["plan"]})).collect::<Vec<_>>(),
         "talk": db::list_talk(slug.unwrap_or(""), 40), "writer": brain::chosen(),
     })
@@ -666,6 +670,13 @@ mod tests {
         assert!(advice("Mine", &rows, &[], now, None)[0].what.starts_with("Post something"));
         let a = advice("Mine", &rows, &[], now, Some("21 days ago"));
         assert!(a.len() == 1 && a[0].what == "Read Mine again" && a[0].why.contains("21 days ago"), "{a:?}");
+    }
+
+    #[test]
+    fn midnight_alone_does_not_make_numbers_old() {
+        let at = |d, h| Local.with_ymd_and_hms(2026, 1, d, h, 30, 0).earliest().unwrap().timestamp() as f64;
+        assert!(!stale(at(14, 22), at(15, 0)) && !stale(at(15, 1), at(15, 23)));
+        assert!(stale(at(14, 22), at(15, 9)) && stale(at(1, 9), at(15, 9)));
     }
 
     #[test]

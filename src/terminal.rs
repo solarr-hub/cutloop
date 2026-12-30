@@ -42,7 +42,11 @@ pub fn run(rt: &Runtime, command: &str, args: &[String]) -> Result<(), String> {
         "track" => {
             need("https://www.youtube.com/@yourchannel   (add --watch if it isn't yours)")?;
             println!("Reading the channel…");
-            rt.block_on(stats::track("", &rest, !args.iter().any(|a| a == "--watch")))?;
+            let (began, mine) = (db::now_f64(), !args.iter().any(|a| a == "--watch"));
+            let t = rt.block_on(stats::track("", &rest, mine))?;
+            if t.created < began {
+                println!("{}", already(&t, mine));
+            }
             print!("{}", status(&stats::page(None)));
             Ok(())
         }
@@ -82,6 +86,13 @@ pub fn run(rt: &Runtime, command: &str, args: &[String]) -> Result<(), String> {
         "ui" => ui(rt),
         other => Err(format!("I don't know the command {other}.")),
     }
+}
+
+/// Adding a channel twice keeps what was said the first time, so say so when it isn't what they asked for now.
+fn already(t: &stats::Tracked, mine: bool) -> String {
+    let how = if t.mine { "as yours" } else { "as one you only watch" };
+    let change = if t.mine == mine { "" } else { " To change that, remove it on the Numbers page and add it again." };
+    format!("{} was already here {how}.{change}\n", t.name)
 }
 
 fn ask(question: &str) -> Result<String, String> {
@@ -650,6 +661,13 @@ mod tests {
         for l in starter::LANGUAGES.iter().filter(|l| l.0 != "en") {
             assert!(IN_ENGLISH.iter().any(|e| e.0 == l.0), "{} has no English name here", l.1);
         }
+    }
+
+    #[test]
+    fn adding_a_channel_twice_says_what_stayed() {
+        let t = |mine| stats::Tracked { name: "Me".into(), mine, ..Default::default() };
+        assert_eq!(already(&t(true), true), "Me was already here as yours.\n");
+        assert!(already(&t(true), false).contains("remove it") && already(&t(false), true).contains("only watch. To change"));
     }
 
     #[test]

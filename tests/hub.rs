@@ -215,8 +215,11 @@ async fn the_whole_trip() {
     assert!(!v["todo"].to_string().contains("Post something on Old"), "{}", v["todo"]);
     let words = cutloop::terminal::status(&v);
     assert!(words.contains("Last read 21 days ago") && words.contains("I couldn't get online."), "{words}");
-    assert!(cutloop::stats::due().iter().any(|t| t.id == "Old"), "a failed read gets another go");
+    cutloop::db::save_tracked(&cutloop::stats::Tracked { read: now - day, checked: now - day, ..t("Waiting", false) }).unwrap();
+    let due: Vec<_> = cutloop::stats::due().into_iter().map(|t| t.id).collect();
+    assert_eq!(due, ["Waiting", "Old"], "a failed read gets another go, after the ones that waited longer");
     cutloop::db::drop_tracked("Old");
+    cutloop::db::drop_tracked("Waiting");
 
     // The terminal and the web page look a niche up the same way.
     let cars = cutloop::study::search_for("cars");
