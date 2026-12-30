@@ -110,7 +110,7 @@ struct Sent {
     note: String,
 }
 
-fn base(real: &str) -> String {
+pub(crate) fn base(real: &str) -> String {
     let t = load_settings().posting_base_url;
     if t.is_empty() { real.to_string() } else { t.trim_end_matches('/').to_string() }
 }
@@ -141,8 +141,12 @@ async fn ask(name: &str, req: RequestBuilder, creates: bool) -> Result<(HeaderMa
     let v: Value = serde_json::from_str(body.trim()).unwrap_or(Value::Null);
     let why = said(&v);
     let tail = if why.is_empty() { String::new() } else { format!(" It said: {why}") };
+    // Google says no with a 400 or 403 when the day's allowance is gone. There's room again tomorrow.
+    // Its own words for this have web code in them, so they stay out of the note.
+    let spent = matches!(v["error"]["errors"][0]["reason"].as_str(), Some("quotaExceeded" | "dailyLimitExceeded" | "uploadLimitExceeded" | "rateLimitExceeded" | "userRateLimitExceeded"));
     match code {
         200..=299 => Ok((head, v)),
+        400 | 403 if spent => Err(Wait(format!("{name}'s limit is used up for now. CutLoop will send this by itself when there's room."))),
         401 => Err(Stop(format!("{name} didn't accept your sign-in. Connect it again.{tail}"))),
         402 => Err(Stop(format!("{name} wants a paid plan for this.{tail}"))),
         408 | 500..=599 => Err(lost(format!("{name} is having problems (error {code})."))),
@@ -192,12 +196,21 @@ impl Job<'_> {
 
 /// What the person picked for this post, else what the account says, else the one in Settings.
 fn youtube_privacy(p: &ScheduledPost, creds: &Value) -> String {
+    pick_privacy(&p.options, creds)
+}
+
+fn pick_privacy(options: &Value, creds: &Value) -> String {
     let s = load_settings();
-    [p.options["youtube_privacy"].as_str(), creds["privacy"].as_str(), Some(s.youtube_privacy.as_str())].into_iter().flatten().find(|v| matches!(*v, "public" | "unlisted" | "private")).unwrap_or("private").to_string()
+    [options["youtube_privacy"].as_str(), creds["privacy"].as_str(), Some(s.youtube_privacy.as_str())].into_iter().flatten().find(|v| matches!(*v, "public" | "unlisted" | "private")).unwrap_or("private").to_string()
 }
 
 fn creds_of(a: &SocialAccount) -> Value {
     serde_json::from_str(&crate::auth::decrypt_secret(&a.credentials_enc).unwrap_or_default()).unwrap_or(Value::Null)
+}
+
+/// TikTok accounts that only take a post after a person has picked who can watch it.
+pub(crate) fn needs_person(a: &SocialAccount) -> bool {
+    wants_tiktok_choices(&a.platform) && place(a) == Some("tiktok")
 }
 
 /// Where an account posts to.
@@ -366,7 +379,9 @@ async fn uploadpost_send(j: &Job<'_>, key: &str) -> Result<Sent, Fail> {
         "tiktok" => f.text("title", j.caption.clone()).text("privacy_level", j.opt("tiktok_privacy").to_string()).text("disable_comment", (!j.tiktok_comments()).to_string()),
         _ => f.text("title", j.caption.clone()),
     };
-    let (_, v) = ask("Upload-Post", http(900)?.post(format!("{}/upload", base("https://api.upload-post.com/api"))).header("Authorization", format!("Apikey {key}")).header("Idempotency-Key", format!("cutloop-{}", j.post.id)).multipart(f), false).await?;
+    // The form changes between tries (its time moves on), so the key alone may not stop a second
+    // post. A lost answer is for a person to look at.
+    let (_, v) = ask("Upload-Post", http(900)?.post(format!("{}/upload", base("https://api.upload-post.com/api"))).header("Authorization", format!("Apikey {key}")).header("Idempotency-Key", format!("cutloop-{}", j.post.id)).multipart(f), true).await?;
     if v["success"] == false {
         return Err(Stop(format!("Upload-Post refused it. It said: {}", said(&v))));
     }
@@ -575,16 +590,30 @@ async fn hand_over(p: &ScheduledPost, acc: &SocialAccount, clip: &ClipRecord) ->
 
 /// Title and caption for one post: what the person typed, else the clip's saved package.
 fn words(p: &ScheduledPost, clip: &ClipRecord, platform: &str) -> (String, String) {
-    let pack = db::get_package(&clip.id).unwrap_or(Value::Null);
+    words_from(&p.options, &db::get_package(&clip.id).unwrap_or(Value::Null), clip, platform)
+}
+
+/// What a post nobody typed anything for would look like. Sends and saves nothing.
+pub(crate) fn preview(acc: &SocialAccount, clip: &ClipRecord, pack: &Value) -> Value {
+    let to = place(acc).unwrap_or("");
+    let (title, caption) = words_from(&Value::Null, pack, clip, to);
+    let mut v = json!({"dry_run": true, "driver": acc.platform, "service": service(&acc.platform).map_or("Studio", |s| s.name), "title": title, "caption": caption});
+    if to == "youtube" {
+        v["privacy"] = json!(pick_privacy(&Value::Null, &creds_of(acc)));
+    }
+    v
+}
+
+fn words_from(typed: &Value, pack: &Value, clip: &ClipRecord, platform: &str) -> (String, String) {
     let k = match platform {
         "youtube" => "youtube_shorts",
         "instagram" => "instagram_reels",
         _ => "tiktok",
     };
     let pick = |typed: &Value, saved: &Value, other: &str| typed.as_str().or_else(|| saved.as_str().filter(|s| !s.is_empty())).unwrap_or(other).trim().to_string();
-    let title = pick(&p.options["title"], &pack["platforms"][k]["title"], &clip.title);
-    let caption = pick(&p.options["caption"], &pack["platforms"][k]["caption"], &title);
-    (publisher::truncate_words(&title.replace(['<', '>'], ""), 100), caption)
+    let title = pick(&typed["title"], &pack["platforms"][k]["title"], crate::titles::without_time(&clip.title));
+    let caption = pick(&typed["caption"], &pack["platforms"][k]["caption"], &title);
+    (publisher::truncate_words(&publisher::no_brackets(&title), 100), if platform == "youtube" { publisher::no_brackets(&caption) } else { caption })
 }
 
 fn is_cloud(acc: &SocialAccount) -> bool {
@@ -610,11 +639,15 @@ pub fn kick() {
     });
 }
 
+fn thrown_away(clip_id: &str) -> bool {
+    db::get_clip(clip_id).is_some_and(|c| c.status == "trashed")
+}
+
 /// Reminders send nothing, so they come up on time even while a long upload is going.
 fn ring_reminders(now: f64) {
     for p in db::scheduled_posts_in(&["scheduled"]).into_iter().filter(|p| p.platform == "reminder" && p.scheduled_for <= now) {
         let on = db::get_social_account(&p.account_id).is_some_and(|a| a.enabled);
-        let there = db::get_clip(&p.clip_id).is_some_and(|c| std::path::Path::new(&c.export_path).is_file());
+        let there = db::get_clip(&p.clip_id).is_some_and(|c| c.status != "trashed" && std::path::Path::new(&c.export_path).is_file());
         if on && there && db::claim_post(&p.id, "ready", p.attempts) {
             tell(&p, "ready");
         }
@@ -652,6 +685,10 @@ async fn send_next(now: f64, tried: &mut Vec<String>) -> bool {
         };
         let cloud = is_cloud(&acc);
         if !acc.enabled || p.scheduled_for > now + if cloud { HAND_OVER_AHEAD } else { 0.0 } {
+            continue;
+        }
+        if thrown_away(&p.clip_id) {
+            settle(&p, "failed", p.attempts, "You threw this clip away, so it wasn't posted.", &Sent::default());
             continue;
         }
         let clip = db::get_clip(&p.clip_id).filter(|c| std::path::Path::new(&c.export_path).is_file());
@@ -692,11 +729,34 @@ fn claim(p: &ScheduledPost, tries: i64) -> bool {
     ok
 }
 
+/// Remember which version of the clip goes out, so the page can say when there's a newer one.
+fn note_version(p: &ScheduledPost, clip: &ClipRecord) -> ScheduledPost {
+    let mut p = p.clone();
+    // Zernio gets the exact same request again, with the video it was first made with.
+    if p.options["zernio_body"].is_object() || p.options["clip_version"] == clip.version {
+        return p;
+    }
+    if let Some(o) = p.options.as_object_mut() {
+        // This upload was the older version.
+        o.remove("buffer_asset");
+        o.remove("buffer_asset_at");
+    }
+    p.options["clip_version"] = json!(clip.version);
+    db::set_post_options(&p.id, &p.options);
+    p
+}
+
+/// Did the service get an older version of the clip than the one there is now?
+fn older_version(p: &ScheduledPost, clip: Option<&ClipRecord>) -> bool {
+    matches!(p.status.as_str(), "posting" | "handed" | "posted" | "unknown") && clip.zip(p.options["clip_version"].as_i64()).is_some_and(|(c, sent)| sent < c.version)
+}
+
 async fn send_cloud(p: &ScheduledPost, acc: &SocialAccount, clip: &ClipRecord, now: f64) {
     let n = p.attempts + 1;
     if !claim(p, n) {
         return;
     }
+    let p = &note_version(p, clip);
     let out = hand_over(p, acc, clip).await;
     let log = |ok: bool, v: Value| db::log_publication(&clip.id, &acc.platform, &format!("account:{}", acc.account_name), if ok { "ok" } else { "failed" }, &v);
     match out {
@@ -704,6 +764,12 @@ async fn send_cloud(p: &ScheduledPost, acc: &SocialAccount, clip: &ClipRecord, n
             settle(p, "handed", n, &s.note, &s);
             db::set_post_next_try(&p.id, p.scheduled_for.max(now + 2.0 * MINUTE) + 3.0 * MINUTE);
             log(true, json!({"id": s.id}));
+            // Thrown away during the upload: nothing could stop it then, so take it back now.
+            if thrown_away(&clip.id)
+                && let Err(m) = cancel(&p.id).await
+            {
+                settle(p, "handed", n, &format!("You threw this clip away while it was being sent. {m}"), &s);
+            }
         }
         Err(Wait(m)) => {
             // Room opens when one of our own goes out. Everything else for this account waits too,
@@ -738,15 +804,24 @@ async fn send_direct(p: &ScheduledPost, acc: &SocialAccount, clip: &ClipRecord, 
             }
         }
     }
+    if place(acc) == Some("youtube") {
+        pkg["platforms"]["youtube_shorts"]["privacy"] = json!(youtube_privacy(p, &creds_of(acc)));
+    }
     let n = p.attempts + 1;
     if !claim(p, n) {
         return;
     }
+    let p = &note_version(p, clip);
     match publisher::push_to_account(acc, clip, &pkg).await {
         Ok(r) => {
             db::record_social_post(&acc.id, &day);
             let id = r["id"].as_str().or_else(|| r["publish_id"].as_str()).unwrap_or("").to_string();
-            let note = if r["mode"] == "inbox" { "It's in your TikTok inbox. Open TikTok to finish posting it." } else { "" };
+            let note = match place(acc) {
+                Some("tiktok") if r["mode"] == "inbox" => "It's in your TikTok inbox. Open TikTok to finish posting it.",
+                _ if thrown_away(&clip.id) => "You threw this clip away while it was being sent, so it went out anyway. Delete it there if you don't want it up.",
+                Some("youtube") if r["privacy"] == "private" => "It's on YouTube as private, so only you can watch it.",
+                _ => "",
+            };
             settle(p, "posted", n, note, &Sent { id, url: r["url"].as_str().unwrap_or("").into(), ..Default::default() });
             db::log_publication(&clip.id, &acc.platform, &format!("account:{}", acc.account_name), "ok", &r);
         }
@@ -1146,9 +1221,11 @@ pub fn state(channel: &str) -> Value {
         }.to_string())
     });
     let shine: Vec<&str> = top["posts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    // One that didn't go out stays longer, until the same clip gets there after all or is thrown away.
+    let open = |p: &ScheduledPost| matches!(p.status.as_str(), "failed" | "unknown") && p.scheduled_for > floor - 46.0 * DAY && !all.iter().any(|x| x.status == "posted" && x.clip_id == p.clip_id && x.account_id == p.account_id && x.created_at > p.created_at) && !thrown_away(&p.clip_id);
     let posts: Vec<Value> = all
         .iter()
-        .filter(|p| p.scheduled_for > floor || shine.contains(&p.id.as_str()) || matches!(p.status.as_str(), "scheduled" | "posting" | "handed" | "ready"))
+        .filter(|p| p.scheduled_for > floor || open(p) || shine.contains(&p.id.as_str()) || matches!(p.status.as_str(), "scheduled" | "posting" | "handed" | "ready"))
         .map(|p| {
             let acc = accounts.iter().find(|a| a.id == p.account_id);
             let clip = db::get_clip(&p.clip_id);
@@ -1157,7 +1234,7 @@ pub fn state(channel: &str) -> Value {
             json!({
                 "id": p.id, "clip_id": p.clip_id, "when": p.scheduled_for, "status": p.status, "note": p.last_error, "url": p.remote_url,
                 "platform": platform, "service": acc.map_or("", |a| a.platform.as_str()), "service_name": acc.and_then(|a| service(&a.platform)).map_or("", |s| s.name), "account": acc.map_or("a removed account", |a| a.account_name.as_str()),
-                "title": title, "caption": caption, "clip_title": clip.as_ref().map(|c| c.title.clone()),
+                "title": title, "caption": caption, "older_version": older_version(p, clip.as_ref()), "clip_title": clip.as_ref().map(|c| c.title.clone()),
                 "seen": views.get(&p.id), "thumb": clip.as_ref().map(|c| format!("/media/{}/thumb?ver={}", c.id, c.version)), "video": clip.as_ref().map(|c| format!("/media/{}?download=1", c.id)),
             })
         })
@@ -1238,7 +1315,7 @@ async fn api_post(Json(b): Json<PostReq>) -> Response {
         if live.iter().any(|p| p.clip_id == clip.id && p.account_id == a.id) {
             return fail(format!("This clip is already lined up for {} on {}.", a.account_name, service(&a.platform).map_or("that account", |s| s.name)));
         }
-        if wants_tiktok_choices(&a.platform) && place(a) == Some("tiktok") {
+        if needs_person(a) {
             if !["PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "SELF_ONLY"].contains(&b.tiktok_privacy.as_str()) {
                 return fail("TikTok wants you to choose who can watch.");
             }

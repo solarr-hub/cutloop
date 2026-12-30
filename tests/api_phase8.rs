@@ -1,6 +1,6 @@
 //! Integration tests covering Phase 8 & Next-10 v1.1.0:
 //! * Server-side `session_epoch` revocation & single-use IG Reels media token
-//! * Durable SQLite-checkpointed workflow runs & fallback chain (Mobile Ready-to-Post Pack)
+//! * Durable SQLite-checkpointed workflow runs & the Mobile Ready-to-Post Pack
 //! * Persistent 6D rating history, Multi-Language Auto-Dubbing, Competitor Outlier Radar,
 //!   Smart CTA Rotation (no consecutive repeats), Comment Reply Agent, Voice/Avatar & Stream Monitors.
 
@@ -40,7 +40,7 @@ async fn phase8_workflows_revocation_and_next10_end_to_end() {
     let r2 = common::send(&app, common::get(&format!("/public/once/{tok}"))).await;
     assert_eq!(r2.status(), StatusCode::NOT_FOUND);
 
-    // 3. Seed channel + clip -> Run full durable checkpointed workflow (dry-run & live fallback to mobile_pack)
+    // 3. Seed channel + clip -> Run full durable checkpointed workflow (a dry run with no accounts gives the mobile pack)
     let (st, _) = req_json(
         &app,
         common::json_req("POST", "/api/channels", &json!({"display_name": "Drift Lab", "niche": "Cars / Drift", "pipeline": "vod_clip", "layout_mode": "full_action"})),
@@ -72,7 +72,10 @@ async fn phase8_workflows_revocation_and_next10_end_to_end() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(wf_run["status"], "done");
-    assert_eq!(wf_run["steps_completed"], 6);
+    assert_eq!(wf_run["steps_completed"], cutloop::workflows::DEFAULT_STEPS.len());
+    assert_eq!((&wf_run["queued"], &wf_run["skipped"]), (&json!(0), &json!([])));
+    assert_eq!(wf_run["context"]["publish_outcomes"][0]["title"], clip.title);
+    assert!(cutloop::db::get_package(&clip.id).is_none(), "a dry run writes no words");
 
     // 4. Persistent 6D rating history + Mobile Ready-to-Post Export Pack
     let (st, hist) = req_json(&app, common::get(&format!("/api/clips/{}/ratings", clip.id))).await;
