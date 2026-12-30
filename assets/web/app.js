@@ -1372,6 +1372,84 @@
   }
   $("dsChannel").addEventListener("change", loadDatasets);
 
+  // ---------------------------------------------------------------- which service an AI key is from
+  const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai", OPENROUTER_URL = "https://openrouter.ai/api/v1", CLAUDE_URL = "https://api.anthropic.com/v1";
+  const CLOUD = {
+    anthropic: { name: "Claude", a: "a Claude", url: CLAUDE_URL, model: "claude-sonnet-4-5", vmodel: "claude-sonnet-4-5", cost: "Anthropic charges your account for what CutLoop uses." },
+    gemini: { name: "Gemini", a: "a Gemini", url: GEMINI_URL, model: "gemini-2.5-pro", vmodel: "gemini-2.5-flash", cost: "Google may charge your account for what CutLoop uses." },
+    openrouter: { name: "OpenRouter", a: "an OpenRouter", url: OPENROUTER_URL, model: "qwen/qwen3-30b-a3b:free", vmodel: "qwen/qwen2.5-vl-72b-instruct:free", cost: "This picks free models. Other models cost money, and you can choose them in Advanced." },
+  };
+  /** Which service a key looks like it's from, or "". Only a hint: key formats change. */
+  function keyKind(key) {
+    const k = String(key || "").trim();
+    return k.startsWith("sk-ant-") ? "anthropic" : k.startsWith("sk-or-") ? "openrouter" : k.startsWith("AIza") ? "gemini" : "";
+  }
+  /** The line under the key box. `picked` is the service in the list, `kind` what the key looks like. */
+  function keyHint(key, picked) {
+    const kind = keyKind(key);
+    if (!String(key || "").trim()) return "Paste your key and CutLoop works out which service it's from.";
+    if (!picked) return "I don't recognise this key. Choose where it's from, so it isn't sent to the wrong company.";
+    if (kind && picked !== kind) return `This looks like ${CLOUD[kind].a} key. Check that the service above is right.`;
+    return `${kind ? `This looks like ${CLOUD[kind].a} key. If that's wrong, change it above. ` : ""}${CLOUD[picked]?.cost || ""}`;
+  }
+  /** One key usually covers both jobs. Without this, looking at the clips has no key and quietly fails. */
+  function shareKey(u, visionHasKey) {
+    const key = u.EDITOR_API_KEY, ed = u.EDITOR_PROVIDER, vis = u.VISION_PROVIDER;
+    if (!key || u.VISION_API_KEY) return;
+    if (CLOUD[ed] && CLOUD[vis] && ed !== vis && !visionHasKey) Object.assign(u, { VISION_PROVIDER: ed, VISION_BASE_URL: CLOUD[ed].url, VISION_MODEL: CLOUD[ed].vmodel });
+    if (u.VISION_PROVIDER === ed && u.VISION_BASE_URL === u.EDITOR_BASE_URL) u.VISION_API_KEY = key;
+  }
+  /** Why a key didn't work, in words. */
+  const keyFailed = (r, svc) => (CLOUD[svc] && [400, 401, 403].includes(r.status) ? `${CLOUD[svc].name} didn't accept this key. Check that you pasted all of it, and that it's from ${CLOUD[svc].name}.` : `Not connected: ${r.error || "no answer"}`);
+
+  const SVC_FIELDS = ["pEdProv", "pEdUrl", "pEdModel", "pVisProv", "pVisUrl", "pVisModel"];
+  let svcBefore = null, svcByHand = false, cloudCard = false, saved = {};
+  function putService(id) {
+    $("pCloudSvc").value = id;
+    const c = CLOUD[id];
+    if (c && $("pEdProv").value.trim() !== id) {
+      svcBefore = svcBefore || SVC_FIELDS.map((f) => $(f).value);
+      // Going back to the service that's in use brings back its own models.
+      const p = id === saved.editor_provider ? saved : null;
+      (p ? [id, p.editor_base_url, p.editor_model, p.vision_provider || id, p.vision_base_url, p.vision_model] : [id, c.url, c.model, id, c.url, c.vmodel]).forEach((v, i) => { $(SVC_FIELDS[i]).value = v; });
+    } else if (!c && svcBefore) {
+      SVC_FIELDS.forEach((f, i) => { $(f).value = svcBefore[i]; });
+      svcBefore = null;
+    }
+  }
+  function keyChanged() {
+    const key = $("pEdKey").value.trim(), prov = $("pEdProv").value.trim();
+    if (!key) svcByHand = false;
+    if (!svcByHand) {
+      // A key for someone's own server is none of our business; anything else unknown has to be asked about.
+      const own = !CLOUD[prov] && !["", "ollama", "antigravity"].includes(prov);
+      putService(keyKind(key) || (own ? "other" : key ? "" : cloudCard && CLOUD[saved.editor_provider] ? saved.editor_provider : ""));
+    }
+    $("pKeyHint").textContent = keyHint(key, $("pCloudSvc").value);
+    $("pSvcRow").classList.toggle("hidden", !key && !cloudCard);
+  }
+  $("pEdKey").addEventListener("input", keyChanged);
+  $("pCloudSvc").addEventListener("change", () => { svcByHand = true; putService($("pCloudSvc").value); $("pKeyHint").textContent = keyHint($("pEdKey").value, $("pCloudSvc").value); });
+  $("cardCloud").addEventListener("click", () => { cloudCard = true; keyChanged(); $("pEdKey").focus(); });
+  /** After a ready-made choice filled in the boxes: it says where the key goes. */
+  function presetPicked() {
+    const prov = $("pEdProv").value.trim();
+    cloudCard = false; svcBefore = null; svcByHand = !!$("pEdKey").value.trim();
+    $("pCloudSvc").value = CLOUD[prov] ? prov : "other";
+    keyChanged();
+  }
+  $("pEdProv").addEventListener("change", presetPicked);
+  /** What still has to be filled in before a key can be sent or saved, or "". */
+  function keyProblem() {
+    const key = $("pEdKey").value.trim(), prov = $("pEdProv").value.trim(), c = CLOUD[prov];
+    if (key && !$("pCloudSvc").value) return "Choose which service your key is from first.";
+    const theirs = c && $("pEdUrl").value.trim().startsWith(new URL(c.url).origin);
+    if (key && $("pCloudSvc").value === "other" && (theirs || ["", "ollama", "antigravity"].includes(prov))) return "Open Advanced and fill in your service's name, address and model first.";
+    if (cloudCard && !key && !(c && saved.editor_has_key)) return "Paste your key first.";
+    if (theirs && !key && !(saved.editor_has_key && saved.editor_provider === prov)) return `Paste your ${c.name} key first.`;
+    return "";
+  }
+
   // ---------------------------------------------------------------- providers, updater, publishing, password
   function renderUpdateStatus(u) {
     if (!u) return;
@@ -1404,6 +1482,8 @@
     $("sBuffer").placeholder = p.buffer_has_token ? "•••• set (leave blank to keep)" : "Optional";
     $("sYtToken").placeholder = p.youtube_configured ? "•••• set (leave blank to keep)" : "Optional";
     renderUpdateStatus(u);
+    saved = p; svcBefore = null; cloudCard = false; svcByHand = false;
+    keyChanged();
   }
   async function saveEnv(updates, msg) {
     const r = await api("/api/providers", { method: "POST", body: JSON.stringify({ updates }) });
@@ -1452,10 +1532,13 @@
     const pr = PRESETS[b.dataset.preset];
     $("pEdProv").value = pr.prov; $("pEdUrl").value = pr.url; $("pEdModel").value = pr.model;
     $("pVisProv").value = pr.vprov || pr.prov; $("pVisUrl").value = pr.vurl; $("pVisModel").value = pr.vmodel;
-    toast(`Loaded ${b.dataset.preset} preset — click Save Providers`);
+    presetPicked();
+    toast(`Loaded ${b.dataset.preset} preset — click Save AI Settings`);
   }));
   $("providersForm").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const problem = keyProblem();
+    if (problem) { $("testResult").textContent = problem; return toast(problem); }
     const updates = {
       EDITOR_PROVIDER: $("pEdProv").value.trim(), EDITOR_BASE_URL: $("pEdUrl").value.trim(), EDITOR_MODEL: $("pEdModel").value.trim(),
       VISION_PROVIDER: $("pVisProv").value.trim() || $("pEdProv").value.trim(),
@@ -1464,24 +1547,32 @@
       TEACHER_ENABLED: $("pTeachEn").value, TEACHER_BASE_URL: $("pTeachUrl").value, TEACHER_MODEL: $("pTeachModel").value,
       TTS_PROVIDER: $("pTts").value, ELEVENLABS_VOICE_ID: $("pElVoice").value, OPENPIPE_ENABLED: $("pOpEn").value,
     };
-    if ($("pEdKey").value) updates.EDITOR_API_KEY = $("pEdKey").value;
-    if ($("pVisKey").value) updates.VISION_API_KEY = $("pVisKey").value;
+    if ($("pEdKey").value.trim()) updates.EDITOR_API_KEY = $("pEdKey").value.trim();
+    if ($("pVisKey").value.trim()) updates.VISION_API_KEY = $("pVisKey").value.trim();
+    shareKey(updates, saved.vision_has_key);
     if ($("pTeachKey").value) updates.TEACHER_API_KEY = $("pTeachKey").value;
     if ($("pElKey").value) updates.ELEVENLABS_API_KEY = $("pElKey").value;
     try { await saveEnv(updates, "Saved provider config to .env"); ["pEdKey", "pVisKey", "pTeachKey", "pElKey"].forEach((id) => { $(id).value = ""; }); loadProviders(); loadSystem(); } catch (err) { toast(err.message); }
   });
   $("btnTestEd").addEventListener("click", async () => {
+    const problem = keyProblem();
+    if (problem) { $("testResult").textContent = problem; return; }
     $("testResult").textContent = "Testing Editor connection...";
-    try { const r = await api("/api/providers/test", { method: "POST", body: JSON.stringify({ base_url: $("pEdUrl").value, api_key: $("pEdKey").value.trim(), role: "editor" }) }); $("testResult").textContent = r.ok ? `✓ Editor connected in ${r.latency_ms} ms! Models: ${(r.models || []).slice(0, 6).join(", ") || "ready"}` : `Failed: ${r.error}`; } catch (err) { $("testResult").textContent = err.message; }
+    try { const r = await api("/api/providers/test", { method: "POST", body: JSON.stringify({ base_url: $("pEdUrl").value, api_key: $("pEdKey").value.trim(), role: "editor" }) }); $("testResult").textContent = r.ok ? `✓ Editor connected in ${r.latency_ms} ms! Models: ${(r.models || []).slice(0, 6).join(", ") || "ready"}` : keyFailed(r, $("pEdProv").value.trim()); } catch (err) { $("testResult").textContent = err.message; }
   });
   $("btnTestVis")?.addEventListener("click", async () => {
+    const url = $("pVisUrl").value.trim(), prov = $("pVisProv").value.trim();
+    const key = $("pVisKey").value.trim() || (url === $("pEdUrl").value.trim() ? $("pEdKey").value.trim() : "");
+    if (CLOUD[prov] && !key && !(saved.vision_has_key && saved.vision_provider === prov)) { $("testResult").textContent = `Paste your ${CLOUD[prov].name} key first.`; return; }
     $("testResult").textContent = "Testing VL Eyes connection...";
-    try { const r = await api("/api/providers/test", { method: "POST", body: JSON.stringify({ base_url: $("pVisUrl").value, api_key: $("pVisKey").value.trim(), role: "vision" }) }); $("testResult").textContent = r.ok ? `✓ VL Eyes connected in ${r.latency_ms} ms! Models: ${(r.models || []).slice(0, 6).join(", ") || "ready"}` : `Failed: ${r.error}`; } catch (err) { $("testResult").textContent = err.message; }
+    try { const r = await api("/api/providers/test", { method: "POST", body: JSON.stringify({ base_url: url, api_key: key, role: "vision" }) }); $("testResult").textContent = r.ok ? `✓ VL Eyes connected in ${r.latency_ms} ms! Models: ${(r.models || []).slice(0, 6).join(", ") || "ready"}` : keyFailed(r, prov); } catch (err) { $("testResult").textContent = err.message; }
   });
   $("setPassForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     try { await api("/api/auth/set-password", { method: "POST", body: JSON.stringify({ password: $("newStudioPass").value }) }); $("newStudioPass").value = ""; toast("✓ Studio Password saved — you remain signed in."); $("logoutBtn")?.classList.remove("hidden"); } catch (err) { toast(err.message); }
   });
+
+  window.cutloopStudio = { CLOUD, keyKind, keyHint, keyFailed, shareKey, presetPicked };
 
   // ---------------------------------------------------------------- boot
   async function refreshAll() {

@@ -1275,7 +1275,7 @@
                   <strong>Free Built-In AI ($0)</strong>
                   <span>Runs privately on your own PC with zero monthly bills. Click Auto-Setup if you haven't installed it yet.</span>
                 </button>
-                <button class="simple-ai-card" data-v1-preset="claude_gemini" type="button">
+                <button id="cardCloud" class="simple-ai-card" type="button">
                   <div style="font-size:20px;">☁️</div>
                   <strong>Cloud API Key</strong>
                   <span>Best for older laptops. Paste a Claude, Gemini, or OpenRouter key below.</span>
@@ -1290,6 +1290,11 @@
                     <button id="btnTestEd" class="btn" type="button">✅ Check AI Connection</button>
                     <button id="btnSettingsAutoInstall" class="btn btn-purple" type="button">⚡ Auto-Install Local Tools</button>
                   </div>
+                </div>
+                <div id="pSvcRow" class="hidden" style="margin-bottom:10px;">
+                  <label class="fl" for="pCloudSvc">This key is from</label>
+                  <select id="pCloudSvc"><option value="">Choose the service</option><option value="anthropic">Claude (Anthropic)</option><option value="gemini">Google Gemini</option><option value="openrouter">OpenRouter</option><option value="other">Something else (set it in Advanced)</option></select>
+                  <div id="pKeyHint" class="sub" role="status" style="margin-top:4px;"></div>
                 </div>
                 <div id="testResult" class="sub mono" style="margin-bottom:10px;"></div>
 
@@ -1566,6 +1571,9 @@
           <div id="wizSimpleKeyWrap" class="hidden" style="margin-bottom:12px;">
             <label class="fl" for="wizApiKey">Paste Your API Key (Anthropic Claude, Google Gemini, or OpenRouter)</label>
             <input id="wizApiKey" class="input" type="password" placeholder="Paste your API key here…" autocomplete="off" />
+            <label class="fl" for="wizCloudSvc" style="margin-top:8px;">This key is from</label>
+            <select id="wizCloudSvc"><option value="">Choose the service</option><option value="anthropic">Claude (Anthropic)</option><option value="gemini">Google Gemini</option><option value="openrouter">OpenRouter</option><option value="other">Something else (set it in Advanced)</option></select>
+            <div id="wizKeyHint" class="sub" role="status" style="margin-top:4px;"></div>
           </div>
 
           <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;padding:12px 14px;border-radius:12px;background:rgba(15,23,42,0.7);border:1px solid var(--border);margin-bottom:12px;">
@@ -1591,10 +1599,10 @@
                     <option value="openai">Custom OpenAI-Compatible API</option>
                   </select>
                 </div>
-                <div><label class="fl" for="wizBaseUrl">Editor Base URL</label><input id="wizBaseUrl" class="input" required /></div>
+                <div><label class="fl" for="wizBaseUrl">Editor Base URL</label><input id="wizBaseUrl" class="input" /></div>
               </div>
               <div class="form-row">
-                <div><label class="fl" for="wizEdModel">Editor Model</label><input id="wizEdModel" class="input" required /></div>
+                <div><label class="fl" for="wizEdModel">Editor Model</label><input id="wizEdModel" class="input" /></div>
                 <div style="display:flex;align-items:flex-end;">
                   <button id="wizPullBtn" class="btn btn-sm" type="button">⬇ Pull Model via Ollama</button>
                 </div>
@@ -1611,10 +1619,10 @@
                     <option value="llamacpp">llama.cpp / Custom Local</option>
                   </select>
                 </div>
-                <div><label class="fl" for="wizVisUrl">Vision Base URL</label><input id="wizVisUrl" class="input" required /></div>
+                <div><label class="fl" for="wizVisUrl">Vision Base URL</label><input id="wizVisUrl" class="input" /></div>
               </div>
               <div class="form-row">
-                <div><label class="fl" for="wizVisModel">Vision Model</label><input id="wizVisModel" class="input" required /></div>
+                <div><label class="fl" for="wizVisModel">Vision Model</label><input id="wizVisModel" class="input" /></div>
                 <div><label class="fl" for="wizVisKey">Vision API Key (Optional if same as Editor)</label><input id="wizVisKey" class="input" type="password" placeholder="Leave blank if same or local" autocomplete="off" /></div>
               </div>
               <div style="display:grid;grid-template-columns:2fr 1fr 1fr 1fr;gap:10px;margin-bottom:10px;align-items:end;">

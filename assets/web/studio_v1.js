@@ -1,6 +1,7 @@
 /* CutLoop v1.0 Studio Extensions: Onboarding, Agent Teams, Auto-Post/Stats, 6D AI Rater, Cloud & Remote Phone QR */
 (() => {
   const $ = (id) => document.getElementById(id);
+  const { CLOUD, keyKind, keyHint, keyFailed, shareKey, presetPicked } = window.cutloopStudio;
   const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
   function showToast(msg) {
@@ -120,6 +121,7 @@
       }
       return;
     }
+    if (wizKeyProblem() && wizKey()) return showToast(wizKeyProblem());
     setWizStep(3);
   });
   $("wizBack3")?.addEventListener("click", () => setWizStep(2));
@@ -198,7 +200,9 @@
       ? "🚀 Antigravity Account (Opus 5.5 + Gemini 4 Neon — instant, zero downloads)"
       : prov === "ollama" || prov === "llamacpp" || prov === "lmstudio"
         ? "💻 Free Built-In AI ($0 — runs privately on your computer)"
-        : "☁️ Cloud AI (Claude / Gemini / OpenRouter)";
+        : wizCloud && !wizKey()
+          ? "☁️ No key pasted, so your AI choice stays as it was. Add a key any time in Settings."
+          : `☁️ ${CLOUD[prov]?.name || "Your own AI service"}`;
     const enc = /nvenc|videotoolbox|qsv|amf|vaapi/i.test(hwCache?.encoder || "")
       ? "⚡ Fast GPU Video Rendering"
       : "🎬 Standard Video Rendering";
@@ -210,7 +214,49 @@
     `;
   }
 
+  // Cloud AI: work out which service the key is from, and ask when it isn't clear.
+  let wizCloud = false;
+  let wizSvcByHand = false;
+  const wizKey = () => ($("wizApiKey")?.value || "").trim();
+  function wizPutService(id) {
+    $("wizCloudSvc").value = id;
+    const c = CLOUD[id];
+    if (c) {
+      const set = { wizProv: id, wizBaseUrl: c.url, wizEdModel: c.model, wizVisProv: id, wizVisUrl: c.url, wizVisModel: c.vmodel };
+      for (const [f, v] of Object.entries(set)) $(f).value = v;
+    } else if (id === "other") {
+      for (const f of ["wizBaseUrl", "wizEdModel", "wizVisUrl", "wizVisModel"]) $(f).value = "";
+      $("wizProv").value = "openai";
+      $("wizVisProv").value = "llamacpp";
+      $("wizAdvDrawer").open = true;
+    }
+    $("wizKeyHint").textContent = keyHint(wizKey(), id);
+  }
+  function wizKeyProblem() {
+    if (!wizCloud) return "";
+    if (!wizKey()) return "Paste your key first.";
+    if (!$("wizCloudSvc").value) return "Choose which service your key is from first.";
+    return $("wizBaseUrl").value.trim() && $("wizEdModel").value.trim() ? "" : "Fill in your service's address and model under Advanced first.";
+  }
+  $("wizApiKey")?.addEventListener("input", () => {
+    if (!wizKey()) wizSvcByHand = false;
+    if (wizSvcByHand) $("wizKeyHint").textContent = keyHint(wizKey(), $("wizCloudSvc").value);
+    else wizPutService(keyKind(wizKey()));
+  });
+  $("wizCloudSvc")?.addEventListener("change", (e) => { wizSvcByHand = true; wizPutService(e.target.value); });
+  /** The service was chosen by picking a ready-made setup or in Advanced, so only show it. */
+  function wizServicePicked(prov) {
+    wizCloud = !["ollama", "antigravity", "llamacpp", "lmstudio", "vllm"].includes(prov);
+    wizSvcByHand = true;
+    $("wizCloudSvc").value = CLOUD[prov] ? prov : "other";
+    $("wizKeyHint").textContent = keyHint(wizKey(), $("wizCloudSvc").value);
+    $("wizSimpleKeyWrap").classList.toggle("hidden", !wizCloud);
+  }
+  $("wizProv")?.addEventListener("change", (e) => wizServicePicked(e.target.value));
+
   function pickQuickMode(mode) {
+    wizCloud = mode === "claude_gemini" || mode === "openrouter";
+    wizSvcByHand = false;
     document.querySelectorAll("[data-quick-mode]").forEach((c) => {
       c.classList.toggle("selected", c.dataset.quickMode === mode);
     });
@@ -227,8 +273,9 @@
       selectedTierId = mode === "openrouter" ? "openrouter_cloud" : "claude_gemini_direct";
       instBox?.classList.add("hidden");
       keyWrap?.classList.remove("hidden");
-      if (step2Note) step2Note.innerHTML = `<strong>☁️ Cloud AI selected!</strong> Paste your API key below (you can also switch between Claude, Gemini, or OpenRouter in Advanced Settings).`;
+      if (step2Note) step2Note.innerHTML = `<strong>☁️ Cloud AI selected!</strong> Paste your API key below. It can be from Claude, Gemini or OpenRouter.`;
       applySelectedTierToInputs();
+      wizPutService(keyKind(wizKey()));
     } else {
       const rec = hwCache?.recommended_tier || "cpu_16gb";
       selectedTierId = rec.includes("openrouter") || rec.includes("claude") || rec.includes("gemini") || rec.includes("antigravity") ? "cpu_16gb" : rec;
@@ -314,8 +361,9 @@
     $("wizTiers").querySelectorAll("[data-tier]").forEach((el) => {
       el.addEventListener("click", () => {
         selectedTierId = el.dataset.tier;
-        applySelectedTierToInputs();
+        wizCloud = false;
         renderWizardHardware();
+        wizServicePicked($("wizProv").value);
         updateStep1Summary();
       });
     });
@@ -336,6 +384,7 @@
     if ($("wizTeamPreset")) $("wizTeamPreset").value = t.recommended_preset;
     if ($("wizAgentCount")) $("wizAgentCount").value = t.recommended_agents;
     if ($("wizTargetChannels")) $("wizTargetChannels").value = t.recommended_channels;
+    if (wizCloud && CLOUD[$("wizCloudSvc").value]) wizPutService($("wizCloudSvc").value);
   }
 
   // ---------------------------------------------------------------- one-click auto-installer
@@ -401,7 +450,7 @@
   async function syncModelInputsFromServer() {
     try {
       const p = await api("/api/providers");
-      if (p.editor_provider === "ollama") {
+      if (p.editor_provider === "ollama" && !wizCloud) {
         if ($("wizProv")) $("wizProv").value = "ollama";
         if ($("wizBaseUrl")) $("wizBaseUrl").value = p.editor_base_url;
         if ($("wizEdModel")) $("wizEdModel").value = p.editor_model;
@@ -486,6 +535,7 @@
     if (pw.length > 0 && pw.length < 8) {
       throw new Error("Studio Password must be at least 8 characters (or leave blank).");
     }
+    if (wizKey() && wizKeyProblem()) throw new Error(`${wizKeyProblem()} It's on step 2.`);
     const updates = {
       EDITOR_PROVIDER: $("wizProv").value.trim(),
       EDITOR_BASE_URL: $("wizBaseUrl").value.trim(),
@@ -500,11 +550,17 @@
       LLAMACPP_MAX_TOKENS: $("wizMaxTokens").value || "4096",
       MAX_KV_SLOTS: String(hwCache?.kv_slots?.safe_parallel_slots || 4),
     };
-    const edKey = ($("wizApiKey")?.value || "").trim();
+    const edKey = wizCloud ? wizKey() : "";
     const visKey = ($("wizVisKey")?.value || "").trim();
     if (edKey) updates.EDITOR_API_KEY = edKey;
     if (visKey) updates.VISION_API_KEY = visKey;
-    else if (edKey && updates.VISION_PROVIDER === updates.EDITOR_PROVIDER) updates.VISION_API_KEY = edKey;
+    // Nothing filled in for looking at clips: the writing AI does both.
+    if (!$("wizVisUrl").value.trim()) Object.assign(updates, { VISION_PROVIDER: updates.EDITOR_PROVIDER, VISION_BASE_URL: updates.EDITOR_BASE_URL });
+    if (!updates.VISION_MODEL) updates.VISION_MODEL = updates.EDITOR_MODEL;
+    shareKey(updates, false);
+    // Cloud AI without a key can't work, so leave the AI choice as it was.
+    if (wizCloud && !edKey) for (const k of Object.keys(updates)) if (/^(EDITOR|VISION)_/.test(k)) delete updates[k];
+    if (updates.EDITOR_PROVIDER && !(updates.EDITOR_BASE_URL && updates.EDITOR_MODEL)) throw new Error("Fill in the AI address and model under Advanced, on step 2.");
     await api("/api/onboarding/complete", { method: "POST", body: JSON.stringify({ updates }) });
     if (pw.length >= 8) {
       await api("/api/auth/set-password", { method: "POST", body: JSON.stringify({ password: pw }) });
@@ -522,6 +578,11 @@
   $("wizTestBtn")?.addEventListener("click", async () => {
     const st = $("wizPullStatus");
     const btn = $("wizTestBtn");
+    if (wizKeyProblem()) {
+      st.textContent = wizKeyProblem();
+      st.style.color = "#fcd34d";
+      return;
+    }
     btn.disabled = true;
     st.textContent = "Testing AI connection...";
     st.style.color = "#94a3b8";
@@ -530,14 +591,14 @@
         method: "POST",
         body: JSON.stringify({
           base_url: $("wizBaseUrl").value.trim(),
-          api_key: $("wizApiKey").value.trim() || "local",
+          api_key: (wizCloud && wizKey()) || "local",
         }),
       });
       if (r.ok) {
         st.textContent = "✓ You're all set! Your AI is connected and ready to edit.";
         st.style.color = "#86efac";
       } else {
-        st.textContent = "Not connected yet — go back to Step 1 and click 'Set up everything automatically', or paste a Cloud API key.";
+        st.textContent = wizCloud ? keyFailed(r, $("wizProv").value) : "Not connected yet — go back to Step 1 and click 'Set up everything automatically', or choose Cloud API Key.";
         st.style.color = "#fcd34d";
       }
     } catch (e) {
@@ -1552,7 +1613,6 @@
   const V1_PRESETS = {
     antigravity_native: { prov: "antigravity", url: "antigravity://local", model: "claude-opus-5-5-medium", vprov: "antigravity", vurl: "antigravity://local", vmodel: "gemini-4-neon-medium" },
     antigravity_max: { prov: "antigravity", url: "antigravity://local", model: "claude-opus-5-5-high", vprov: "antigravity", vurl: "antigravity://local", vmodel: "gemini-4-neon-high" },
-    claude_gemini: { prov: "anthropic", url: "https://api.anthropic.com/v1", model: "claude-sonnet-4-5", vprov: "gemini", vurl: "https://generativelanguage.googleapis.com/v1beta/openai", vmodel: "gemini-2.5-flash" },
     claude_gemini_or: { prov: "openrouter", url: "https://openrouter.ai/api/v1", model: "anthropic/claude-sonnet-4", vprov: "openrouter", vurl: "https://openrouter.ai/api/v1", vmodel: "google/gemini-2.5-flash" },
     gemini_direct: { prov: "gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-pro", vprov: "gemini", vurl: "https://generativelanguage.googleapis.com/v1beta/openai", vmodel: "gemini-2.5-flash" },
     llamacpp_p40: { prov: "llamacpp", url: "http://127.0.0.1:8081/v1", model: "qwen3-30b-a3b-q4_k_m.gguf", vprov: "ollama", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen2.5vl:7b" },
@@ -1568,7 +1628,8 @@
       if ($("pVisProv")) $("pVisProv").value = pr.vprov || pr.prov;
       if ($("pVisUrl")) $("pVisUrl").value = pr.vurl;
       if ($("pVisModel")) $("pVisModel").value = pr.vmodel;
-      showToast(`Loaded ${btn.dataset.v1Preset} preset — click Save Providers`);
+      presetPicked();
+      showToast(`Loaded ${btn.dataset.v1Preset} preset — click Save AI Settings`);
     })
   );
 
