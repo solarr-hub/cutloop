@@ -30,6 +30,14 @@ jobs:
             macOS) brew install ffmpeg-full && echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH" ;;
             Windows) choco install ffmpeg -y --no-progress ;;
           esac
+      # Without these, the tests that make a real video skip themselves and still count as passed.
+      # A step of its own, so it sees the same PATH as the tests.
+      - name: Can the tests find FFmpeg, and can it draw captions?
+        shell: bash
+        run: |
+          ffmpeg -hide_banner -version
+          ffprobe -hide_banner -version
+          ffmpeg -hide_banner -filters | awk '$2 == "ass" { found = 1; print } END { exit !found }'
       - run: cargo test --locked
       - name: Run it from nothing
         shell: bash
@@ -44,6 +52,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: shellcheck scripts/*.sh
+      # These two find typos and renamed ids. They don't run the pages.
+      - name: The page scripts can be read
+        run: for f in assets/web/*.js; do node --check "$f"; done
+      - name: Every id the page scripts look up exists
+        shell: node {0}
+        run: |
+          const fs = require("fs");
+          const pages = { "wall.html": ["wall.js", "extras.js"], "hub.html": ["hub.js"], "index.html": ["app.js", "studio_v1.js"] };
+          const read = (f) => fs.readFileSync("assets/web/" + f, "utf8");
+          let missing = 0;
+          for (const [page, scripts] of Object.entries(pages)) {
+            for (const s of scripts) if (!read(page).includes(`/static/${s}"`)) throw new Error(`${page} no longer loads ${s}. Update this check.`);
+            const all = read(page) + scripts.map(read).join("\n");
+            // An id can be in the page, or in the HTML a script writes, or set from a script.
+            const has = new Set([...all.matchAll(/(?<![\w-])id=\\?["']([\w-]+)|\.id\s*=\s*["']([\w-]+)/g)].map((m) => m[1] || m[2]));
+            const used = new Set();
+            for (const s of scripts) for (const m of read(s).matchAll(/(?:\$|getElementById)\(\s*["'`]([\w-]+)["'`]\s*\)/g)) used.add(m[1]);
+            if (!used.size) throw new Error(`Found no ids in the scripts of ${page}. Update this check.`);
+            for (const id of used) if (!has.has(id)) { missing++; console.log(`${page}: nothing has the id "${id}"`); }
+            console.log(`${page}: looked up ${used.size} ids`);
+          }
+          process.exit(missing ? 1 : 0);
       # People paste install.ps1 straight from the web, where a byte order mark at the start breaks it.
       # Reading the bytes matters: Get-Content would hide the mark.
       - name: install.ps1 can be pasted
@@ -52,3 +82,66 @@ jobs:
           $bytes = [IO.File]::ReadAllBytes("$PWD/scripts/install.ps1")
           if ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { throw 'install.ps1 starts with a byte order mark. Save it as UTF-8 without one.' }
           [scriptblock]::Create([Text.Encoding]::UTF8.GetString($bytes)) | Out-Null
+      # These load the installer's own functions without running it.
+      - name: install.sh finds an older CutLoop
+        run: |
+          export HOME="$RUNNER_TEMP/Миша 米"
+          mkdir -p "$HOME"/{Downloads/old,Desktop,Documents,cutloop,.cache/no}/data "$HOME/Documents/a/too deep/data"
+          touch "$HOME/.cache/no/data/cutloop.db" "$HOME/Documents/a/too deep/data/cutloop.db"
+          eval "$(sed '$d' scripts/install.sh)"
+          [ -z "$(old_folders)" ]
+          touch -d 2026-01-01 "$HOME/Downloads/old/data/cutloop.db"
+          [ "$(old_folders)" = "$HOME/Downloads/old" ]
+          touch -d 2026-02-01 "$HOME/cutloop/data/cutloop.db"
+          [ "$(old_folders)" = "$HOME/cutloop"$'\n'"$HOME/Downloads/old" ]
+          # A stand-in that leaves its things where it's told to, like the real one.
+          printf '%s\n' '#!/bin/sh' 'mkdir -p "$CUTLOOP_HOME/data"; echo "$CUTLOOP_HOME" > "$HOME/asked"; echo "CutLoop v1.2.3 (x)"' > "$HOME/fake"
+          chmod +x "$HOME/fake"
+          export CUTLOOP_HOME="$HOME/mine"
+          is_version "$HOME/fake" 1.2.3
+          if is_version "$HOME/fake" 1.2; then exit 1; fi
+          [ ! -e "$HOME/mine" ] && [ -s "$HOME/asked" ] && [ ! -e "$(cat "$HOME/asked")" ]
+
+  windows-installer:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      # Windows PowerShell, which is what people paste it into. Its script files are read in the PC's
+      # own alphabet, so the names from other ones are spelled out here.
+      - name: install.ps1 finds an older CutLoop and makes an icon, in any alphabet
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'; $errors = $null
+          $ast = [Management.Automation.Language.Parser]::ParseFile("$PWD\scripts\install.ps1", [ref]$null, [ref]$errors)
+          if ($errors) { throw $errors[0] }
+          $ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] }, $false) | Where-Object { $_.Name -ne 'Install-CutLoop' } | ForEach-Object { . ([scriptblock]::Create($_.Extent.Text)) }
+          function Assert($What, $Got, $Want) { if ("$Got" -cne "$Want") { throw "${What}: got '$Got', wanted '$Want'" } }
+          foreach ($name in 'plain', (-join [char[]](0x41C, 0x438, 0x448, 0x430)), (-join [char[]](0x7C73, 0x6C99))) {
+              $top = "$env:RUNNER_TEMP\icons\$name"
+              foreach ($d in 'Desktop', 'Downloads\old\data', 'cutloop\data', 'Documents\a\too deep\data') { [void][IO.Directory]::CreateDirectory("$top\$d") }
+              $look = "$top\Downloads", "$top\cutloop", "$top\Documents", "$top\not there", ''
+              [IO.File]::WriteAllText("$top\Documents\a\too deep\data\cutloop.db", '')
+              Assert 'nothing to find' (@(Find-CutLoopFolder $look).Count) 0
+              foreach ($d in 'Downloads\old', 'cutloop') { [IO.File]::WriteAllText("$top\$d\data\cutloop.db", '') }
+              [IO.File]::SetLastWriteTime("$top\Downloads\old\data\cutloop.db", '2026-01-01')
+              Assert 'both, newest first' (@(Find-CutLoopFolder $look) -join '|') "$top\cutloop|$top\Downloads\old"
+
+              # The name 1.8.0 gave its icon.
+              Set-CutLoopIcon "$top\Desktop\CutLoop Studio.lnk" "$top\cutloop\cutloop.exe" "$top\cutloop"
+              Set-CutLoopIcon "$top\Desktop\CutLoop notes.lnk" "$env:WINDIR\notepad.exe" "$top\cutloop"
+              $icons = @(Get-CutLoopIcon "$top\Desktop", "$top\not there")
+              Assert 'only the icon that opens CutLoop' $icons.Count 1
+              Assert 'its folder' $icons[0].Folder "$top\cutloop"
+              Assert 'its program' $icons[0].Exe "$top\cutloop\cutloop.exe"
+              Set-CutLoopIcon $icons[0].File "$top\new\cutloop.exe" "$top\cutloop"
+              Assert 'moved to the new program' (@(Get-CutLoopIcon "$top\Desktop")[0].Exe) "$top\new\cutloop.exe"
+          }
+          Assert 'nothing open on a quiet port' (Get-OpenCutLoop 9) ''
+
+          # A stand-in that leaves its things where it's told to, like the real one.
+          $fake = "$env:RUNNER_TEMP\fake.cmd"; $env:CUTLOOP_HOME = "$env:RUNNER_TEMP\mine"
+          [IO.File]::WriteAllText($fake, "@mkdir `"%CUTLOOP_HOME%\data`"`r`n@echo %CUTLOOP_HOME%>`"%~dp0asked.txt`"`r`n@echo CutLoop v1.2.3 (x)`r`n")
+          Assert 'the same version' (Test-CutLoopVersion $fake '1.2.3') $true
+          Assert 'another version' (Test-CutLoopVersion $fake '1.2') $false
+          Assert 'nothing left behind' "$(Test-Path $env:CUTLOOP_HOME) $(Test-Path ([IO.File]::ReadAllText("$env:RUNNER_TEMP\asked.txt").Trim()))" 'False False'
+          Assert 'the setting is put back' $env:CUTLOOP_HOME "$env:RUNNER_TEMP\mine"
