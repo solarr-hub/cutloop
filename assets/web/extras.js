@@ -1,7 +1,7 @@
 /* Everything behind "Change something", plus search, game mode and disk space. Uses window.cutloop from wall.js. */
 (() => {
   "use strict";
-  const { $, api, reach, toast, esc, guard, load, time, plural, open, make, state } = window.cutloop;
+  const { $, api, reach, toast, ask, esc, guard, load, time, plural, open, make, state } = window.cutloop;
   const calm = matchMedia("(prefers-reduced-motion: reduce)");
   const id = (x) => encodeURIComponent(x);
   const size = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(b / 1e6))} MB`);
@@ -35,7 +35,7 @@
     const l = L.looks.find((x) => x.id === box.dataset.look), what = e.target.dataset.l;
     if (e.target.closest("a")) { const a = Object.assign(document.createElement("a"), { href: e.target.closest("a").href, download: "" }); a.click(); return; }
     if (what === "edit") return openMaker(l);
-    if (what === "drop") { if (!confirm(`Delete the look “${l.name}”?`)) return; await api(`/api/looks/${id(l.id)}`, null, "DELETE"); await loadLooks(); if (pick === l.id) pick = L.current || ""; return drawLooks(); }
+    if (what === "drop") { if (!(await ask(`Delete the look “${l.name}”?`, "This can't be undone.", "Delete it"))) return; await api(`/api/looks/${id(l.id)}`, null, "DELETE"); await loadLooks(); if (pick === l.id) pick = L.current || ""; return drawLooks(); }
     pick = l.id;
     for (const x of $("lGrid").children) { const on = x === box; x.classList.toggle("on", on); x.querySelector(".lpick").setAttribute("aria-pressed", on); }
     $("lUse").disabled = false;
@@ -109,16 +109,19 @@
   // ------------------------------------------------------------ edit the words
   let words = [], cutting = null, fixAt = -1;
   function drawWords() {
-    $("wWords").innerHTML = words.map((w, i) => { const gap = i && w.at - words[i - 1].end > 1.2 ? "<br>" : ""; return `${gap}<button type="button" data-w="${i}" class="${w.cut ? "x" : ""}${w.text !== w.heard ? " fixed" : ""}" aria-pressed="${w.cut}">${esc(w.text || "(hidden)")}</button>`; }).join(" ");
+    $("wWords").innerHTML = words.map((w, i) => { const gap = i && w.at - words[i - 1].end > 1.2 ? "<br>" : ""; return `${gap}<button type="button" data-w="${i}" class="${w.cut ? "x" : ""}${w.text !== w.heard ? " fixed" : ""}${w.swear && !w.let ? " loud" : ""}"${w.swear ? ` title="${w.let ? "Not bleeped" : "Bleeped"}"` : ""} aria-pressed="${w.cut}">${esc(w.text || "(hidden)")}</button>`; }).join(" ");
     const gone = words.filter((w) => w.cut).reduce((s, w) => s + w.end - w.at, 0), n = words.filter((w) => w.cut).length;
     $("wLen").textContent = n ? `Cutting ${plural(n, "word")}, about ${gone.toFixed(1)} seconds.` : "Nothing cut.";
-    $("wUms").hidden = !words.some((w) => w.um && !w.cut);
+    $("wUms").hidden = !words.some((w) => w.um && !w.cut); $("wLoud").hidden = !words.some((w) => w.swear);
   }
+  // The same word, however it was written down. CutLoop compares them like this too.
+  const plain = (s) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "") || s.trim().toLowerCase();
   const mark = (i, on) => { words[i].cut = on; const b = $("wWords").querySelector(`[data-w="${i}"]`); b.classList.toggle("x", on); b.setAttribute("aria-pressed", on); };
   async function openWords(c, b) {
     clip = c; const was = b.textContent; b.disabled = true; b.textContent = "Listening";
     let d; try { d = await api(`/api/clips/${id(c.id)}/words`); } finally { b.disabled = false; b.textContent = was; }
-    words = d.words; $("wErr").textContent = ""; $("wFix").hidden = true; fixAt = -1; $("wGo").disabled = !words.length;
+    const fine = new Set(d.no_bleep || []);  // words somebody said to leave in the sound
+    words = d.words.map((w) => ({ ...w, let: fine.has(plain(w.heard)), swear: w.bleep || fine.has(plain(w.heard)) })); $("wErr").textContent = ""; $("wFix").hidden = true; fixAt = -1; $("wGo").disabled = !words.length;
     drawWords(); if (!words.length) $("wLen").textContent = "I didn't hear any words in this clip."; $("script").showModal();
   }
   const over = (e) => { const b = document.elementFromPoint(e.clientX, e.clientY)?.closest?.("[data-w]"); return b ? +b.dataset.w : -1; };
@@ -135,15 +138,15 @@
     mark(i, !words[i].cut); drawWords(); $("wWords").querySelector(`[data-w="${i}"]`).focus();
   });
   $("wWords").addEventListener("keydown", (e) => { const b = e.target.closest("[data-w]"); if (b && (e.key === "F2" || e.key === "e")) { e.preventDefault(); fix(+b.dataset.w); } });
-  function fix(i) { fixAt = i; $("wFix").hidden = false; $("wText").value = words[i].text; $("wText").focus(); $("wText").select(); }
-  const setFix = () => { if (fixAt >= 0) words[fixAt].text = $("wText").value.trim(); $("wFix").hidden = true; const i = fixAt; fixAt = -1; drawWords(); $("wWords").querySelector(`[data-w="${i}"]`)?.focus(); };
+  function fix(i) { fixAt = i; $("wFix").hidden = false; $("wText").value = words[i].text; $("wLetRow").hidden = !words[i].swear; $("wLet").checked = words[i].let; $("wText").focus(); $("wText").select(); }
+  const setFix = () => { if (fixAt >= 0) { const w = words[fixAt]; w.text = $("wText").value.trim(); if (w.swear) for (const x of words) if (plain(x.heard) === plain(w.heard)) x.let = $("wLet").checked; } $("wFix").hidden = true; const i = fixAt; fixAt = -1; drawWords(); $("wWords").querySelector(`[data-w="${i}"]`)?.focus(); };
   $("wSet").addEventListener("click", setFix);
   $("wText").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); setFix(); } });
   $("wUms").addEventListener("click", () => { for (const w of words) if (w.um) w.cut = true; drawWords(); });
   $("wClear").addEventListener("click", () => { for (const w of words) { w.cut = false; } drawWords(); });
   $("wForm").addEventListener("submit", inside("wErr", async () => {
     if (fixAt >= 0) setFix();
-    await busyWhile($("wGo"), () => api(`/api/clips/${id(clip.id)}/words`, { words: words.map((w) => w.text), crossed: words.flatMap((w, i) => (w.cut ? [i] : [])), always: $("wAlways").checked }));
+    await busyWhile($("wGo"), () => api(`/api/clips/${id(clip.id)}/words`, { words: words.map((w) => w.text), crossed: words.flatMap((w, i) => (w.cut ? [i] : [])), always: $("wAlways").checked, no_bleep: [...new Set(words.filter((w) => w.let).map((w) => w.heard))] }));
     $("script").close(); toast("Changing the clip. It takes a moment."); load();
   }));
 
@@ -238,8 +241,8 @@
   }
   $("spaceBtn").addEventListener("click", guard(async () => { $("spErr").textContent = ""; drawSpace(await api("/api/wall/space")); $("space").showModal(); }));
   $("space").addEventListener("click", inside("spErr", async (e) => {
-    const what = e.target.dataset?.sp; if (!what) return;
-    if (!confirm(what === "tidy" ? "Clear the leftovers for good?" : "Delete this stream's video for good?")) return;
-    await busyWhile(e.target, async () => { if (what === "tidy") return drawSpace(await api("/api/wall/space", {})); await api(`/api/wall/streams/${id(what)}`, null, "DELETE"); drawSpace(await api("/api/wall/space")); }); load();
+    const b = e.target, what = b.dataset?.sp; if (!what) return;
+    if (!(await (what === "tidy" ? ask("Clear the leftovers?", "Clips you threw away and old versions go for good.", "Clear them") : ask("Delete this stream's video?", "It goes for good. Clips you made from it stay, but they can't be changed any more.", "Delete it")))) return;
+    await busyWhile(b, async () => { if (what === "tidy") return drawSpace(await api("/api/wall/space", {})); await api(`/api/wall/streams/${id(what)}`, null, "DELETE"); drawSpace(await api("/api/wall/space")); }); load();
   }));
 })();
