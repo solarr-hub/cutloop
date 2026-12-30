@@ -253,15 +253,14 @@ pub async fn retry(job_id: &str) -> Result<JobRecord, String> {
 /// on ends a moment later, at its next pause.
 pub fn cancel(job_id: &str) -> Result<(), String> {
     let job = db::get_job(job_id).ok_or("That job is gone.")?;
-    let work = running().get(job_id).cloned();
-    if is_redis_backend() && work.is_none() {
+    if is_redis_backend() && !running().contains_key(job_id) {
         return Err("This job is shared with your other computers, so it can't be stopped from here.".into());
     }
     if !db::cancel_job(job_id) {
         return Err("That's already finished.".into());
     }
     JobCtx::new(&job).emit("cancelled", None, "Stopped", json!({}));
-    // Looked up again: it may have started since, and then it's on the list before it's marked running.
+    // Looked up after that, because a job is on the list before it's marked as running.
     let work = running().get(job_id).cloned();
     match work {
         Some(w) => w.abort(),
