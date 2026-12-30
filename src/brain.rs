@@ -110,14 +110,17 @@ fn studio_ai(s: &Settings) -> Option<[String; 4]> {
 }
 
 fn studio_name([provider, base_url, _, _]: &[String; 4]) -> String {
+    // Without a sign-in, if somebody put one in the address.
+    let address = url_authority(base_url).and_then(|a| a.rsplit('@').next().map(String::from));
     match provider.trim().to_lowercase().as_str() {
         _ if router::is_antigravity(provider, base_url) => "Antigravity".into(),
-        "ollama" => "Ollama's cloud".into(),
+        // These two are also used for a program at any address, like another PC at home.
+        "ollama" if is_here(provider, base_url, "") => "Ollama's cloud".into(),
+        "openai" if address.as_deref() == Some("api.openai.com") => "OpenAI".into(),
         "anthropic" => "Claude".into(),
         "gemini" => "Google Gemini".into(),
         "openrouter" => "OpenRouter".into(),
-        "openai" => "OpenAI".into(),
-        p => url_authority(base_url).unwrap_or_else(|| p.to_string()),
+        p => address.unwrap_or_else(|| p.to_string()),
     }
 }
 
@@ -131,15 +134,14 @@ async fn come_home(s: &Settings) -> [String; 4] {
     ["ollama".into(), OLLAMA.into(), "ollama".into(), model]
 }
 
-/// Is the AI on this PC there and answering, with its model?
+/// Is the AI that "On this computer" means there and answering, with its model?
 async fn answers_here(s: &Settings) -> bool {
-    if !editor_is_here(s) {
-        return !crate::installer::ollama_models().await.is_empty();
-    }
-    let v = router::probe_endpoint(&s.editor_base_url, &s.editor_api_key).await;
-    let want = normalize_model(&s.editor_model);
+    let [provider, base_url, key, model] =
+        if editor_is_here(s) { [s.editor_provider.clone(), s.editor_base_url.clone(), s.editor_api_key.clone(), s.editor_model.clone()] } else { come_home(s).await };
+    let v = router::probe_endpoint(&base_url, &key).await;
+    let want = normalize_model(&model);
     // Only Ollama can be up without the model. The others are started with one.
-    v["ok"] == true && (!uses_ollama(&s.editor_provider) || v["models"].as_array().into_iter().flatten().any(|m| m.as_str().map(normalize_model).as_ref() == Some(&want)))
+    v["ok"] == true && (!uses_ollama(&provider) || v["models"].as_array().into_iter().flatten().any(|m| m.as_str().map(normalize_model).as_ref() == Some(&want)))
 }
 
 // ------------------------------------------------------------------ running the person's own program
@@ -550,7 +552,15 @@ mod tests {
         ] {
             assert!(!is_here(p, u, m), "{p} {u} {m}");
         }
-        assert_eq!(studio_name(&["vllm", "http://192.168.1.20:8000/v1", "", ""].map(String::from)), "192.168.1.20:8000");
+        for (p, u, name) in [
+            ("vllm", "http://192.168.1.20:8000/v1", "192.168.1.20:8000"),
+            ("ollama", "http://192.168.1.20:11434/v1", "192.168.1.20:11434"),
+            ("ollama", OLLAMA, "Ollama's cloud"),
+            ("openai", "https://api.openai.com/v1", "OpenAI"),
+            ("openai", "https://me:secret@ai.example/v1", "ai.example"),
+        ] {
+            assert_eq!(studio_name(&[p, u, "", ""].map(String::from)), name, "{p} {u}");
+        }
     }
 
     #[test]

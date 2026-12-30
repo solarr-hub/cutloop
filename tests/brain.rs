@@ -142,6 +142,12 @@ async fn pick_who_writes() {
     for b in s["brains"].as_array().unwrap() {
         assert_eq!(b["about"].as_str().unwrap().contains("what was said in your stream"), b["id"] != "local", "{b}");
     }
+    // What's said about this computer is about the AI that picking it would really use.
+    for (model, there) in [("not-pulled:1b", false), ("qwen3.5:4b", true)] {
+        env(&[("VISION_PROVIDER", "ollama"), ("VISION_BASE_URL", &at), ("VISION_MODEL", model)]);
+        assert_eq!(one(&state().await, "local")["installed"], there, "{model}");
+    }
+    env(&[("VISION_BASE_URL", "http://127.0.0.1:9/v1")]);
     // Picking this computer really moves the writing here.
     call(SAVE, json!({"brain": "local"})).await.unwrap();
     assert_eq!(state().await["brain"], "local");
