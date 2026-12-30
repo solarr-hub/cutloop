@@ -662,9 +662,16 @@
     $("vodMeta").textContent = `${v.channel_slug} · ${fmtTs(v.duration_sec)} · heatmap ${sig.has_heatmap ? "yes" : "no"} · transcript ${sig.transcript?.words ? `${sig.transcript.words} words` : "no"} · status ${v.status}`;
     const vid = $("vodVideo");
     const src = `/media/vod/${encodeURIComponent(v.id)}`;
-    if (v.status === "ready" && !vid.src.endsWith(src)) vid.src = src;
-    renderVodCurve(v);
+    if (!vid.src.endsWith(src)) {
+      // Never the picture of the stream that was open before.
+      if (v.status === "ready") vid.src = src;
+      else if (vid.src) { vid.removeAttribute("src"); vid.load(); }
+    }
     const cands = v.candidates || [];
+    vid.parentElement.parentElement.classList.toggle("hidden", !vid.getAttribute("src"));
+    $("vodCurve").classList.toggle("hidden", v.status === "failed");
+    $("btnVodRender").disabled = !cands.length;
+    renderVodCurve(v);
     const ticks = ticksFor(v.id, cands);
     $("vodCandidates").innerHTML = cands.length
       ? cands.map((c) => `<div class="item cand">

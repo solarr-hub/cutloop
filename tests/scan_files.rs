@@ -419,6 +419,45 @@ async fn automatic_clips_only_claim_what_is_lined_up() {
     assert_eq!((r["queued"].as_u64(), r["uploaded"].as_u64()), (Some(lined_up), Some(lined_up)), "{}", said(&r));
 }
 
+#[tokio::test]
+async fn trying_again_goes_on_with_the_same_stream() {
+    let Some((_one, _home)) = turn().await else { return };
+    let ch = "again";
+    vault::ensure_channel_vault(ch, ch, "General", "vod_clip", &[], "auto");
+    let payload = json!({"channel_slug": ch, "url": "https://example.com/v/4", "clip_count": 1, "min_sec": 10, "max_sec": 20});
+    let job = db::JobRecord { id: db::new_job_id(), kind: "vod_autopilot".into(), channel_slug: ch.into(), status: "running".into(), payload, ..Default::default() };
+    db::queue_job(&job).unwrap();
+    // What Retry does: the same job, with what it has written down by now.
+    let go = async || harvester::job_vod_autopilot(&JobCtx::new(&job), &db::get_job(&job.id).unwrap().payload).await;
+    let streams = || db::list_vods(Some(ch));
+
+    go().await.unwrap_err();
+    assert_eq!((streams().len(), streams()[0].status.as_str()), (1, "failed"));
+    let first = streams()[0].id.clone();
+
+    on_stage("info.json", &json!({"title": "Night two", "uploader": "x"}));
+    stream(&STAGE.join("video.mp4"), 60);
+    let r = go().await.unwrap();
+    assert_eq!((&r["vod"]["id"], streams().len()), (&json!(first), 1), "not a second copy of it");
+    assert!(r["summary"].as_str().unwrap().starts_with("Made 1 clip."), "{}", r["summary"]);
+
+    // It's scanned already, so nothing is asked for again. And no clips at all isn't a success.
+    std::fs::remove_file(STAGE.join("info.json")).unwrap();
+    std::fs::remove_file(&streams()[0].source_path).unwrap();
+    let e = go().await.unwrap_err();
+    assert!(e.starts_with("The clip couldn't be made: "), "{e}");
+    assert_eq!((streams().len(), streams()[0].status.as_str()), (1, "ready"));
+
+    // A creator's page: once it's known which stream is meant, a failed download doesn't forget it.
+    on_stage("dora.json", &json!({"entries": [{"url": "https://example.com/v/5", "title": "Night three", "duration": 60}]}));
+    on_stage("info.json", &json!({"title": "Night three", "uploader": "dora"}));
+    std::fs::remove_file(STAGE.join("video.mp4")).unwrap();
+    let vod = harvester::create_vod(ch, "https://www.twitch.tv/dora", "", "").unwrap();
+    scan(&vod).await.unwrap_err();
+    let v = db::get_vod(&vod.id).unwrap();
+    assert_eq!((v.status.as_str(), v.source_url.as_str(), v.title.as_str()), ("failed", "https://example.com/v/5", "Night three"));
+}
+
 /// Game mode: the AI waits, and the wait doesn't use up its time.
 #[tokio::test]
 async fn the_ai_waits_for_a_game_without_losing_time() {

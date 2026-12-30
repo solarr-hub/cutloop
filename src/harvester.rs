@@ -1074,7 +1074,7 @@ pub async fn scan_loudness(ctx: &JobCtx, src: &Path, dur: f64, tmp: &Path, from:
     Ok(parse_rms_levels(&std::fs::read_to_string(tmp.join("rms.txt")).unwrap_or_default()))
 }
 
-const NO_ENGINE: &str = "This needs the video engine. Install it above.";
+const NO_ENGINE: &str = "This needs the video engine. Install it on your clips page, then try again.";
 const ONLY_SOUND: &str = "That file only has sound. CutLoop needs a video.";
 const NOT_A_VIDEO: &str = "That file isn't a video, or it didn't finish copying. Try the original.";
 const CUT_SHORT: &str = "This recording was cut short. I fixed what was there.";
@@ -1210,6 +1210,9 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
         }
         let dir = vod_dir(&vod.channel_slug);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        // Which stream it is, before the long part. A creator's page may have a newer one by the time
+        // somebody tries again, and half a download only goes on with the same video.
+        let _ = db::upsert_vod(&vod);
         let dest = dir.join(format!("{}.mp4", vod.id));
         ytdlp_download_vod(ctx, &vod.source_url, &dest).await?;
         vod.source_path = dest.to_string_lossy().to_string();
@@ -1519,16 +1522,24 @@ pub async fn job_vod_autopilot(ctx: &JobCtx, payload: &Value) -> Result<Value, S
     let max_sec = payload["max_sec"].as_f64().unwrap_or(75.0).clamp(15.0, 300.0);
     let layout_mode = payload["layout_mode"].as_str().unwrap_or("auto").to_string();
 
-    // Step 1: Download & analyze VOD
+    // Step 1: get the stream and scan it. Trying again goes on with the one this job already had.
+    let earlier = payload["scanning"].as_str().and_then(db::get_vod);
     let vod_id = if !existing_vod_id.is_empty() {
         existing_vod_id
+    } else if let Some(v) = earlier.as_ref().filter(|v| v.status == "ready") {
+        v.id.clone()
     } else {
-        if source_url.is_empty() {
-            return Err("Paste a link to a stream or a creator's page first.".into());
-        }
-        ctx.progress(3.0, "Finding their newest stream...");
-        let resolved_url = resolve_latest_vod_url(&source_url).await?;
-        let vod = create_vod(&channel_slug, &resolved_url, "", "")?;
+        let vod = match earlier {
+            Some(v) => v,
+            None => {
+                if source_url.is_empty() {
+                    return Err("Paste a link to a stream or a creator's page first.".into());
+                }
+                ctx.progress(3.0, "Finding their newest stream...");
+                let resolved_url = resolve_latest_vod_url(&source_url).await?;
+                create_vod(&channel_slug, &resolved_url, "", "")?
+            }
+        };
         // So a restart halfway through marks this stream as failed instead of forgetting it.
         db::note_job_scanning(&ctx.id, &vod.id);
         let harvest_payload = json!({
@@ -1603,6 +1614,10 @@ pub async fn job_vod_autopilot(ctx: &JobCtx, payload: &Value) -> Result<Value, S
         rendered_clips.push(clip);
     }
 
+    if run.made == 0 {
+        let what = if total == 1 { "The clip couldn't be made" } else { "None of the clips could be made" };
+        return Err(format!("{what}: {}", run.broken.first().map_or("", String::as_str)));
+    }
     ctx.progress(100.0, "Finished");
     Ok(json!({
         "ok": true,
@@ -1632,7 +1647,6 @@ impl Outcome {
         let mut out = vec![format!("Made {} {}.", self.made, if self.made == 1 { "clip" } else { "clips" })];
         let not = self.made - self.lined_up;
         out.push(match (self.upload, self.lined_up) {
-            _ if self.made == 0 => String::new(),
             (false, _) if self.made == 1 => "It's ready to check.".into(),
             (false, _) => "They're ready to check.".into(),
             (true, 0) if self.made == 1 => "It isn't lined up to be posted.".into(),
@@ -1653,7 +1667,6 @@ impl Outcome {
         if let Some(e) = self.broken.first() {
             out.push(format!("{} couldn't be made: {e}", self.broken.len()));
         }
-        out.retain(|l| !l.is_empty());
         out.join(" ")
     }
 }
@@ -1670,7 +1683,7 @@ async fn line_up(ctx: &JobCtx, clip_id: &str) -> (u64, Vec<Value>) {
     }
     let (on, paused): (Vec<_>, Vec<_>) = db::list_social_accounts(Some(&clip.channel_slug)).into_iter().filter(|a| a.platform != "reminder").partition(|a| a.enabled);
     if on.is_empty() && paused.is_empty() {
-        return left_out("No account is connected yet. Connect YouTube or TikTok under Post & Schedule.");
+        return left_out("No account is connected yet. Connect one on your clips page.");
     }
     let mut skipped: Vec<Value> = paused.iter().map(|a| json!({"account": a.account_name, "why": "That account is paused."})).collect();
     if on.is_empty() {

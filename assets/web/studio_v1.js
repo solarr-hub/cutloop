@@ -1146,18 +1146,25 @@
       const [wf, clips] = await Promise.all([api("/api/workflows"), api("/api/clips")]);
       if ($("wfDefSelect")) {
         $("wfDefSelect").innerHTML = (wf.definitions || []).map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("");
+        $("wfDefSelect").parentElement.classList.toggle("hidden", (wf.definitions || []).length < 2);
       }
       if ($("wfClipSelect")) {
         $("wfClipSelect").innerHTML = (clips.clips || []).map((c) => `<option value="${esc(c.id)}">${esc(c.title)} (${esc(c.id)})</option>`).join("") || `<option value="">Import or run Demo clip first</option>`;
       }
+      const named = Object.fromEntries((clips.clips || []).map((c) => [c.id, c.title]));
+      const became = (r) => {
+        const n = (r.context?.publish_outcomes || []).filter((o) => o.scheduled_for).length;
+        if (r.context?.dry_run) return "Tried it. Nothing was posted.";
+        return n ? `Lined up ${n} ${n === 1 ? "post" : "posts"}.` : "Nothing was lined up.";
+      };
       $("wfRunsList").innerHTML = (wf.runs || [])
         .map((r) => `
           <div class="item">
             <div style="display:flex;justify-content:space-between;align-items:center;">
-              <strong>${esc(r.clip_id)} · ${esc(r.workflow_id)}</strong>
+              <strong>${esc(named[r.clip_id] || r.clip_id)}</strong>
               <span class="tag ${r.status === "done" ? "tag-green" : r.status === "failed" ? "tag-red" : "tag-sky"}">${esc(r.status)}</span>
             </div>
-            <div class="sub mono" style="margin-top:4px;">${(r.steps || []).map((s) => `${s.status === "done" ? "✓" : "✕"} ${s.step_kind}`).join(" → ")}</div>
+            ${r.status === "done" ? `<div class="sub" style="margin-top:4px;">${became(r)}</div>` : ""}
             ${r.last_error ? `<div class="sub" style="color:#fca5a5;">${esc(r.last_error)}</div>` : ""}
           </div>
         `)
@@ -1176,7 +1183,7 @@
     else if (r.queued) lines.push(`Lined up ${r.queued} ${r.queued === 1 ? "post" : "posts"}:`, ...would.map((o) => `• ${o.account}, ${at(o)}`));
     else lines.push(dryRun ? "Nothing was posted, and a real run wouldn't line anything up." : "Nothing was lined up.");
     if (skipped.length) lines.push("", "Left out:", ...skipped.map((s) => `• ${s.account}: ${s.why}`));
-    else if (!would.length) lines.push("No account is connected for this channel. Connect one on your clips page.");
+    else if (!would.length) lines.push("This channel has no account that's connected and switched on. You can do that on your clips page.");
     return lines.join("\n");
   }
 
@@ -2153,11 +2160,11 @@
       if (c.check_every_hours) pickSaved($("apCheckHours"), String(c.check_every_hours), `${c.check_every_hours} hours`);
       if (c.min_sec && c.max_sec) pickSaved($("apLengthPreset"), `${c.min_sec},${c.max_sec}`, `Keep what I have (${c.min_sec}–${c.max_sec} sec)`);
       if ($("apWatchUrls")) $("apWatchUrls").value = (c.watch_urls || []).join("\n");
-      const accs = d.connected_accounts || [];
+      const all = d.connected_accounts || [], accs = all.filter((a) => a.enabled);
       if ($("apUploadStatus")) {
         $("apUploadStatus").textContent = accs.length
           ? `✓ Auto-Upload Ready (${accs.map((a) => a.platform).join(", ")})`
-          : "No upload account connected yet";
+          : all.length ? "Every connected account is paused" : "No upload account connected yet";
         $("apUploadStatus").className = `tag ${accs.length ? "tag-green" : ""}`;
       }
       syncAutopilotStepCards();
