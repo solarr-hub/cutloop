@@ -457,7 +457,7 @@ async fn api_twitch(Json(b): Json<TwitchReq>) -> Response {
         return fail(StatusCode::BAD_REQUEST, "That doesn't look like a Twitch name. It's the part after twitch.tv/");
     }
     let mut prof = vault::load_channel_profile(&ch);
-    prof["twitch"] = json!(name);
+    let before = std::mem::replace(&mut prof["twitch"], json!(name));
     if let Err(e) = vault::save_channel_profile(&ch, &prof) {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
@@ -468,6 +468,15 @@ async fn api_twitch(Json(b): Json<TwitchReq>) -> Response {
             return fail(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
         return api_rescan(AxPath(b.vod_id)).await;
+    }
+    if name.is_none() && before.is_string() {
+        // The streams it was kept with would go on using it.
+        for mut v in db::list_vods(Some(&ch)).into_iter().filter(|v| v.signals["twitch"] == before) {
+            v.signals["twitch"] = Value::Null;
+            if let Err(e) = db::upsert_vod(&v) {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, e);
+            }
+        }
     }
     ok(json!({"ok": true, "twitch": name}))
 }

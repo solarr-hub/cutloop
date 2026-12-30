@@ -273,6 +273,14 @@ async fn scanning_again_twice_waits_in_line_once() {
     assert_eq!(scans_of(&vod.id), 2);
     assert_eq!(db::get_vod(&vod.id).unwrap().signals["twitch"], "anna");
 
+    // Forgetting the name takes it off the stream too. Somebody else's stays.
+    let mut other = harvester::create_vod("rescans", "", "other.mp4", "Other").unwrap();
+    other.signals["twitch"] = json!("ben");
+    db::upsert_vod(&other).unwrap();
+    let (st, _) = p.post("/api/wall/twitch", json!({"channel": "rescans", "name": "", "vod_id": ""})).await;
+    let kept = |id: &str| db::get_vod(id).unwrap().signals["twitch"].clone();
+    assert_eq!((st, kept(&vod.id), kept(&other.id)), (StatusCode::OK, Value::Null, json!("ben")));
+
     std::fs::remove_file(&vod.source_path).unwrap();
     for j in db::unfinished_jobs() {
         db::cancel_job(&j.id);
@@ -485,6 +493,12 @@ async fn renaming_a_clip_renames_its_post() {
     db::save_package("OLD NAME", &post("OLD NAME", "My own words")).unwrap();
     let (st, _) = p.post("/api/wall/words", json!({"clip_id": "OLD NAME", "title": "New name", "opener": ""})).await;
     assert_eq!((st, db::get_package("OLD NAME").unwrap()), (StatusCode::OK, post("New name", "My own words")));
+    // One that's being written was given the old title, and would be saved with it.
+    job("WRITING", "publish_package", "posts", "running", json!({"clip_id": "OLD NAME"}));
+    let (st, r) = p.post("/api/wall/words", json!({"clip_id": "OLD NAME", "title": "Newer", "opener": ""})).await;
+    assert!(st == StatusCode::CONFLICT && r["error"].as_str().unwrap().contains("being written"), "{r}");
+    assert_eq!(db::get_clip("OLD NAME").unwrap().title, "New name");
+    db::cancel_job("WRITING");
     // A package that isn't what it should be doesn't stop the new name.
     db::save_package("OLD NAME", &json!({"platforms": "none"})).unwrap();
     assert_eq!(p.post("/api/wall/words", json!({"clip_id": "OLD NAME", "title": "Newer", "opener": ""})).await.0, StatusCode::OK);

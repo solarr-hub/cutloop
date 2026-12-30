@@ -414,6 +414,10 @@ async fn api_words(Json(b): Json<WordsReq>) -> Response {
         return fail("The stream's video file was deleted, so the words on screen can't be changed.");
     }
     if title != clip.title {
+        // It was given the old title when it started, and would save the post with that.
+        if db::unfinished_jobs().iter().any(|j| j.kind == "publish_package" && j.clip_id == clip.id) {
+            return wall::fail(StatusCode::CONFLICT, "This clip's post is being written right now. Try again when that's done.");
+        }
         let old = std::mem::replace(&mut clip.title, title.into());
         if let Err(e) = db::upsert_clip(&clip) {
             return fail(e);
