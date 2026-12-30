@@ -243,7 +243,7 @@
           const pct = j.status === "done" ? 100 : clamp(j.progress_pct || 0, 0, 100);
           const retry = ["failed", "interrupted", "cancelled"].includes(j.status) ? `<button class="btn btn-sm" data-retry="${esc(j.id)}" type="button">↻ Retry</button>` : "";
           return `<div class="item">
-            <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;"><strong>${esc(j.kind)} · ${esc(j.channel_slug || "")}${j.clip_id ? ` · <span class="mono">${esc(j.clip_id)}</span>` : ""}</strong><span style="display:flex;gap:6px;align-items:center;">${retry}<span class="tag ${cls}">${esc(j.status)}</span></span></div>
+            <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;"><strong>${esc(j.kind)} · ${esc(j.channel_slug || "")}${j.clip_id ? ` · <span class="mono">${esc(j.clip_id)}</span>` : ""}</strong><span style="display:flex;gap:6px;align-items:center;">${retry}<span class="tag ${cls}">${j.status === "cancelled" ? "stopped" : esc(j.status)}</span></span></div>
             ${j.status === "running" || j.status === "queued" ? `<div class="jbar" style="margin-top:6px;"><span style="width:${pct}%"></span></div>` : ""}
             <div class="sub">${esc(j.error || j.progress_text || "")}</div></div>`;
         }).join("")
