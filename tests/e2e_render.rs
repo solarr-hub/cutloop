@@ -7,12 +7,50 @@ mod common;
 use common::*;
 use cutloop::captions::{Transcript, Word, transcript_cache_path};
 use cutloop::jobs::JobCtx;
-use cutloop::{db, harvester, learning, publisher, vault};
+use cutloop::renderer::render_plan;
+use cutloop::{db, harvester, learning, probes, publisher, vault};
 use serde_json::json;
 use std::path::Path;
 
+const E2E_ENV: &str = "STT_PROVIDER=openai\nSTT_BASE_URL=http://127.0.0.1:9/v1\nVIDEO_ENCODER=libx264\nMAX_CONCURRENT_WORKERS=2";
+
 fn word(s: f64, e: f64, t: &str) -> Word {
     Word { start: s, end: e, text: t.into() }
+}
+
+/// Upright phone video used to stop FFmpeg in one of the shapes.
+#[tokio::test]
+async fn every_shape_renders_every_kind_of_picture() {
+    if !ffmpeg_available() {
+        eprintln!("SKIPPED: ffmpeg/ffprobe not on PATH");
+        return;
+    }
+    let root = setup("e2e", E2E_ENV);
+    let dir = root.join("shapes");
+    std::fs::create_dir_all(&dir).unwrap();
+    for size in ["590x1280", "1280x720", "720x720"] {
+        let src = dir.join(format!("{size}.mp4"));
+        ffmpeg(&["-f", "lavfi", "-i", &format!("testsrc2=s={size}:r=30:d=1"), "-f", "lavfi", "-i", "sine=d=1", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", src.to_str().unwrap()]);
+        for mode in ["full_action", "full_facecam", "fit", "split_facecam"] {
+            let plan = json!({"pipeline": "vod_clip", "source_path": src.to_string_lossy(), "composition": {"mode": mode, "focus_x": 1.0}, "captions": {"enabled": false, "censor": false}, "cuts": [{"start": 0.0, "end": 1.0, "speed": 1.0}]});
+            let out = dir.join(format!("{size}-{mode}.mp4"));
+            render_plan(&plan, &out, &JobCtx::detached()).await.unwrap_or_else(|e| panic!("{size} {mode}: {e}"));
+            assert_eq!(probes::picture_size(&out), Some((1080.0, 1920.0)), "{size} {mode}");
+        }
+    }
+    // The face is found on the wide picture, and that's where the slice is taken.
+    let src = dir.join("edges.mp4");
+    ffmpeg(&["-f", "lavfi", "-i", "color=c=red:s=1280x720:r=30:d=1,drawbox=x=0:w=300:h=720:color=lime:t=fill,drawbox=x=980:w=300:h=720:color=blue:t=fill", "-c:v", "libx264", "-preset", "ultrafast", src.to_str().unwrap()]);
+    for (focus, strongest) in [(0.0, 1), (0.5, 0), (1.0, 2)] {
+        let plan = json!({"pipeline": "vod_clip", "source_path": src.to_string_lossy(), "composition": {"mode": "full_facecam", "focus_x": focus}, "captions": {"enabled": false, "censor": false}, "cuts": [{"start": 0.0, "end": 1.0, "speed": 1.0}]});
+        let (out, dot) = (dir.join("edge.mp4"), dir.join("edge.rgb"));
+        render_plan(&plan, &out, &JobCtx::detached()).await.unwrap();
+        // The outer third on the side it was aimed at.
+        let x = if focus < 0.5 { "0" } else if focus > 0.5 { "iw-ow" } else { "(iw-ow)/2" };
+        ffmpeg(&["-i", out.to_str().unwrap(), "-frames:v", "1", "-vf", &format!("crop=iw/3:ih:{x}:0,scale=1:1"), "-f", "rawvideo", "-pix_fmt", "rgb24", dot.to_str().unwrap()]);
+        let px = std::fs::read(&dot).unwrap();
+        assert_eq!((0..3).max_by_key(|i| px[*i]), Some(strongest), "aimed at {focus}: {px:?}");
+    }
 }
 
 #[tokio::test]
@@ -22,7 +60,7 @@ async fn full_learning_pipeline_with_real_ffmpeg() {
         return;
     }
     // STT "configured" (a closed port) so the injected transcript cache drives captions + bleeps.
-    let root = setup("e2e", "STT_PROVIDER=openai\nSTT_BASE_URL=http://127.0.0.1:9/v1\nVIDEO_ENCODER=libx264\nMAX_CONCURRENT_WORKERS=2");
+    let root = setup("e2e", E2E_ENV);
     let ctx = JobCtx::detached();
 
     // --- Media fixtures -------------------------------------------------

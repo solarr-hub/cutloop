@@ -18,9 +18,13 @@ use std::process::Stdio;
 use std::sync::LazyLock;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
+/// The ceiling keeps a grainy, fast clip from coming out hundreds of megabytes big. Most never reach it.
+const X264: [&str; 10] = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-maxrate", "20M", "-bufsize", "40M"];
+const NVENC: [&str; 12] = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "21", "-rc:v", "vbr", "-maxrate", "20M", "-bufsize", "40M"];
+
 static BEST_ENCODER: LazyLock<Vec<String>> = LazyLock::new(|| {
     let pref = load_settings().video_encoder.to_lowercase();
-    let x264 = || vec!["-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), "20".into()];
+    let x264 = || X264.map(String::from).to_vec();
     if pref == "libx264" {
         return x264();
     }
@@ -40,7 +44,7 @@ static BEST_ENCODER: LazyLock<Vec<String>> = LazyLock::new(|| {
             .map(|s| s.success())
             .unwrap_or(false);
         if ok {
-            return vec!["-c:v".into(), "h264_nvenc".into(), "-preset".into(), "p4".into(), "-cq".into(), "21".into(), "-rc:v".into(), "vbr".into()];
+            return NVENC.map(String::from).to_vec();
         }
     }
     if (pref == "auto" || pref == "h264_videotoolbox") && cfg!(target_os = "macos") && enc_list.contains("h264_videotoolbox") {
@@ -394,13 +398,20 @@ fn layout_filter(i: usize, cut: &Value, comp: &Value) -> Vec<String> {
             format!("[ff{i}]scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos[fg{i}]"),
             format!("[bg{i}][fg{i}]overlay=(W-w)/2:(H-h)/2,fps=60,setsar=1[{dst}]"),
         ]
-    } else if mode == "full_facecam" {
-        let fx = cut["focus_x"].as_f64().or_else(|| comp["focus_x"].as_f64()).unwrap_or(0.5).clamp(0.0, 1.0);
-        vec![format!("[{src}]scale=-2:1920:flags=lanczos,crop=1080:1920:max(0\\,min(iw-1080\\,(iw-1080)*{fx:.3})):0,fps=60,setsar=1[{dst}]")]
     } else {
-        vec![format!("[{src}]scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,fps=60,setsar=1[{dst}]")]
+        // Cut the tall slice out first: enlarging a whole wide picture to throw two thirds away is wasted work.
+        let fx = if mode == "full_facecam" { cut["focus_x"].as_f64().or_else(|| comp["focus_x"].as_f64()).unwrap_or(0.5).clamp(0.0, 1.0) } else { 0.5 };
+        vec![format!("[{src}]crop=min(iw\\,ih*9/16):min(ih\\,iw*16/9):(iw-ow)*{fx:.3}:(ih-oh)/2,scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,fps=60,setsar=1[{dst}]")]
     }
 }
+
+/// Sound that's missing from a recording becomes silence. Otherwise everything after the gap plays
+/// too early, against the picture and against the bleeps.
+const NO_GAPS: &str = "aresample=async=1:first_pts=0";
+
+/// After joining cuts, loudnorm in newer FFmpeg stamps its sound with the wrong times, and every bleep
+/// landed somewhere else. Its sound has no holes, so the clock is simply counted again.
+const RECLOCK: &str = "aresample=48000,asetpts=N/SR/TB";
 
 /// Pure FFmpeg argument builder for the `vod_clip` pipeline (unit-tested without media).
 pub fn build_vod_args(plan: &Value, src: &str, has_audio: bool, cuts: &[CutSpec], post: &AudioPost, output: &OutputSpec<'_>) -> Vec<String> {
@@ -417,7 +428,7 @@ pub fn build_vod_args(plan: &Value, src: &str, has_audio: bool, cuts: &[CutSpec]
         let m = c.pieces.len().max(1);
         let spd = c.speed;
         if m > 1 && has_audio {
-            fc.push(format!("[{i}:a]asplit={m}{}", (0..m).map(|j| format!("[as{i}_{j}]")).collect::<String>()));
+            fc.push(format!("[{i}:a]{NO_GAPS},asplit={m}{}", (0..m).map(|j| format!("[as{i}_{j}]")).collect::<String>()));
         }
         // The picture goes through once: drop what was cut out and close the gaps. A chain of its own for
         // every piece would keep whole seconds of full-size frames waiting in memory (2.5 GB became 0.8).
@@ -432,10 +443,10 @@ pub fn build_vod_args(plan: &Value, src: &str, has_audio: bool, cuts: &[CutSpec]
         v_segs.push(format!("[vseg{i}]"));
         for (j, (ps, pe)) in c.pieces.iter().enumerate() {
             if has_audio {
-                let ain = if m > 1 { format!("as{i}_{j}") } else { format!("{i}:a") };
+                let ain = if m > 1 { format!("[as{i}_{j}]") } else { format!("[{i}:a]{NO_GAPS},") };
                 // A hair of fade on every join, or each cut clicks.
                 let soft = if m > 1 && pe - ps > 0.05 { format!("afade=t=in:d=0.008,afade=t=out:st={:.3}:d=0.008,", pe - ps - 0.008) } else { String::new() };
-                fc.push(format!("[{ain}]atrim=start={ps:.3}:end={pe:.3},asetpts=PTS-STARTPTS,{soft}atempo={spd:.3}[aseg{i}_{j}]"));
+                fc.push(format!("{ain}atrim=start={ps:.3}:end={pe:.3},asetpts=PTS-STARTPTS,{soft}atempo={spd:.3}[aseg{i}_{j}]"));
                 a_segs.push(format!("[aseg{i}_{j}]"));
             }
             total += (pe - ps) / spd;
@@ -452,7 +463,7 @@ pub fn build_vod_args(plan: &Value, src: &str, has_audio: bool, cuts: &[CutSpec]
     }
     if has_audio {
         fc.push(format!(
-            "{}concat=n={}:v=0:a=1,loudnorm=I={:.1}:TP={:.1}:LRA=11,aresample=48000[adialog]",
+            "{}concat=n={}:v=0:a=1,loudnorm=I={:.1}:TP={:.1}:LRA=11,{RECLOCK}[adialog]",
             a_segs.join(""),
             a_segs.len(),
             post.target_lufs,
@@ -768,22 +779,31 @@ async fn correct_loudness(out_mp4: &Path, target: f64, true_peak: f64, ctx: &Job
 
 /// Transcribe `media`, remap onto the output timeline, write `<out>.ass` and compute censor intervals.
 async fn prepare_captions(plan: &Value, media: &Path, segments: &[Segment], out_mp4: &Path, ctx: &JobCtx) -> (Option<PathBuf>, Vec<(f64, f64)>, Vec<Word>, Value) {
-    let style = CaptionStyle::from_value(&plan["captions"]);
+    let mut style = CaptionStyle::from_value(&plan["captions"]);
     let wants = plan["captions"]["enabled"].as_bool().unwrap_or(false);
-    let censor_only = style.censor;
-    if !wants && !censor_only {
-        return (None, Vec::new(), Vec::new(), json!({"enabled": false}));
+    // `bleep_wanted` next to `skipped` or `error` means swearing may still be heard in this clip.
+    let bleep = style.censor;
+    if !wants && !bleep {
+        return (None, Vec::new(), Vec::new(), json!({"enabled": false, "bleep_wanted": false}));
     }
+    let missing = match (wants, bleep) {
+        (true, true) => "it has no captions and swearing isn't bleeped",
+        (true, false) => "it has no captions",
+        _ => "swearing isn't bleeped",
+    };
     if !captions::stt_configured() {
-        return (None, Vec::new(), Vec::new(), json!({"enabled": wants, "skipped": "No speech-to-text backend configured (set STT_BASE_URL or WHISPER_CPP_MODEL)"}));
+        return (None, Vec::new(), Vec::new(), json!({"enabled": wants, "bleep_wanted": bleep, "skipped": format!("There was no listener when this clip was made, so {missing}.")}));
     }
     ctx.step("Transcribing speech (word-level timestamps)...");
     let from = segments.iter().map(|s| s.src_start).fold(f64::MAX, f64::min);
     let to = segments.iter().map(|s| s.src_end).fold(0.0, f64::max);
     match captions::transcribe_part(media, from.min(to), to).await {
         Ok(t) => {
-            let words = captions::map_words_to_timeline(&crate::script::Edits::of(plan).respell(&t.words), segments);
-            let intervals = captions::censor_intervals(&words, &style);
+            let edits = crate::script::Edits::of(plan);
+            style.language = captions::language_code(&t.language).unwrap_or_default().into();
+            edits.allow(&mut style);
+            let words = captions::map_words_to_timeline(&captions::without_tails(edits.respell(&t.words)), segments);
+            let intervals = edits.bleeps(&t.words, segments, &style);
             let mut ass_path = None;
             if wants && !words.is_empty() {
                 let p = out_mp4.with_extension("ass");
@@ -793,7 +813,9 @@ async fn prepare_captions(plan: &Value, media: &Path, segments: &[Segment], out_
             }
             let info = json!({
                 "enabled": wants,
+                "bleep_wanted": bleep,
                 "engine": t.engine,
+                "language": t.language,
                 "words": words.len(),
                 "style": style.mode,
                 "censored": intervals.len(),
@@ -803,18 +825,18 @@ async fn prepare_captions(plan: &Value, media: &Path, segments: &[Segment], out_
         }
         Err(e) => {
             tracing::warn!(error = %e, "captions skipped");
-            (None, Vec::new(), Vec::new(), json!({"enabled": wants, "error": e}))
+            (None, Vec::new(), Vec::new(), json!({"enabled": wants, "bleep_wanted": bleep, "error": format!("The listener didn't work for this clip, so {missing}."), "detail": e}))
         }
     }
 }
 
 /// Put the opening words on screen, over the captions if there are any.
-fn add_opener(plan: &Value, ass: Option<PathBuf>, out_mp4: &Path) -> Option<PathBuf> {
+fn add_opener(plan: &Value, language: String, ass: Option<PathBuf>, out_mp4: &Path) -> Option<PathBuf> {
     let text = plan["opener"]["text"].as_str().map(str::trim).unwrap_or("");
     if text.is_empty() {
         return ass;
     }
-    let style = CaptionStyle::from_value(&plan["captions"]);
+    let style = CaptionStyle { language, ..CaptionStyle::from_value(&plan["captions"]) };
     let base = ass.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| crate::looks::with_own_font(captions::build_ass(&[], &style), &style.font));
     let path = ass.clone().unwrap_or_else(|| out_mp4.with_extension("ass"));
     match std::fs::write(&path, captions::with_opener(&base, text, num(&plan["opener"]["sec"], crate::titles::OPENER_SEC).clamp(0.5, 10.0), &style)) {
@@ -910,8 +932,14 @@ async fn render_vod_clip(plan: &Value, out_mp4: &Path, ctx: &JobCtx) -> Result<R
     // The voice follows its moment when the clip was cut differently.
     let voice_at = voice_from_plan(plan).map(|_| crate::learning::voice_start(plan, &segments)).transpose()?;
 
-    let (ass, censor, words, cap_info) = prepare_captions(plan, &src, &segments, out_mp4, ctx).await;
-    let ass = add_opener(plan, ass, out_mp4);
+    let (ass, censor, words, cap_info) = if has_audio {
+        prepare_captions(plan, &src, &segments, out_mp4, ctx).await
+    } else {
+        // Nobody can swear in a video without sound, so nothing is missing.
+        (None, Vec::new(), Vec::new(), json!({"enabled": plan["captions"]["enabled"].as_bool().unwrap_or(false), "bleep_wanted": false, "words": 0}))
+    };
+    let language = cap_info["language"].as_str().and_then(captions::language_code).map(String::from).or_else(|| captions::language_of(&src));
+    let ass = add_opener(plan, language.unwrap_or_default(), ass, out_mp4);
     let extras = crate::extras::Extras::of(&plan["extras"]);
     let ass = if extras.name.is_empty() { ass } else { add_name(plan, &extras.name, total, ass, out_mp4) };
     let zooms = if extras.zoom && has_audio { crate::extras::big_moments(&src, &segments).await } else { Vec::new() };
@@ -935,8 +963,7 @@ async fn render_vod_clip(plan: &Value, out_mp4: &Path, ctx: &JobCtx) -> Result<R
         if encoder_name() != "libx264" {
             tracing::warn!(encoder = %encoder_name(), error = %first_err, "hardware encoder failed (session limit or legacy GPU) — falling back cleanly to libx264");
             ctx.step("Hardware encoder failed — falling back to CPU libx264...");
-            let x264: Vec<String> = vec!["-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), "20".into()];
-            let fb_args = build_vod_args(plan, &src.to_string_lossy(), has_audio, &cuts, &post, &OutputSpec { ass_file: ass_name.as_deref(), zooms: &zooms, encoder: &x264, out: &out_mp4.to_string_lossy() });
+            let fb_args = build_vod_args(plan, &src.to_string_lossy(), has_audio, &cuts, &post, &OutputSpec { ass_file: ass_name.as_deref(), zooms: &zooms, encoder: &X264.map(String::from), out: &out_mp4.to_string_lossy() });
             run_ffmpeg(&fb_args, cwd.as_deref(), total, ctx, 15.0, 85.0, "Rendering (CPU fallback)").await?;
         } else {
             return Err(first_err);
@@ -986,7 +1013,7 @@ pub fn build_faceless_args(plan: &Value, beats: &[(f64, Option<String>, String)]
         Some(vo) => {
             args.extend(["-i".into(), vo.to_string()]);
             fc.push(format!(
-                "[{in_idx}:a]aresample=48000,apad,atrim=0:{total:.3},loudnorm=I={:.1}:TP={:.1}:LRA=11,aresample=48000[adialog]",
+                "[{in_idx}:a]aresample=48000,apad,atrim=0:{total:.3},loudnorm=I={:.1}:TP={:.1}:LRA=11,{RECLOCK}[adialog]",
                 post.target_lufs, post.true_peak
             ));
             in_idx += 1;
@@ -1034,7 +1061,7 @@ async fn render_faceless(plan: &Value, out_mp4: &Path, ctx: &JobCtx) -> Result<R
     let segments = vec![Segment { src_start: 0.0, src_end: total, speed: 1.0 }];
     let (ass, censor, words, cap_info) = match &vo {
         Some((p, _)) => prepare_captions(plan, p, &segments, out_mp4, ctx).await,
-        None => (None, Vec::new(), Vec::new(), json!({"enabled": false, "skipped": "No voiceover audio"})),
+        None => (None, Vec::new(), Vec::new(), json!({"enabled": false, "bleep_wanted": false, "skipped": "No voiceover audio"})),
     };
     let censored = censor.len();
     let post = post_from_plan(plan, censor, sfx_from_plan(plan, &[0.0]));
@@ -1088,7 +1115,7 @@ mod tests {
         assert!(joined.contains("-ss 200.000 -t 5.000 -i /src.mp4"));
         let fc = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
         assert!(fc.contains("[0:v]select='gte(t,0.000)*lt(t,4.000)+gte(t,5.000)*lt(t,10.000)',setpts='(T-0.000*gte(T,0.000)-1.000*gte(T,5.000))/1.000/TB'[vr0]"), "{fc}");
-        assert!(fc.contains("[0:a]asplit=2"));
+        assert!(fc.contains("[0:a]aresample=async=1:first_pts=0,asplit=2[as0_0][as0_1];") && fc.contains("[1:a]aresample=async=1:first_pts=0,atrim="));
         assert!(fc.contains("[vseg0][vseg1]concat=n=2:v=1:a=0[vcat]"));
         assert!(fc.contains("[aseg0_0][aseg0_1][aseg1_0]concat=n=3:v=0:a=1"));
         assert!(fc.contains("[vcat]ass=cap.ass,format=yuv420p[vout]"));
@@ -1096,6 +1123,19 @@ mod tests {
         assert!(fc.contains("loudnorm=I=-14.0:TP=-1.5"));
         assert!(fc.ends_with("[aout]"));
         assert!(args.last().unwrap() == "/out.mp4");
+    }
+
+    #[test]
+    fn nothing_is_enlarged_only_to_be_thrown_away() {
+        let of = |mode: &str| layout_filter(0, &json!({}), &json!({"mode": mode, "focus_x": 0.8})).join(";");
+        for (mode, at) in [("full_action", "0.500"), ("full_facecam", "0.800")] {
+            let f = of(mode);
+            assert!(f.contains(&format!("(iw-ow)*{at}")), "{f}");
+            assert!(f.find("crop=min(iw").unwrap() < f.find("scale=1080:1920").unwrap(), "{f}");
+        }
+        for enc in [X264.as_slice(), NVENC.as_slice()] {
+            assert!(enc.join(" ").contains("-maxrate 20M -bufsize 40M"));
+        }
     }
 
     #[test]
