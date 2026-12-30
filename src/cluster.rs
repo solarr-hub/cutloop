@@ -4,6 +4,7 @@
 use crate::config::{backups_dir, exports_dir, load_settings, vault_dir};
 use crate::db;
 use crate::learning::dataset_summary;
+use crate::util::safe_join;
 use crate::vault::slugify;
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -76,42 +77,58 @@ pub fn export_channel_brain(channel_slug: &str) -> Result<PathBuf, String> {
     Ok(zip_path)
 }
 
+/// Far more than a real channel brain, which is notes and rules. A small zip can unpack to anything.
+const BRAIN_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const BRAIN_MAX_FILES: usize = 5_000;
+
+/// The zip may come from anyone, so nothing in it may land outside the vault. It's all read and
+/// checked before the first file is written.
 pub fn import_channel_brain(zip_bytes: &[u8], target_slug: &str) -> Result<Value, String> {
     let slug = slugify(target_slug);
     if slug.is_empty() {
         return Err("Target channel slug required".into());
     }
     let ch_dir = vault_dir().join("channels").join(&slug);
-    fs::create_dir_all(&ch_dir).map_err(|e| e.to_string())?;
 
     let cursor = std::io::Cursor::new(zip_bytes);
     let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("Invalid zip archive: {e}"))?;
-    let mut imported_files = 0usize;
+    let too_big = || "That file is too big to be a channel brain, so nothing was imported.".to_string();
+    if archive.len() > BRAIN_MAX_FILES {
+        return Err(too_big());
+    }
+    let mut files = Vec::new();
+    let (mut left, mut refused) = (BRAIN_MAX_BYTES, 0usize);
     for i in 0..archive.len() {
-        let mut f = archive.by_index(i).map_err(|e| e.to_string())?;
+        let f = archive.by_index(i).map_err(|e| e.to_string())?;
         if f.is_dir() {
             continue;
         }
         let name = f.name().replace('\\', "/");
-        if name.contains("..") || name.starts_with('/') {
-            continue;
-        }
         let dest = if let Some(rest) = name.strip_prefix("channel/") {
-            ch_dir.join(rest)
+            safe_join(&ch_dir, rest)
         } else if let Some(rest) = name.strip_prefix("skills/") {
-            vault_dir().join("skills").join(rest)
+            safe_join(&vault_dir().join("skills"), rest)
         } else {
             continue;
         };
+        let Ok(dest) = dest else {
+            refused += 1;
+            continue;
+        };
+        // The size written in the zip can be a lie, so count what really comes out.
+        let mut buf = Vec::new();
+        f.take(left + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        left = left.checked_sub(buf.len() as u64).ok_or_else(too_big)?;
+        files.push((dest, buf));
+    }
+    fs::create_dir_all(&ch_dir).map_err(|e| e.to_string())?;
+    for (dest, buf) in &files {
         if let Some(p) = dest.parent() {
             let _ = fs::create_dir_all(p);
         }
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-        fs::write(&dest, buf).map_err(|e| e.to_string())?;
-        imported_files += 1;
+        fs::write(dest, buf).map_err(|e| e.to_string())?;
     }
-    Ok(json!({"ok": true, "channel_slug": slug, "imported_files": imported_files}))
+    Ok(json!({"ok": true, "channel_slug": slug, "imported_files": files.len(), "refused_files": refused}))
 }
 
 // ---------------------------------------------------------------------------

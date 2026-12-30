@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudioPack {
@@ -101,13 +100,13 @@ pub fn curated_packs() -> Vec<StudioPack> {
             description: "Turns any script or idea into viral animated stick-figure videos for YouTube Shorts & TikTok — zero After Effects or paid AI video APIs required.".into(),
             icon: "🏃".into(),
             category: "Animated Stories".into(),
-            badge: "9.5k ★ · MIT".into(),
+            badge: "MIT".into(),
             builtin: false,
             repo_url: "https://github.com/kaomei/stickman-video-director".into(),
             license: "MIT".into(),
             author: "kaomei".into(),
             runtime: "remotion".into(),
-            requires: vec!["git".into(), "node".into()],
+            requires: vec!["git".into()],
             example_prompt: "Why your brain remembers embarrassing moments from 10 years ago at 3 AM".into(),
             default_pipeline: "faceless_explainer".into(),
             default_layout: "full_action".into(),
@@ -120,13 +119,13 @@ pub fn curated_packs() -> Vec<StudioPack> {
             description: "Renders charming 3D story Shorts right on your computer using Three.js inside Remotion — painted towns, depth-of-field, ink outlines, and synced sound.".into(),
             icon: "🌍".into(),
             category: "3D Animation".into(),
-            badge: "5.9k ★ · MIT".into(),
+            badge: "MIT".into(),
             builtin: false,
             repo_url: "https://github.com/mromidev/claude-animated-shorts".into(),
             license: "MIT".into(),
             author: "mromidev".into(),
             runtime: "remotion".into(),
-            requires: vec!["git".into(), "node".into()],
+            requires: vec!["git".into()],
             example_prompt: "The true story of the bridge that collapsed because soldiers marched in step".into(),
             default_pipeline: "faceless_explainer".into(),
             default_layout: "full_action".into(),
@@ -145,7 +144,7 @@ pub fn curated_packs() -> Vec<StudioPack> {
             license: "MIT".into(),
             author: "iamal38".into(),
             runtime: "remotion".into(),
-            requires: vec!["git".into(), "node".into()],
+            requires: vec!["git".into()],
             example_prompt: "What if Earth had no gravity for 24 hours?".into(),
             default_pipeline: "faceless_explainer".into(),
             default_layout: "full_action".into(),
@@ -158,13 +157,13 @@ pub fn curated_packs() -> Vec<StudioPack> {
             description: "Choose between pure-code kinetic graphics, Vox-style traveling paper collage documentaries, or recurring character Shorts with word-exact captions.".into(),
             icon: "📰".into(),
             category: "Explainers".into(),
-            badge: "420 ★ · MIT".into(),
+            badge: "MIT".into(),
             builtin: false,
             repo_url: "https://github.com/hassancs91/claude-faceless-shorts-creator".into(),
             license: "MIT".into(),
             author: "hassancs91".into(),
             runtime: "remotion".into(),
-            requires: vec!["git".into(), "node".into()],
+            requires: vec!["git".into()],
             example_prompt: "Vox-style explainer: How coffee secretly built modern cities".into(),
             default_pipeline: "faceless_explainer".into(),
             default_layout: "full_action".into(),
@@ -183,7 +182,7 @@ pub fn curated_packs() -> Vec<StudioPack> {
             license: "MIT".into(),
             author: "playlikemen".into(),
             runtime: "remotion".into(),
-            requires: vec!["git".into(), "node".into()],
+            requires: vec!["git".into()],
             example_prompt: "In this town, the last kid picked sinks into the ground forever".into(),
             default_pipeline: "faceless_explainer".into(),
             default_layout: "full_action".into(),
@@ -196,7 +195,7 @@ pub fn curated_packs() -> Vec<StudioPack> {
             description: "Drives Blender with Python scripts for realistic 3D simulations, FPV shots, and physical demos (floating oceans, dominoes, space physics).".into(),
             icon: "🧊".into(),
             category: "3D Animation".into(),
-            badge: "240 ★ · MIT".into(),
+            badge: "MIT".into(),
             builtin: false,
             repo_url: "https://github.com/mromidev/claude-blender-skills".into(),
             license: "MIT".into(),
@@ -386,8 +385,6 @@ pub fn list_packs_with_status() -> Value {
             } else {
                 None
             };
-            let has_package_json = installed && !p.builtin && dir.join("package.json").is_file();
-            let has_node_modules = installed && !p.builtin && dir.join("node_modules").is_dir();
             json!({
                 "id": p.id,
                 "name": p.name,
@@ -411,7 +408,6 @@ pub fn list_packs_with_status() -> Value {
                 "missing_tools": missing_tools,
                 "install_path": if installed && !p.builtin { dir.to_string_lossy().to_string() } else { String::new() },
                 "skill_file": skill_file,
-                "deps_installed": !has_package_json || has_node_modules,
             })
         })
         .collect();
@@ -432,7 +428,7 @@ pub async fn job_pack_install(ctx: &JobCtx, payload: &Value) -> Result<Value, St
     let dest = pack_dir(&pack.id);
     if dest.join(".git").exists() {
         ctx.progress(25.0, &format!("Updating {} from GitHub...", pack.name));
-        let out = Command::new("git")
+        let out = crate::util::tokio_cmd("git")
             .args(["-C", &dest.to_string_lossy(), "pull", "--ff-only"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -448,7 +444,7 @@ pub async fn job_pack_install(ctx: &JobCtx, payload: &Value) -> Result<Value, St
             let _ = std::fs::remove_dir_all(&dest);
         }
         ctx.progress(15.0, &format!("Downloading {} from GitHub...", pack.name));
-        let out = Command::new("git")
+        let out = crate::util::tokio_cmd("git")
             .args(["clone", "--depth", "1", "--single-branch", &clean_url, &dest.to_string_lossy()])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -460,40 +456,15 @@ pub async fn job_pack_install(ctx: &JobCtx, payload: &Value) -> Result<Value, St
             return Err(format!("Clone failed for {}: {}", pack.name, err.trim()));
         }
     }
-    ctx.progress(65.0, "Checking template dependencies...");
-    let mut deps_note = "Ready".to_string();
-    if dest.join("package.json").is_file() {
-        if tool_exists("npm") {
-            ctx.progress(72.0, "Installing Node/Remotion packages (first time takes ~1 min)...");
-            let npm_bin = if cfg!(windows) { "npm.cmd" } else { "npm" };
-            let out = Command::new(npm_bin)
-                .current_dir(&dest)
-                .args(["install", "--no-audit", "--no-fund"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .await;
-            match out {
-                Ok(o) if o.status.success() => deps_note = "Node packages installed".into(),
-                Ok(o) => {
-                    let stderr = String::from_utf8_lossy(&o.stderr);
-                    deps_note = format!("Cloned (npm install note: {})", stderr.lines().last().unwrap_or("check Node version"));
-                }
-                Err(e) => deps_note = format!("Cloned (npm skipped: {e})"),
-            }
-        } else {
-            deps_note = "Cloned — install Node.js to render Remotion/Three.js scenes".into();
-        }
-    }
+    // Nothing from it is ever run. CutLoop only reads its style guide.
     ctx.progress(100.0, &format!("{} installed!", pack.name));
     crate::events::publish("packs", json!({"pack_id": pack.id, "installed": true}));
     Ok(json!({
         "ok": true,
         "pack_id": pack.id,
         "install_path": dest.to_string_lossy(),
-        "deps_note": deps_note,
         "engine": "packs",
-        "summary": format!("Installed {} ({deps_note})", pack.name),
+        "summary": format!("Installed {}", pack.name),
     }))
 }
 
