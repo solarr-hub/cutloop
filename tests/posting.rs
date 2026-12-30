@@ -51,7 +51,13 @@ async fn fake(State(w): State<W>, req: Request) -> Response {
     if auth.contains("badkey") {
         return (StatusCode::UNAUTHORIZED, axum::Json(json!({"error": "nope"}))).into_response();
     }
+    // Took the call, and the answer never came back.
+    let lost = set("lost") == "yes";
     match (method.as_str(), path.as_str()) {
+        ("POST", "/upload") if lost && auth.starts_with("Apikey") => StatusCode::BAD_GATEWAY.into_response(),
+        ("POST", "/posts") | ("PUT", "/ytput") if lost => StatusCode::BAD_GATEWAY.into_response(),
+        ("POST", "/") if lost && body.contains("vidiq_social_post_publish") => StatusCode::BAD_GATEWAY.into_response(),
+        ("POST", "/hook") => j(json!({"ok": true})),
         // Buffer
         ("POST", "/") if v["query"].is_string() => {
             let q = v["query"].as_str().unwrap();
@@ -74,7 +80,10 @@ async fn fake(State(w): State<W>, req: Request) -> Response {
                     _ => json!({"createPost": {"__typename": "PostActionSuccess", "post": {"id": "bp1"}}}),
                 }
             } else if q.contains("deletePost") {
-                json!({"deletePost": {"__typename": "DeletePostSuccess"}})
+                match set("buffer_delete").as_str() {
+                    "refuse" => json!({"deletePost": {"__typename": "MutationError", "message": "Too late"}}),
+                    _ => json!({"deletePost": {"__typename": "DeletePostSuccess"}}),
+                }
             } else {
                 match set("buffer_post").as_str() {
                     "sent" => json!({"post": {"status": "sent", "externalLink": "https://youtube.com/shorts/ok"}}),
@@ -132,6 +141,10 @@ async fn fake(State(w): State<W>, req: Request) -> Response {
             j(json!({"access_token": format!("vid-access-{n}"), "refresh_token": format!("vid-refresh-{n}"), "expires_in": 3600}))
         }
         ("GET", "/youtube/v3/channels") => j(json!({"items": [{"id": "UCme", "snippet": {"title": "Me"}}]})),
+        ("POST", "/upload/youtube/v3/videos") if !set("yt_no").is_empty() => {
+            let code = if set("yt_no") == "uploadLimitExceeded" { StatusCode::BAD_REQUEST } else { StatusCode::FORBIDDEN };
+            (code, axum::Json(json!({"error": {"code": code.as_u16(), "message": "No more today", "errors": [{"reason": set("yt_no")}]}}))).into_response()
+        }
         ("POST", "/upload/youtube/v3/videos") => ([("location", format!("{base}/ytput"))], StatusCode::OK).into_response(),
         ("PUT", "/ytput") => j(json!({"id": "yt123"})),
         ("GET", "/youtube/v3/videos") => j(json!({"items": [{"status": {"privacyStatus": "private", "uploadStatus": "processed"}}]})),
@@ -160,20 +173,312 @@ async fn until(id: &str, want: &str, ahead: f64) -> db::ScheduledPost {
     panic!("wanted {want}, got {:?}", db::get_scheduled_post(id));
 }
 
+/// Keep the queue going until the post looks right, and say how it does look when it never gets there.
+async fn wait_for(id: &str, what: &str, right: impl Fn(&db::ScheduledPost) -> bool) -> db::ScheduledPost {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let p = db::get_scheduled_post(id).unwrap_or_else(|| panic!("waiting for {what}: the post is gone"));
+        if right(&p) {
+            return p;
+        }
+        assert!(std::time::Instant::now() < end, "waited for {what}, got status {}, next try {}, note: {}", p.status, p.next_try, p.last_error);
+        // In the background, because a pass can sit in a long upload.
+        tokio::spawn(posting::run_queue(db::now_f64()));
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// The tests here share one queue and one stand-in server, so they take turns, each with an empty queue.
+async fn turn() -> (tokio::sync::MutexGuard<'static, ()>, W, std::path::PathBuf) {
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static ONE: std::sync::OnceLock<(W, std::path::PathBuf)> = std::sync::OnceLock::new();
+    let mine = TURN.lock().await;
+    let (w, home) = ONE.get_or_init(|| {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let home = setup("posting", &format!("POSTING_BASE_URL={base}"));
+        let w: W = Arc::new(Mutex::new(World { base, ..Default::default() }));
+        let srv = axum::Router::new().fallback(fake).with_state(w.clone());
+        // On its own thread, because each test's runtime ends with the test.
+        std::thread::spawn(move || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async { axum::serve(tokio::net::TcpListener::from_std(l).unwrap(), srv).await.unwrap() })
+        });
+        std::fs::write(home.join("v.mp4"), vec![7u8; 5000]).unwrap();
+        (w, home)
+    });
+    for p in db::list_scheduled_posts(None, 9999) {
+        db::delete_scheduled_post(&p.id);
+    }
+    {
+        let mut w = w.lock().unwrap();
+        w.log.clear();
+        w.set.clear();
+    }
+    (mine, w.clone(), home.clone())
+}
+
+fn calls(w: &W, what: &str) -> Vec<(String, String, String)> {
+    w.lock().unwrap().log.iter().filter(|c| c.0.contains(what) || c.2.contains(what)).cloned().collect()
+}
+
+fn account(ch: &str, id: &str, platform: &str, external: &str, creds: Value, refresh: &str) -> db::SocialAccount {
+    let enc = |s: &str| cutloop::auth::encrypt_secret(s);
+    db::upsert_social_account(&db::SocialAccount { id: id.into(), channel_slug: ch.into(), platform: platform.into(), account_name: format!("My {id}"), external_id: external.into(), credentials_enc: enc(&creds.to_string()), refresh_token_enc: enc(refresh), rate_limit_per_day: 50, enabled: true, ..Default::default() }).unwrap()
+}
+
+fn clip_in(ch: &str, id: &str, home: &std::path::Path) -> db::ClipRecord {
+    db::upsert_clip(&db::ClipRecord { id: id.into(), channel_slug: ch.into(), pipeline: "vod_clip".into(), title: "Ranked with Sam #1".into(), status: "review".into(), version: 1, export_path: home.join("v.mp4").to_string_lossy().into(), ..Default::default() }).unwrap()
+}
+
+fn throw_away(id: &str) {
+    db::upsert_clip(&db::ClipRecord { status: "trashed".into(), ..db::get_clip(id).unwrap() }).unwrap();
+}
+
+fn line_up(clip: &str, acc: &db::SocialAccount, at: f64, options: Value) -> String {
+    db::create_scheduled_post_with(clip, &acc.channel_slug, &acc.id, &acc.platform, at, &options).unwrap().id
+}
+
+#[tokio::test]
+async fn a_dry_run_only_looks_and_a_real_run_counts_what_it_queued() {
+    let (_t, w, home) = turn().await;
+    const DRY: &str = "dry";
+    vault::ensure_channel_vault(DRY, DRY, "General", "vod_clip", &[], "full_action");
+    let hook = format!("{}/hook", w.lock().unwrap().base);
+    account(DRY, "d-yt", "youtube_shorts", "", json!({"client_id": "i", "client_secret": "s", "privacy": "public"}), "refresh");
+    account(DRY, "d-hook", "webhook", "", json!({"webhook_url": hook}), "");
+    account(DRY, "d-buf", "buffer", "bufyt", json!({"service": "youtube", "access_token": "k", "organization_id": "org1"}), "");
+    account(DRY, "d-tt", "zernio", "zt", json!({"service": "tiktok", "access_token": "k"}), "");
+    let (one, two) = (clip_in(DRY, "DRY1", &home), clip_in(DRY, "DRY2", &home));
+    let mine = json!({"platforms": {"youtube_shorts": {"title": "I typed this", "caption": "Mine"}}});
+    db::save_package(&one.id, &mine).unwrap();
+
+    let run = async |id: &str, dry: bool| cutloop::workflows::run_workflow_for_clip("default-shorts-pipeline", id, dry).await.unwrap();
+    let r = run(&one.id, true).await;
+    run(&two.id, true).await;
+    posting::run_queue(db::now_f64() + 90_000.0).await;
+    assert!(w.lock().unwrap().log.is_empty(), "a dry run calls nobody: {:?}", w.lock().unwrap().log);
+    assert!(db::list_scheduled_posts(Some(DRY), 99).is_empty());
+    assert_eq!((db::get_package(&one.id), db::get_package(&two.id)), (Some(mine.clone()), None), "words stay as they were");
+    assert_eq!((&r["queued"], r["skipped"].as_array().unwrap().len()), (&json!(0), 1));
+    let outs = r["context"]["publish_outcomes"].as_array().unwrap();
+    let yt = &outs.iter().find(|o| o["account"] == "My d-yt").unwrap();
+    assert_eq!(yt["result"], json!({"dry_run": true, "driver": "youtube_shorts", "service": "Studio", "privacy": "public", "title": "I typed this", "caption": "Mine"}));
+    assert!(yt["scheduled_for"].is_string());
+
+    let r = run(&one.id, false).await;
+    assert_eq!(r["queued"], 3);
+    assert_eq!(r["skipped"], json!([{"account": "My d-tt", "why": "TikTok wants a person to choose who can watch. Use Post it on the clip."}]));
+    assert_eq!(db::list_scheduled_posts(Some(DRY), 99).len(), 3);
+    assert_eq!(db::get_package(&one.id), Some(mine), "a real run keeps the person's words too");
+    let r = run(&one.id, false).await;
+    assert_eq!((&r["queued"], r["skipped"].as_array().unwrap().len()), (&json!(0), 4), "never lined up twice");
+    // The same video under another id is already out there too, so use a different one.
+    std::fs::write(home.join("dry2.mp4"), vec![8u8; 6000]).unwrap();
+    db::upsert_clip(&db::ClipRecord { export_path: home.join("dry2.mp4").to_string_lossy().into(), ..two.clone() }).unwrap();
+    assert_eq!(run(&two.id, false).await["queued"], 3);
+    let words = db::get_package(&two.id).unwrap().to_string();
+    assert!(words.contains("Ranked with Sam #1") && !words.contains("Wait until") && !words.to_lowercase().contains("till the end"), "{words}");
+}
+
+#[tokio::test]
+async fn a_thrown_away_clip_is_never_posted() {
+    let (_t, w, home) = turn().await;
+    let set = |k: &'static str, v: &str| w.lock().unwrap().set.insert(k, v.into());
+    const TR: &str = "trash";
+    let buf = account(TR, "t-buf", "buffer", "bufyt", json!({"service": "youtube", "access_token": "k", "organization_id": "org1"}), "");
+    let me = account(TR, "t-me", "reminder", "tiktok", json!({"service": "tiktok"}), "");
+    let now = db::now_f64();
+    clip_in(TR, "T1", &home);
+    let (a, b) = (line_up("T1", &buf, now + 500.0, json!({})), line_up("T1", &me, now - 5.0, json!({})));
+    throw_away("T1");
+    posting::run_queue(now).await;
+    for id in [&a, &b] {
+        let p = db::get_scheduled_post(id).unwrap();
+        assert_eq!((p.status.as_str(), p.last_error.as_str()), ("failed", "You threw this clip away, so it wasn't posted."));
+    }
+    assert!(w.lock().unwrap().log.is_empty());
+
+    // Thrown away while the video is on its way up: it's taken back as soon as Buffer has it.
+    for (id, answer) in [("T2", "ok"), ("T3", "refuse")] {
+        set("buffer_delete", answer);
+        set("hold", "yes");
+        clip_in(TR, id, &home);
+        let p = line_up(id, &buf, now + 5000.0, json!({}));
+        wait_for(&p, "the upload to start", |p| p.status == "posting").await;
+        throw_away(id);
+        let before = calls(&w, "deletePost").len();
+        set("hold", "no");
+        for _ in 0..400 {
+            if calls(&w, "deletePost").len() > before && db::get_scheduled_post(&p).is_none_or(|p| !p.last_error.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(calls(&w, "deletePost").len(), before + 1, "{id}");
+        let left = db::get_scheduled_post(&p);
+        match answer {
+            "ok" => assert!(left.is_none(), "{left:?}"),
+            _ => {
+                let left = left.unwrap();
+                assert_eq!((left.status.as_str(), left.remote_post_id.as_str()), ("handed", "bp1"));
+                assert!(left.last_error.contains("threw this clip away") && left.last_error.contains("Too late"), "{}", left.last_error);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn studio_accounts_keep_only_me_private_and_its_buttons_dont_post_twice() {
+    let (_t, w, home) = turn().await;
+    const ST: &str = "studio";
+    let yt = account(ST, "s-yt", "youtube_shorts", "", json!({"client_id": "i", "client_secret": "s", "privacy": "public"}), "refresh");
+    clip_in(ST, "ST1", &home);
+    let id = line_up("ST1", &yt, db::now_f64(), json!({"title": "Is 1 > 2?", "caption": "ty for watching <3 <b> #valorant", "youtube_privacy": "private"}));
+    let p = until(&id, "posted", 0.0).await;
+    assert!(p.last_error.contains("only you can watch"), "{}", p.last_error);
+    let sent: Value = serde_json::from_str(&calls(&w, "/upload/youtube/v3/videos")[0].2).unwrap();
+    assert_eq!(sent["status"]["privacyStatus"], "private");
+    assert_eq!((sent["snippet"]["title"].as_str(), sent["snippet"]["description"].as_str()), (Some("Is 1  2?"), Some("ty for watching \u{2665} b #valorant")));
+    // Nothing picked: the account's own choice still counts.
+    clip_in(ST, "ST2", &home);
+    until(&line_up("ST2", &yt, db::now_f64(), json!({})), "posted", 0.0).await;
+    let sent: Value = serde_json::from_str(&calls(&w, "/upload/youtube/v3/videos")[1].2).unwrap();
+    assert_eq!(sent["status"]["privacyStatus"], "public");
+
+    // The Studio's own buttons go around the queue, so they look there first.
+    let n = w.lock().unwrap().log.len();
+    let (posted, fresh) = (db::get_clip("ST1").unwrap(), clip_in(ST, "ST3", &home));
+    let pkg = json!({"platforms": {}});
+    assert!(publisher::push_youtube(&posted, &pkg).await.unwrap_err().contains("already lined up or posted on My s-yt"));
+    assert!(publisher::push_youtube(&fresh, &pkg).await.unwrap_err().contains("YOUTUBE_CLIENT_ID"), "a new clip gets past the check");
+    let hook = account(ST, "s-hook", "webhook", "", json!({}), "");
+    line_up("ST3", &hook, db::now_f64() + 9000.0, json!({}));
+    assert!(publisher::push_webhook(&fresh, &pkg).await.unwrap_err().contains("already lined up"));
+    assert_eq!(w.lock().unwrap().log.len(), n);
+    // And what a button did send isn't sent again by Auto-schedule.
+    let auto = |id: &str| publisher::auto_schedule_clip(&db::get_clip(id).unwrap(), 2, 1).iter().any(|p| p.account_id == yt.id);
+    db::log_publication("ST3", "youtube_shorts", "youtube", "ok", &json!({}));
+    assert!(!auto("ST3"));
+    clip_in(ST, "ST4", &home);
+    db::log_publication("ST4", "youtube_shorts", "youtube", "failed", &json!({}));
+    assert!(auto("ST4"));
+}
+
+#[tokio::test]
+async fn a_used_up_youtube_day_waits_and_an_edited_clip_is_noticed() {
+    let (_t, w, home) = turn().await;
+    let set = |k: &'static str, v: &str| w.lock().unwrap().set.insert(k, v.into());
+    const YT: &str = "limits";
+    let yt = account(YT, "l-yt", "youtube", "UCl", json!({"service": "youtube", "client_id": "i", "client_secret": "s"}), "refresh");
+    let now = db::now_f64();
+    for why in ["quotaExceeded", "uploadLimitExceeded"] {
+        w.lock().unwrap().log.clear();
+        set("yt_no", why);
+        let ids: Vec<String> = (0..3).map(|i| line_up(&clip_in(YT, &format!("{why}{i}"), &home).id, &yt, now + 9000.0 + i as f64, json!({"title": "t", "caption": "bye <3", "youtube_privacy": "public"}))).collect();
+        posting::run_queue(now).await;
+        assert_eq!(calls(&w, "/upload/youtube/v3/videos").len(), 1, "one no is enough for the whole line");
+        for id in &ids {
+            let p = db::get_scheduled_post(id).unwrap();
+            assert_eq!((p.status.as_str(), p.attempts), ("scheduled", 0), "{}", p.last_error);
+            assert!(p.next_try > now && p.last_error.contains("limit is used up"), "{}", p.last_error);
+        }
+        set("yt_no", "");
+        for id in &ids {
+            until(id, "handed", 8000.0).await;
+        }
+        assert!(calls(&w, "/upload/youtube/v3/videos").iter().all(|c| !c.2.contains('<')));
+        for id in ids {
+            db::delete_scheduled_post(&id);
+        }
+    }
+
+    let buf = account(YT, "l-buf", "buffer", "bufyt", json!({"service": "youtube", "access_token": "k", "organization_id": "org1"}), "");
+    let older = |id: &str| posting::state(YT)["posts"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap()["older_version"].clone();
+    let edit = |id: &str| db::upsert_clip(&db::ClipRecord { version: db::get_clip(id).unwrap().version + 1, ..db::get_clip(id).unwrap() }).unwrap();
+    clip_in(YT, "E1", &home);
+    let id = line_up("E1", &buf, now + 9000.0, json!({"title": "t"}));
+    assert_eq!(older(&id), false);
+    let p = until(&id, "handed", 0.0).await;
+    assert_eq!((&p.options["clip_version"], older(&id)), (&json!(1), json!(false)));
+    edit("E1");
+    assert_eq!(older(&id), true);
+    assert_eq!(calls(&w, "createPost").len(), 1, "it says so, and sends nothing by itself");
+    // Edited while it waits for a spot: the new video goes, not the one sent up before.
+    set("buffer", "full");
+    clip_in(YT, "E2", &home);
+    let id = line_up("E2", &buf, now + 9100.0, json!({"title": "t"}));
+    posting::run_queue(now).await;
+    let uploads = calls(&w, "POST /uploads").len();
+    edit("E2");
+    assert_eq!(older(&id), false, "still here, so the new one goes out");
+    set("buffer", "ok");
+    until(&id, "handed", 9500.0).await;
+    assert_eq!((calls(&w, "POST /uploads").len(), older(&id)), (uploads + 1, json!(false)));
+}
+
+#[tokio::test]
+async fn a_lost_answer_is_never_sent_again_whoever_it_was() {
+    let (_t, w, home) = turn().await;
+    let set = |k: &'static str, v: &str| w.lock().unwrap().set.insert(k, v.into());
+    const LO: &str = "lost";
+    db::set_post_service("vidiq", Some(&json!({"client_id": "c", "access": "a", "refresh": "r", "until": db::now_f64() + 9000.0}))).unwrap();
+    let key = |p: &str| json!({"service": p, "access_token": "k", "profile": "me", "organization_id": "org1"});
+    let all = [
+        (account(LO, "x-up", "uploadpost", "me|instagram", key("instagram"), ""), "POST /upload"),
+        (account(LO, "x-pz", "postiz", "pz1", key("instagram"), ""), "POST /posts"),
+        (account(LO, "x-vid", "vidiq", "UCx", key("youtube"), ""), "vidiq_social_post_publish"),
+        (account(LO, "x-yt", "youtube", "UCy", json!({"service": "youtube", "client_id": "i", "client_secret": "s"}), "refresh"), "PUT /ytput"),
+    ];
+    for (acc, create) in &all {
+        w.lock().unwrap().log.clear();
+        set("lost", "yes");
+        let c = clip_in(LO, &format!("L-{}", acc.id), &home).id;
+        let id = line_up(&c, acc, db::now_f64() + 500.0, json!({"title": "t"}));
+        for t in [0.0, 60.0, 4000.0, 90_000.0] {
+            posting::run_queue(db::now_f64() + t).await;
+        }
+        let p = db::get_scheduled_post(&id).unwrap();
+        assert_eq!(p.status, "failed", "{}: {}", acc.platform, p.last_error);
+        assert!(p.last_error.contains("may have gone out") && db::has_live_post(&c, &acc.id), "{}: {}", acc.platform, p.last_error);
+        // Postiz takes the video itself at /upload too, so count its posts only.
+        assert_eq!(calls(&w, create).len(), 1, "{}", acc.platform);
+    }
+    db::set_post_service("vidiq", None).unwrap();
+
+    // A service that has it and never says what came of it.
+    set("lost", "no");
+    let buf = account(LO, "x-buf", "buffer", "bufyt", key("youtube"), "");
+    let id = line_up(&clip_in(LO, "L-quiet", &home).id, &buf, db::now_f64() + 500.0, json!({"title": "t"}));
+    until(&id, "handed", 0.0).await;
+    posting::run_queue(db::now_f64() + 80_000.0).await;
+    assert_eq!(db::get_scheduled_post(&id).unwrap().status, "handed", "not a day yet");
+    let p = until(&id, "unknown", 90_000.0).await;
+    assert!(p.last_error.contains("never said whether this went out"));
+
+    // One that never went out stays on the list for weeks, until the clip gets there after all.
+    let shown = |id: &str| posting::state(LO)["posts"].as_array().unwrap().iter().any(|p| p["id"] == id);
+    let c = clip_in(LO, "L-old", &home).id;
+    let failed = |days: f64| {
+        let id = line_up(&c, &buf, db::now_f64() - days * 86_400.0, json!({}));
+        db::update_scheduled_post(&id, "failed", 1, "No", "", "", None);
+        id
+    };
+    let (weeks, months) = (failed(20.0), failed(90.0));
+    assert!(shown(&weeks) && !shown(&months));
+    let id = line_up(&c, &buf, db::now_f64(), json!({}));
+    db::update_scheduled_post(&id, "posted", 1, "", "", "", None);
+    assert!(!shown(&weeks));
+}
+
 #[tokio::test]
 async fn every_service_and_the_free_one() {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", l.local_addr().unwrap());
-    let home = setup("posting", &format!("POSTING_BASE_URL={base}"));
-    let w: W = Arc::new(Mutex::new(World { base: base.clone(), ..Default::default() }));
-    let srv = axum::Router::new().fallback(fake).with_state(w.clone());
-    tokio::spawn(async move { axum::serve(l, srv).await.unwrap() });
+    let (_t, w, home) = turn().await;
     let set = |k: &'static str, v: &str| w.lock().unwrap().set.insert(k, v.into());
     let calls = |what: &str| w.lock().unwrap().log.iter().filter(|c| c.0.contains(what) || c.2.contains(what)).cloned().collect::<Vec<_>>();
 
     vault::ensure_channel_vault(CH, CH, "General", "vod_clip", &[], "full_action");
     let file = home.join("v.mp4");
-    std::fs::write(&file, vec![7u8; 5000]).unwrap();
     let app = app();
     let state = async || body_json(send(&app, get("/api/wall/posting?channel=poster")).await).await;
     let call = async |path: &str, v: Value| {
@@ -240,15 +545,8 @@ async fn every_service_and_the_free_one() {
     let (f1, f2) = (clip("F1", &file), clip("F2", &file));
     line_up(&f1, &buf, json!(now + 20_000.0)).await.unwrap();
     let p1 = newest(&f1).id;
-    for _ in 0..200 {
-        posting::run_queue(db::now_f64()).await;
-        if db::get_scheduled_post(&p1).unwrap().last_error.contains("full") {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    let p = wait_for(&p1, "Buffer to be full", |p| p.last_error.contains("full")).await;
     let uploads = calls("POST /uploads").len();
-    let p = db::get_scheduled_post(&p1).unwrap();
     assert_eq!((p.status.as_str(), p.attempts), ("scheduled", 0), "{}", p.last_error);
     posting::run_queue(db::now_f64() + 60.0).await;
     assert_eq!(calls("createPost").len(), 2, "doesn't nag a full service");
@@ -304,10 +602,7 @@ async fn every_service_and_the_free_one() {
     set("hold", "yes");
     line_up(&clip("H1", &file), &buf, json!(now + 5000.0)).await.unwrap();
     let h = newest("H1").id;
-    while db::get_scheduled_post(&h).unwrap().status != "posting" {
-        tokio::spawn(posting::run_queue(db::now_f64()));
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    wait_for(&h, "the upload to start", |p| p.status == "posting").await;
     line_up(&clip("H2", &file), &me, json!("now")).await.unwrap();
     until(&newest("H2").id, "ready", 0.0).await;
     assert_eq!(db::get_scheduled_post(&h).unwrap().status, "posting", "still uploading");
@@ -317,10 +612,7 @@ async fn every_service_and_the_free_one() {
     set("buffer", "full");
     line_up(&clip("L1", &file), &buf, json!(now + 20_000.0)).await.unwrap();
     let late = newest("L1").id;
-    while !db::get_scheduled_post(&late).unwrap().last_error.contains("full") {
-        posting::run_queue(db::now_f64()).await;
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    wait_for(&late, "Buffer to be full", |p| p.last_error.contains("full")).await;
     set("buffer", "ok");
     assert!(until(&late, "failed", 8.0 * 86_400.0).await.last_error.contains("closed when this was due"));
     // A webhook's address is its password, so it never shows up in what went wrong.
@@ -343,10 +635,7 @@ async fn every_service_and_the_free_one() {
     set("zernio", "crash");
     line_up(&c, &z, json!(now + 5000.0)).await.unwrap();
     let id = newest(&c).id;
-    while db::get_scheduled_post(&id).unwrap().next_try == 0.0 {
-        posting::run_queue(db::now_f64()).await;
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    wait_for(&id, "a second try to be planned", |p| p.next_try > 0.0).await;
     until(&id, "handed", 600.0).await;
     let tries: Vec<_> = calls("POST /posts").into_iter().filter(|c| c.1.starts_with("Bearer")).collect();
     assert_eq!(tries.len(), 2);
