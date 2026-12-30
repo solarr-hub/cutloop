@@ -87,8 +87,8 @@ t("jobs: a long line folds up and opens", async (m, p) => {
 t("captions: a clip that got none can be made again, a loud one says it louder, a fine one says nothing", async (m, p) => {
   m.s.clips = [clip("a", { captions: { state: "failed", bleep_missing: false, can_redo: true } }), clip("b", { captions: { state: "failed", bleep_missing: true, can_redo: true } }), clip("c", { captions: { state: "ok", bleep_missing: false, can_redo: false } }), clip("d"), clip("e", { captions: { state: "failed", bleep_missing: false, can_redo: false } })];
   await load(p); await tab(p, "clips"); const of = (id) => text(p, `[data-clip="${id}"] .miss`);
-  assert.match(await of("a"), /No captions on this one.*Make it again/); assert.match(await of("b"), /Swearing isn't bleeped/); assert.ok(await p.ev(() => document.querySelector('[data-clip="b"] .miss.loud'))); assert.equal(await of("c"), ""); assert.equal(await of("d"), ""); assert.doesNotMatch(await of("e"), /Make it again/);
-  await p.ev(() => document.querySelector('[data-clip="b"] [data-do="post"]').click()); await p.until(() => document.querySelector("dialog[open]")); assert.match(await text(p, "#oLoud"), /isn't bleeped/); await p.key("Escape"); await sleep(100);
+  assert.match(await of("a"), /No captions on this one.*Make it again/); assert.match(await of("b"), /Swearing isn't bleeped.*no captions either/); assert.ok(await p.ev(() => document.querySelector('[data-clip="b"] .miss.loud'))); assert.equal(await of("c"), ""); assert.equal(await of("d"), ""); assert.match(await of("e"), /stream's video is gone, so it can't be made again/); assert.doesNotMatch(await of("e"), /Make it again/);
+  await p.ev(() => document.querySelector('[data-clip="b"] [data-do="post"]').click()); await p.until(() => document.querySelector("dialog[open]")); assert.match(await text(p, "#oLoud"), /isn't bleeped/); assert.ok(await p.ev(() => document.querySelector("#oLoud").getBoundingClientRect().bottom < document.querySelector("#oWhere").getBoundingClientRect().top), "seen before anything is chosen"); await p.key("Escape"); await sleep(100);
   await p.click('[data-clip="a"] [data-do="redo"]'); await says(p, /Making it again/); assert.equal(m.sent.at(-1).path, "/api/wall/clips/a/redo"); await load(p); await tab(p, "clips"); assert.match(await text(p, '[data-clip="a"]'), /Updating a clip/);
 });
 t("captions: busy says why, and with nothing to listen with it offers the listener", async (m, p) => {
@@ -166,13 +166,25 @@ t("post by itself: one switch for each account, kept after a reload, put back wh
 }, { errors: true });
 t("disconnect: says how many waiting posts stop, and Cancel keeps it", async (m, p) => {
   signIn(m); m.s.accounts = [buffer()]; m.s.posts = [post("w1", { status: "scheduled", when: later, note: "" })]; await load(p); await tab(p, "posts"); await p.click("#calServices"); await p.until(() => document.querySelector("#services").open);
-  await p.click('[data-s="off"]'); await p.until(() => document.querySelector("#sure").open); assert.match(await text(p, "#qText"), /1 post still waiting here won't go out.*all your channels/); await p.key("Enter"); await sleep(150); assert.deepEqual(m.sent, []); assert.ok(await p.ev(() => document.querySelector("#services").open));
+  await p.click('[data-s="off"]'); await p.until(() => document.querySelector("#sure").open); assert.match(await text(p, "#qText"), /1 post still waiting here won't go out unless you connect it again\. Posts it already has still go out, .*same goes for your other channels/); await p.key("Enter"); await sleep(150); assert.deepEqual(m.sent, []); assert.ok(await p.ev(() => document.querySelector("#services").open));
+  m.s.posts = []; await load(p); await tab(p, "posts"); await p.click("#calServices"); await p.until(() => document.querySelector("#services").open); await p.click('[data-s="off"]'); await p.until(() => document.querySelector("#sure").open); assert.match(await text(p, "#qText"), /^Posts it already has still go out, but CutLoop can't check on them/);
+});
+t("automatic posting: an account TikTok wants a person for has no switch, and says why", async (m, p) => {
+  signIn(m); m.s.accounts = [buffer({ platform: "tiktok", tiktok_choices: true, auto_post: null })]; await load(p); await tab(p, "posts"); await p.click("#calServices"); await p.until(() => document.querySelector("#services").open);
+  assert.match(await text(p, ".accts"), /Not for automatic posting.*choose who can watch/); assert.ok(!(await p.ev(() => document.querySelector("[data-auto]")))); assert.equal(await text(p, "#sAuto"), "");
 });
 t("posts: one from a clip you threw away isn't news", async (m, p) => {
   m.s.posts = [post("p1", { note: "You threw this clip away, so it wasn't posted." })]; await load(p); assert.ok(await p.ev(() => document.querySelector("#missed").hidden)); await tab(p, "posts"); assert.match(await text(p, "#cal"), /threw this clip away/); assert.ok(!(await p.ev(() => document.querySelector('[data-post="again"]'))));
 });
 
 // ------------------------------------------------------------ the rest
+t("clips on a phone: every button stays inside its card, with everything a card can say", async (m, p) => {
+  m.s.clips = [clip("a"), clip("b", { captions: { state: "failed", bleep_missing: true, can_redo: true } })]; m.s.posts = [post("w", { clip_id: "b", status: "handed", when: later, note: "", older_version: true })];
+  for (const w of [375, 360, 320]) {
+    await p.size(w, 800); await load(p); await tab(p, "clips"); await sleep(100);
+    assert.deepEqual(await p.ev(() => [...document.querySelectorAll(".clip .act>*,.clip .miss")].filter((n) => { const r = n.getBoundingClientRect(), c = n.closest(".body").getBoundingClientRect(); return r.right > c.right || r.width < 40 || n.scrollWidth > n.clientWidth + 1; }).map((n) => n.textContent)), [], `${w}`);
+  }
+});
 t("writing AI: says when there's none on this PC, and where to set one up", async (m, p) => {
   m.s.brain.brains[0].installed = false; await load(p); await p.click("#brainBtn"); await p.until(() => document.querySelector("#brain").open); assert.match(await text(p, "#brain"), /No AI is answering on this PC yet/); assert.equal(await p.ev(() => document.querySelector("#bSetup a").getAttribute("href")), "/start?setup=1"); assert.ok(await p.ev(() => document.querySelector("#bTry").disabled));
 });

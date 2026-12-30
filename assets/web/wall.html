@@ -181,6 +181,7 @@
 <dialog id="poster" class="small" aria-labelledby="oTitle">
   <form class="vbox" id="oForm">
     <div class="phead"><h2 id="oTitle">Post this clip</h2><button class="quiet" id="oClose" type="button">Close</button></div>
+    <p id="oLoud" class="err" hidden>Swearing isn't bleeped in this one. Listen to it before you post it.</p>
     <fieldset class="vlist"><legend>Where</legend><div id="oWhere" class="plist"></div><p id="oFree" class="note">With a free reminder, CutLoop gives you the video and the words when it's time, and you tap Post.</p></fieldset>
     <button class="quiet left" id="oMore" type="button">Connect Buffer, vidIQ or another service</button>
     <fieldset class="layouts"><legend>When</legend>
@@ -199,7 +200,6 @@
       <label class="check"><input type="checkbox" id="oTtTalk"> Let people comment</label>
       <label class="check"><input type="checkbox" id="oTtMusic"> <span>I agree to TikTok's <a href="https://www.tiktok.com/legal/page/global/music-usage-confirmation/en" target="_blank" rel="noopener noreferrer">Music Usage Confirmation</a></span></label>
     </div>
-    <p id="oLoud" class="err" hidden>Swearing isn't bleeped in this one. Listen to it before you post it.</p>
     <p id="oErr" class="err" role="alert"></p>
     <div class="vact"><button class="btn go" id="oGo">Line it up</button></div>
   </form>
@@ -239,7 +239,7 @@
 <dialog id="services" class="small" aria-labelledby="sTitle">
   <div class="vbox">
     <div class="phead"><h2 id="sTitle">Where clips get posted</h2><button class="quiet" id="sClose" type="button">Close</button></div>
-    <p id="sAuto" class="note" hidden>CutLoop only posts by itself if you turn that on in All tools. It uses the accounts ticked here.</p>
+    <p id="sAuto" class="note" hidden>Automatic posting sends finished clips out without you pressing Post it. Turn it on in All tools. It uses the accounts ticked here.</p>
     <p id="sErr" class="err" role="alert"></p>
     <div id="sList" class="slist"></div>
   </div>

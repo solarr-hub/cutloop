@@ -334,7 +334,7 @@
   /** What a finished clip is missing because nothing could listen to it. */
   function unheard(c) {
     const s = c.captions; if (!s || (s.state === "ok" && !s.bleep_missing)) return "";
-    const why = s.state === "skipped" ? "There was nothing on this PC to listen with." : "Listening to it didn't work.";
+    const why = `${s.state === "skipped" ? "There was nothing on this PC to listen with" : "Listening to it didn't work"}${s.bleep_missing ? ", so there are no captions either" : ""}.${W.tools.words && !s.can_redo ? " The stream's video is gone, so it can't be made again." : ""}`;
     const act = !W.tools.words ? `<button class="btn" type="button" data-do="listener">Install the listener</button>` : s.can_redo ? `<button class="btn" type="button" data-do="redo">Make it again</button>` : "";
     return `<div class="miss${s.bleep_missing ? " loud" : ""}"><p><b>${s.bleep_missing ? "Swearing isn't bleeped in this one" : "No captions on this one"}</b>${why}</p>${act}</div>`;
   }
@@ -692,14 +692,14 @@
     if (bad) return `<button class="stamp wide missed" type="button" data-do="why" data-id="${esc(bad.id)}">${bad.status === "failed" ? "Didn't post to" : "May not have posted to"} ${esc(places[bad.platform] || bad.account)}</button>`;
     const p = P.posts.filter((x) => x.clip_id === c.id && !isBad(x)).sort((x, y) => y.when - x.when)[0], old = P.posts.find((x) => x.clip_id === c.id && behind(x)); return (p ? `<span class="stamp wide">${p.status === "posted" ? `Posted to ${esc(places[p.platform] || p.account)}` : p.status === "ready" ? `Ready for ${esc(places[p.platform] || p.account)}` : `${esc(day(p.when))}, ${esc(clock(p.when))}`}</span>` : "") + (old ? `<button class="stamp wide missed" type="button" data-do="why" data-id="${esc(old.id)}">${esc(holder(old))} has the version from before your last change</button>` : "");
   };
-  // Lined up with a video that has been changed since. Nothing is sent again by itself.
-  const behind = (p) => p.older_version === true && ["scheduled", "posting", "handed", "ready"].includes(p.status);
-  const holder = (p) => (p.service === "reminder" || !p.service_name ? "The schedule" : p.service_name);
+  // Handed over with a video that has been changed since. Nothing is sent again by itself.
+  const behind = (p) => p.older_version === true && p.status === "handed";
+  const holder = (p) => p.service_name || "The service";
   const binned = (p) => /^You threw this clip away/.test(p.note || "");
   const via = (p) => (p.service === "reminder" ? `${places[p.platform]}, you tap Post` : `${places[p.platform] || p.account}: ${p.account}${p.service_name ? `, by ${p.service_name}` : ""}`);
 
   function status(p) {
-    const s = { scheduled: p.note ? ["", p.note] : p.service === "reminder" ? ["", "CutLoop will remind you"] : ["", "Waiting its turn"], posting: ["", "Sending it now"], handed: ["good", `${p.service_name || "The service"} has it${p.note ? `. ${p.note}` : p.when * 1000 > Date.now() ? " and will post it, even with this PC off" : ". Checking that it went out"}`], ready: ["good", "Ready for you to post"], posted: ["good", p.note || "Posted"], failed: ["bad", p.note], unknown: ["bad", p.note] }[p.status] || ["", p.status];
+    const s = { scheduled: p.note ? ["", p.note] : p.service === "reminder" ? ["", "CutLoop will remind you"] : ["", "Waiting its turn"], posting: ["", "Sending it now"], handed: ["good", `${holder(p)} has it${p.note ? `. ${p.note}` : p.when * 1000 > Date.now() ? " and will post it, even with this PC off" : ". Checking that it went out"}`], ready: ["good", "Ready for you to post"], posted: ["good", p.note || "Posted"], failed: ["bad", p.note], unknown: ["bad", p.note] }[p.status] || ["", p.status];
     return `<span class="st ${s[0]}">${esc(s[1])}</span>`;
   }
   // How a post did against this account's normal post
@@ -952,7 +952,7 @@
     const need = { key: "Connect", login: "Connect", google: "Set up" };
     $("sList").innerHTML = P.services.map((s) => {
       const n = P.accounts.filter((x) => x.service === s.id), out = n.some((x) => x.needs_signin), says = (x) => `${places[x.platform] || "Other"}: ${x.name}`;
-      const who = n.map((x) => `<li><span>${esc(says(x))}</span>${typeof x.auto_post === "boolean" ? `<label class="check"><input type="checkbox" data-auto="${esc(x.id)}" aria-label="Post by itself to ${esc(says(x))}"${x.auto_post ? " checked" : ""}> Post by itself</label>` : ""}</li>`).join("");
+      const who = n.map((x) => `<li><span>${esc(says(x))}</span>${typeof x.auto_post === "boolean" ? `<label class="check"><input type="checkbox" data-auto="${esc(x.id)}" aria-label="Automatic posting to ${esc(says(x))}"${x.auto_post ? " checked" : ""}> Automatic posting</label>` : x.tiktok_choices ? "<small>Not for automatic posting. TikTok wants you to choose who can watch.</small>" : ""}</li>`).join("");
       let f = "";
       if (sopen === s.id && s.connect === "key") f = `<form data-form="${s.id}"><p>Make a key at <a href="${esc(s.key_page)}" target="_blank" rel="noopener noreferrer">${esc(s.key_page.replace("https://", ""))}</a>${s.id === "buffer" ? ", with uploading (assets) allowed," : ""} and paste it here. It stays on this computer.</p><input name="key" type="password" autocomplete="off" spellcheck="false" aria-label="${esc(s.name)} key" placeholder="Paste your key">${s.id === "postiz" ? `<input name="url" type="text" autocomplete="off" spellcheck="false" aria-label="Postiz address" placeholder="Your own Postiz address, or leave empty">` : ""}<div class="row"><button class="btn go">Connect</button><button class="quiet" type="button" data-s="fold">Cancel</button></div></form>`;
       if (sopen === s.id && s.connect === "google") f = `<form data-form="youtube"><p>In <a href="${esc(s.key_page)}" target="_blank" rel="noopener noreferrer">Google Cloud</a>, turn on the YouTube Data API, make an OAuth client of the type "Desktop app", and paste both parts here. A parent may need to do this with you.</p>${s.has_project ? `<p>Your project is saved. Leave these empty to use it.</p>` : ""}<input name="client_id" type="text" autocomplete="off" spellcheck="false" aria-label="Client ID" placeholder="Client ID"><input name="client_secret" type="password" autocomplete="off" aria-label="Client secret" placeholder="Client secret"><div class="row"><button class="btn go">Next</button><button class="quiet" type="button" data-s="fold">Cancel</button></div></form>`;
@@ -978,7 +978,7 @@
         if (d.s === "refresh") sdone(await api("/api/wall/posting/refresh", { service: id, channel: W.channel }));
         if (d.s === "off") {
           const n = P.posts.filter((p) => p.service === id && p.status === "scheduled").length;
-          if (!(await ask(`Disconnect ${s.name}?`, `${n ? `${plural(n, "post")} still waiting here won't go out. ` : ""}Posts it already has will, but CutLoop can't check on them.${W.channels.length > 1 ? " This goes for all your channels." : ""}`, "Disconnect"))) return;
+          if (!(await ask(`Disconnect ${s.name}?`, `${n ? `${plural(n, "post")} still waiting here won't go out unless you connect it again. ` : ""}Posts it already has still go out, but CutLoop can't check on them.${W.channels.length > 1 ? " The same goes for your other channels." : ""}`, "Disconnect"))) return;
           sdone(await api("/api/wall/posting/disconnect", { service: id, channel: W.channel }));
         }
       } finally { e.target.disabled = false; }
