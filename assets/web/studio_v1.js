@@ -1018,14 +1018,6 @@
     $("rating6DBox").innerHTML = `<pre class="prebox mono">${esc(JSON.stringify(r, null, 2))}</pre>`;
   });
 
-  $("btnMotionReframe")?.addEventListener("click", async () => {
-    const cid = activeClipId();
-    if (!cid) return showToast("Select a clip first");
-    const r = await api(`/api/clips/${encodeURIComponent(cid)}/reframe`, { method: "POST" });
-    showToast(`Smart Motion Reframe center_x=${r.center_x} (${r.samples} frames analyzed)`);
-    $("rating6DBox").innerHTML = `<div class="item mono">Smart 9:16 Crop: <code>${esc(r.crop_expr)}</code></div>`;
-  });
-
   // -------------------------------------------------------------------------
   // 5. Remote Phone Access Outside Wi-Fi, Cloud Storage Sync & Niche Packs
   // -------------------------------------------------------------------------
