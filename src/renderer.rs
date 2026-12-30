@@ -409,6 +409,10 @@ fn layout_filter(i: usize, cut: &Value, comp: &Value) -> Vec<String> {
 /// too early, against the picture and against the bleeps.
 const NO_GAPS: &str = "aresample=async=1:first_pts=0";
 
+/// After joining cuts, loudnorm in newer FFmpeg stamps its sound with the wrong times, and every bleep
+/// landed somewhere else. Its sound has no holes, so the clock is simply counted again.
+const RECLOCK: &str = "aresample=48000,asetpts=N/SR/TB";
+
 /// Pure FFmpeg argument builder for the `vod_clip` pipeline (unit-tested without media).
 pub fn build_vod_args(plan: &Value, src: &str, has_audio: bool, cuts: &[CutSpec], post: &AudioPost, output: &OutputSpec<'_>) -> Vec<String> {
     let (ass_file, encoder, out) = (output.ass_file, output.encoder, output.out);
@@ -459,7 +463,7 @@ pub fn build_vod_args(plan: &Value, src: &str, has_audio: bool, cuts: &[CutSpec]
     }
     if has_audio {
         fc.push(format!(
-            "{}concat=n={}:v=0:a=1,loudnorm=I={:.1}:TP={:.1}:LRA=11,aresample=48000[adialog]",
+            "{}concat=n={}:v=0:a=1,loudnorm=I={:.1}:TP={:.1}:LRA=11,{RECLOCK}[adialog]",
             a_segs.join(""),
             a_segs.len(),
             post.target_lufs,
@@ -1008,7 +1012,7 @@ pub fn build_faceless_args(plan: &Value, beats: &[(f64, Option<String>, String)]
         Some(vo) => {
             args.extend(["-i".into(), vo.to_string()]);
             fc.push(format!(
-                "[{in_idx}:a]aresample=48000,apad,atrim=0:{total:.3},loudnorm=I={:.1}:TP={:.1}:LRA=11,aresample=48000[adialog]",
+                "[{in_idx}:a]aresample=48000,apad,atrim=0:{total:.3},loudnorm=I={:.1}:TP={:.1}:LRA=11,{RECLOCK}[adialog]",
                 post.target_lufs, post.true_peak
             ));
             in_idx += 1;

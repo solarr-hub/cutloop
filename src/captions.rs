@@ -398,13 +398,17 @@ pub fn censor_filters(intervals: &[(f64, f64)], mode: &str, total_dur: f64, inpu
         return vec![format!("[{input}]anull[{output}]")];
     }
     let expr = between_expr(intervals);
+    // On or off is decided once per chunk of sound. loudnorm hands over a tenth of a second at a time and
+    // the last three seconds in one go, which left swearing in or silenced the whole ending. So slice it up.
+    let quiet = format!("asetnsamples=n=480:p=0,volume=volume=0:enable='{expr}'");
     if mode == "mute" {
-        return vec![format!("[{input}]volume=volume=0:enable='{expr}'[{output}]")];
+        return vec![format!("[{input}]{quiet}[{output}]")];
     }
+    // `sine` is quiet to begin with. This puts the tone a little under the voice, not lost below it.
     vec![
-        format!("[{input}]volume=volume=0:enable='{expr}'[{output}_m]"),
+        format!("[{input}]{quiet}[{output}_m]"),
         format!(
-            "sine=frequency=1000:sample_rate=48000:duration={:.3},aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.22,volume=volume=0:enable='not({expr})'[{output}_b]",
+            "sine=frequency=1000:sample_rate=48000:samples_per_frame=480:duration={:.3},aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.5,volume=volume=0:enable='not({expr})'[{output}_b]",
             total_dur.max(0.1)
         ),
         format!("[{output}_m][{output}_b]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[{output}]"),
@@ -1482,7 +1486,7 @@ mod tests {
         let none = censor_filters(&[], "bleep", 10.0, "a", "b");
         assert_eq!(none, vec!["[a]anull[b]".to_string()]);
         let mute = censor_filters(&[(1.0, 2.0)], "mute", 10.0, "a", "b");
-        assert_eq!(mute, vec!["[a]volume=volume=0:enable='between(t,1.000,2.000)'[b]".to_string()]);
+        assert_eq!(mute, vec!["[a]asetnsamples=n=480:p=0,volume=volume=0:enable='between(t,1.000,2.000)'[b]".to_string()]);
         let bleep = censor_filters(&[(1.0, 2.0), (3.0, 3.5)], "bleep", 10.0, "a", "b");
         assert_eq!(bleep.len(), 3);
         assert!(bleep[1].starts_with("sine=frequency=1000"));
