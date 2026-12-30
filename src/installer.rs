@@ -22,13 +22,98 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::AsyncWriteExt;
 
 pub const OLLAMA_URL: &str = "http://127.0.0.1:11434";
 const WHISPER_MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin";
 
+/// Nothing new for this long and a download has stopped. There's no limit on how long one may take, as
+/// long as it moves: some people wait hours for a big model.
+const STALL: Duration = Duration::from_secs(180);
+/// Between tries.
+const PAUSE: Duration = Duration::from_secs(5);
+
 static MANAGED_OLLAMA: LazyLock<Mutex<Option<Child>>> = LazyLock::new(|| Mutex::new(None));
+
+// ---------------------------------------------------------------------------
+// What went wrong, in words
+// ---------------------------------------------------------------------------
+
+/// Why a part didn't install. `Say` is already in words for the person. `Raw` came from a program or
+/// the system: it goes in the log, and [`Trouble::plain`] finds words for it.
+#[derive(Debug, PartialEq)]
+enum Trouble {
+    Say(String),
+    Raw(String),
+}
+
+impl From<String> for Trouble {
+    fn from(e: String) -> Self {
+        Trouble::Raw(e)
+    }
+}
+
+impl From<&str> for Trouble {
+    fn from(e: &str) -> Self {
+        Trouble::Raw(e.into())
+    }
+}
+
+impl From<std::io::Error> for Trouble {
+    fn from(e: std::io::Error) -> Self {
+        Trouble::Raw(e.to_string())
+    }
+}
+
+const OFFLINE: &str = "The internet didn't answer. Check that you're online, then try again.";
+const DROPPED: &str = "The download stopped partway. Check your internet, then try again.";
+const WAIT: &str = "The site it comes from is asking your connection to wait. Try again in an hour.";
+const NOT_THERE: &str = "The site it comes from didn't have it just now. Try again later.";
+const NO_ROOM: &str = "There isn't enough room on the disk. Make some space, then try again.";
+const NO_PROOF: &str = "Its makers haven't published a way to check this file, so CutLoop won't use it. Try again later.";
+const NOT_REAL: &str = "What arrived wasn't the file its makers published, so CutLoop threw it away. Try again.";
+const NO_BUILD: &str = "There's no version of it for this kind of computer right now. Try again another day.";
+
+/// `raw` for the log, `say` for the person.
+fn told(raw: impl std::fmt::Display, say: &str) -> Trouble {
+    tracing::warn!("{raw}");
+    Trouble::Say(say.into())
+}
+
+impl Trouble {
+    fn plain(self) -> String {
+        let e = match self {
+            Trouble::Say(s) => return s,
+            Trouble::Raw(e) => e,
+        };
+        tracing::warn!("install: {e}");
+        let l = e.to_lowercase();
+        let has = |w: &[&str]| w.iter().any(|x| l.contains(x));
+        // The system's own words can be in any language, but the numbers are always there.
+        if has(&["(os error 112)", "(os error 39)", "(os error 28)", "no space left", "not enough space"]) {
+            NO_ROOM.into()
+        } else if has(&["(os error 5)", "(os error 13)", "(os error 32)", "(os error 225)", "access is denied", "permission denied"]) {
+            "Something on this computer stopped CutLoop from saving it. That's often the antivirus. Try again, and if it keeps happening, allow CutLoop's folder there.".into()
+        } else {
+            "It didn't work this time. Try again.".into()
+        }
+    }
+}
+
+/// What each part is called on the page.
+pub fn part_name(id: &str) -> &'static str {
+    match id {
+        "ffmpeg" => "Video engine",
+        "yt_dlp" => "Link downloader",
+        "whisper" => "Listener",
+        "ollama" => "AI engine",
+        "models" => "AI models",
+        "cloudflared" => "Cloudflare's program",
+        "obsidian" => "Obsidian",
+        _ => "Something else",
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Tool locations
@@ -137,15 +222,121 @@ pub fn find_whisper_cli(dir: &Path) -> Option<PathBuf> {
     named(&exe_name("whisper-cli")).or_else(|| named(&exe_name("main")))
 }
 
-/// The listener is installed: both the program and its speech model are where the settings say.
+/// The listener is installed: both the program and its speech model are where the settings say, and
+/// the program starts.
 pub fn whisper_ready() -> bool {
     let s = load_settings();
     // A config pointing at the deprecated `main` stub (with `whisper-cli` next to it) needs repair.
     let stub = Path::new(&s.whisper_cpp_bin).file_stem().is_some_and(|n| n == "main")
         && Path::new(&s.whisper_cpp_bin).with_file_name(exe_name("whisper-cli")).is_file();
-    let bin_ok = !stub && !s.whisper_cpp_bin.is_empty() && (Path::new(&s.whisper_cpp_bin).is_file() || find_tool(&s.whisper_cpp_bin).is_some());
     let model_ok = !s.whisper_cpp_model.is_empty() && Path::new(&s.whisper_cpp_model).is_file();
-    bin_ok && model_ok
+    !stub && model_ok && listener_file(&s.whisper_cpp_bin).is_some_and(|b| listener_starts(&b))
+}
+
+/// The program a setting means: a file, or a name to look up.
+fn listener_file(bin: &str) -> Option<PathBuf> {
+    if bin.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(bin)).filter(|p| p.is_file()).or_else(|| find_tool(bin))
+}
+
+/// Listener programs that were tried, and whether they start on this computer. Remembered until
+/// CutLoop closes, so a page doesn't start one every time it's opened. A changed file is a new program.
+type Tried = HashMap<(PathBuf, u64, Option<SystemTime>), bool>;
+static TRIED: LazyLock<Mutex<Tried>> = LazyLock::new(Default::default);
+
+fn tried_key(bin: &Path) -> (PathBuf, u64, Option<SystemTime>) {
+    let m = std::fs::metadata(bin).ok();
+    (bin.to_path_buf(), m.as_ref().map_or(0, |m| m.len()), m.and_then(|m| m.modified().ok()))
+}
+
+fn remember_listener(bin: &Path, starts: bool) {
+    TRIED.lock().unwrap_or_else(|p| p.into_inner()).insert(tried_key(bin), starts);
+}
+
+/// Only CutLoop's own copy is started to find out. One the person set up is believed until a listen
+/// shows it can't start.
+fn listener_starts(bin: &Path) -> bool {
+    let mut tried = TRIED.lock().unwrap_or_else(|p| p.into_inner());
+    let key = tried_key(bin);
+    if let Some(known) = tried.get(&key) {
+        return *known;
+    }
+    if !bin.starts_with(tools_dir()) {
+        return true;
+    }
+    let why = match crate::util::cmd(bin).arg("--help").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        Err(e) => cannot_start(Err(&e)),
+        Ok(mut child) => {
+            let from = Instant::now();
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break cannot_start(Ok(status)),
+                    Ok(None) if from.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(20)),
+                    // Slow isn't broken. The first listen will tell.
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                }
+            }
+        }
+    };
+    if let Some(why) = why {
+        tracing::warn!(program = %bin.display(), "the listener can't start: {why}");
+    }
+    tried.insert(key, why.is_none());
+    why.is_none()
+}
+
+/// A listen just ran. If the program couldn't even start, say why, and stop calling it installed so
+/// it's offered again.
+pub fn listener_trouble(bin: &str, run: Result<std::process::ExitStatus, &std::io::Error>) -> Option<&'static str> {
+    let why = cannot_start(run)?;
+    if let Some(file) = listener_file(bin) {
+        remember_listener(&file, false);
+    }
+    Some(why)
+}
+
+/// Why a program can't start here, if that's what happened. It won't start next time either.
+/// Anything else that goes wrong says nothing about the program, like running out of memory.
+fn cannot_start(run: Result<std::process::ExitStatus, &std::io::Error>) -> Option<&'static str> {
+    const BLOCKED: &str = "Something on this computer won't let the listener start. That's often the antivirus. Allow CutLoop's folder there, then try again.";
+    const WRONG: &str = "This copy of the listener doesn't fit this computer. Try again to get a new one.";
+    const OLD: &str = "This computer's processor is too old for the listener.";
+    const LACKS: &str = if cfg!(windows) {
+        "Windows is missing a free part from Microsoft that the listener needs, called Visual C++ Redistributable. Get it from https://aka.ms/vs/17/release/vc_redist.x64.exe and install it, then try again."
+    } else {
+        "This computer is missing a system library that the listener needs."
+    };
+    match run {
+        Err(e) => match (cfg!(windows), e.raw_os_error()?) {
+            (true, 5 | 225 | 1260 | 4551) | (false, 13) => Some(BLOCKED),
+            (true, 193 | 216) | (false, 8) => Some(WRONG),
+            _ => None,
+        },
+        #[cfg(windows)]
+        Ok(s) => match s.code()? as u32 {
+            0xC000_0135 | 0xC000_0139 => Some(LACKS),
+            0xC000_007B => Some(WRONG),
+            0xC000_001D => Some(OLD),
+            0xC000_0022 => Some(BLOCKED),
+            _ => None,
+        },
+        #[cfg(not(windows))]
+        Ok(s) => {
+            use std::os::unix::process::ExitStatusExt;
+            match (s.signal(), s.code()) {
+                // SIGILL
+                (Some(4), _) => Some(OLD),
+                (_, Some(127)) => Some(LACKS),
+                _ => None,
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -210,6 +401,11 @@ fn local_ollama(url: &str) -> bool {
     url.contains("127.0.0.1:11434") || url.contains("localhost:11434")
 }
 
+/// Has the person set up an AI of their own to write with? Installing one here leaves it in charge.
+pub fn own_ai(s: &Settings) -> bool {
+    !uses_ollama(&s.editor_provider) || !local_ollama(&s.editor_base_url)
+}
+
 /// Does the Ollama here have the models CutLoop is set to ask for? With any other AI there's
 /// nothing to check.
 fn saved_models_here(s: &Settings, have: &[String]) -> bool {
@@ -221,8 +417,8 @@ fn saved_models_here(s: &Settings, have: &[String]) -> bool {
 /// key, unless they asked for these models by name.
 fn model_settings(s: &Settings, editor: (&str, bool), vision: (&str, bool)) -> HashMap<String, String> {
     let mut env = HashMap::new();
-    for (role, provider, (model, named)) in [("EDITOR", &s.editor_provider, editor), ("VISION", &s.vision_provider, vision)] {
-        if named || uses_ollama(provider) {
+    for (role, provider, url, (model, named)) in [("EDITOR", &s.editor_provider, &s.editor_base_url, editor), ("VISION", &s.vision_provider, &s.vision_base_url, vision)] {
+        if named || (uses_ollama(provider) && local_ollama(url)) {
             env.insert(format!("{role}_PROVIDER"), "ollama".to_string());
             env.insert(format!("{role}_BASE_URL"), format!("{OLLAMA_URL}/v1"));
             env.insert(format!("{role}_API_KEY"), "ollama".to_string());
@@ -244,13 +440,37 @@ fn model_fallbacks(primary: &str, vision: bool) -> Vec<String> {
     v
 }
 
+fn client() -> reqwest::ClientBuilder {
+    Client::builder().connect_timeout(Duration::from_secs(10)).user_agent(format!("CutLoop/{} installer", crate::updater::CURRENT_VERSION))
+}
+
 async fn http(timeout_s: u64) -> Result<Client, String> {
-    Client::builder()
-        .timeout(Duration::from_secs(timeout_s))
-        .connect_timeout(Duration::from_secs(10))
-        .user_agent(format!("CutLoop/{} installer", crate::updater::CURRENT_VERSION))
-        .build()
-        .map_err(|e| e.to_string())
+    client().timeout(Duration::from_secs(timeout_s)).build().map_err(|e| e.to_string())
+}
+
+/// Ask a site something small. A hiccup gets two more tries. Being told to wait doesn't, because
+/// asking again only makes the wait longer.
+async fn look_up(req: reqwest::RequestBuilder, pause: Duration) -> Result<reqwest::Response, Trouble> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let why = match req.try_clone().ok_or("this request can't be repeated")?.send().await {
+            Ok(r) if r.status().is_success() || r.status().is_redirection() => return Ok(r),
+            Ok(r) => {
+                let why = format!("{} answered {}", r.url(), r.status());
+                match r.status().as_u16() {
+                    403 | 429 => return Err(told(why, WAIT)),
+                    500..=599 => told(why, NOT_THERE),
+                    _ => return Err(told(why, NOT_THERE)),
+                }
+            }
+            Err(e) => told(e, OFFLINE),
+        };
+        if tries == 3 {
+            return Err(why);
+        }
+        tokio::time::sleep(pause).await;
+    }
 }
 
 pub async fn ollama_alive() -> bool {
@@ -261,8 +481,12 @@ pub async fn ollama_alive() -> bool {
 }
 
 pub async fn ollama_models() -> Vec<String> {
+    models_at(OLLAMA_URL).await
+}
+
+async fn models_at(ollama: &str) -> Vec<String> {
     let Ok(c) = http(5).await else { return Vec::new() };
-    let Ok(r) = c.get(format!("{OLLAMA_URL}/api/tags")).send().await else { return Vec::new() };
+    let Ok(r) = c.get(format!("{ollama}/api/tags")).send().await else { return Vec::new() };
     let v: Value = r.json().await.unwrap_or(json!({}));
     v["models"].as_array().map(|a| a.iter().filter_map(|m| m["name"].as_str().map(normalize_model)).collect()).unwrap_or_default()
 }
@@ -309,29 +533,27 @@ pub fn parse_release_assets(release: &Value) -> Vec<Asset> {
         .unwrap_or_default()
 }
 
-async fn github_release(repo: &str, tag: Option<&str>) -> Result<Vec<Asset>, String> {
-    let url = match tag {
-        Some(t) => format!("https://api.github.com/repos/{repo}/releases/tags/{t}"),
-        None => format!("https://api.github.com/repos/{repo}/releases/latest"),
-    };
-    let r = http(30).await?.get(&url).header("Accept", "application/vnd.github+json").send().await.map_err(|e| format!("GitHub unreachable: {e}"))?;
-    if !r.status().is_success() {
-        return Err(format!("GitHub API returned {} for {repo}", r.status()));
-    }
-    let v: Value = r.json().await.map_err(|e| e.to_string())?;
-    Ok(parse_release_assets(&v))
+async fn github(path: &str) -> Result<Value, Trouble> {
+    let url = format!("https://api.github.com/repos/{path}");
+    let r = look_up(http(30).await?.get(&url).header("Accept", "application/vnd.github+json"), PAUSE).await?;
+    r.json().await.map_err(|e| told(e, OFFLINE))
+}
+
+async fn github_release(repo: &str, tag: Option<&str>) -> Result<Vec<Asset>, Trouble> {
+    let which = tag.map_or("latest".to_string(), |t| format!("tags/{t}"));
+    Ok(parse_release_assets(&github(&format!("{repo}/releases/{which}")).await?))
 }
 
 /// Newest release (among the last 15) that actually ships `name`. Some projects (whisper.cpp)
 /// publish binaries on separate build releases while their tagged releases carry no assets.
-async fn github_recent_asset(repo: &str, name: &str) -> Result<(Vec<Asset>, Asset), String> {
-    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=15");
-    let r = http(30).await?.get(&url).header("Accept", "application/vnd.github+json").send().await.map_err(|e| format!("GitHub unreachable: {e}"))?;
-    if !r.status().is_success() {
-        return Err(format!("GitHub API returned {} for {repo}", r.status()));
-    }
-    let releases: Vec<Value> = r.json().await.map_err(|e| e.to_string())?;
-    find_asset_in_releases(&releases, name).ok_or(format!("No recent {repo} release ships {name}"))
+async fn github_recent_asset(repo: &str, name: &str) -> Result<(Vec<Asset>, Asset), Trouble> {
+    let releases = github(&format!("{repo}/releases?per_page=15")).await?;
+    find_asset_in_releases(releases.as_array().map_or(&[], Vec::as_slice), name).ok_or_else(|| told(format!("no recent {repo} release ships {name}"), NO_BUILD))
+}
+
+/// The file with this name, or words for when it's not there.
+fn asset_named<'a>(assets: &'a [Asset], name: &str) -> Result<&'a Asset, Trouble> {
+    assets.iter().find(|a| a.name == name).ok_or_else(|| told(format!("{name} isn't in the release"), NO_BUILD))
 }
 
 /// Pick the first (newest) release containing `name`.
@@ -353,54 +575,68 @@ pub fn whisper_asset_name() -> Option<&'static str> {
 }
 
 /// Expected SHA-256 for `asset`: the release's checksum file first, then GitHub's asset digest.
-async fn expected_sha(assets: &[Asset], asset: &Asset, checksum_file: Option<&str>) -> Option<String> {
-    if let Some(cf) = checksum_file.and_then(|n| assets.iter().find(|a| a.name == n))
-        && let Ok(c) = http(30).await
-            && let Ok(r) = c.get(&cf.url).send().await
-                && let Ok(txt) = r.text().await
-                    && let Some(h) = checksum_for(&txt, &asset.name) {
-                        return Some(h);
-                    }
-    asset.sha256.clone()
+/// Not being able to ask is an error. `None` means there really isn't one.
+async fn expected_sha(assets: &[Asset], asset: &Asset, checksum_file: Option<&str>) -> Result<Option<String>, Trouble> {
+    if let Some(cf) = checksum_file.and_then(|n| assets.iter().find(|a| a.name == n)) {
+        let listing = match look_up(http(30).await?.get(&cf.url), PAUSE).await {
+            Ok(r) => r.text().await.map_err(|e| told(e, OFFLINE)),
+            Err(e) => Err(e),
+        };
+        match listing {
+            Ok(txt) => {
+                if let Some(h) = checksum_for(&txt, &asset.name) {
+                    return Ok(Some(h));
+                }
+            }
+            Err(e) if asset.sha256.is_none() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(asset.sha256.clone())
 }
 
 /// Stream `url` to `dest`, verifying SHA-256. Progress is mapped into `[from, to]`.
-async fn download(ctx: &JobCtx, label: &str, url: &str, dest: &Path, expected: Option<&str>, from: f64, to: f64) -> Result<(), String> {
+async fn download(ctx: &JobCtx, label: &str, url: &str, dest: &Path, expected: Option<&str>, from: f64, to: f64) -> Result<(), Trouble> {
+    download_within(ctx, label, url, dest, expected, (from, to), STALL).await
+}
+
+async fn download_within(ctx: &JobCtx, label: &str, url: &str, dest: &Path, expected: Option<&str>, (from, to): (f64, f64), stall: Duration) -> Result<(), Trouble> {
     let Some(expected) = expected else {
-        return Err(format!("{label}: no published SHA-256 checksum — refusing an unverifiable download"));
+        return Err(told(format!("{label}: no published SHA-256 checksum, refusing an unverifiable download"), NO_PROOF));
     };
     if let Some(p) = dest.parent() {
-        tokio::fs::create_dir_all(p).await.map_err(|e| e.to_string())?;
+        tokio::fs::create_dir_all(p).await?;
     }
     let part = dest.with_extension("part");
-    let mut resp = http(3600).await?.get(url).send().await.map_err(|e| format!("{label}: download failed: {e}"))?;
+    let mut resp = client().read_timeout(stall).build().map_err(|e| e.to_string())?.get(url).send().await.map_err(|e| told(format!("{label}: {e}"), OFFLINE))?;
     if !resp.status().is_success() {
-        return Err(format!("{label}: download returned HTTP {}", resp.status()));
+        let say = if matches!(resp.status().as_u16(), 403 | 429) { WAIT } else { NOT_THERE };
+        return Err(told(format!("{label}: download returned HTTP {}", resp.status()), say));
     }
     let total = resp.content_length().unwrap_or(0);
-    let mut file = tokio::fs::File::create(&part).await.map_err(|e| e.to_string())?;
+    let mut file = tokio::fs::File::create(&part).await?;
     let mut hasher = Sha256::new();
     let mut done: u64 = 0;
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("{label}: download interrupted: {e}"))? {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| told(format!("{label}: download interrupted at {done} bytes: {e}"), DROPPED))? {
         hasher.update(&chunk);
-        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        file.write_all(&chunk).await?;
         done += chunk.len() as u64;
         if total > 0 {
             let frac = done as f64 / total as f64;
-            ctx.progress(from + (to - from) * frac, &format!("Downloading {label}: {:.0} / {:.0} MB", done as f64 / 1e6, total as f64 / 1e6));
+            ctx.progress(from + (to - from) * frac, &format!("{label}: {:.0} of {:.0} MB", done as f64 / 1e6, total as f64 / 1e6));
         }
     }
-    file.flush().await.map_err(|e| e.to_string())?;
+    file.flush().await?;
     drop(file);
     let actual = hex::encode(hasher.finalize());
     if actual != expected.to_ascii_lowercase() {
         let _ = tokio::fs::remove_file(&part).await;
-        return Err(format!("{label}: SHA-256 mismatch (expected {expected}, got {actual}) — download discarded"));
+        return Err(told(format!("{label}: SHA-256 mismatch (expected {expected}, got {actual}), download discarded"), NOT_REAL));
     }
     if dest.exists() {
         let _ = tokio::fs::remove_file(dest).await;
     }
-    tokio::fs::rename(&part, dest).await.map_err(|e| e.to_string())?;
+    tokio::fs::rename(&part, dest).await?;
     tracing::info!(file = %dest.display(), "verified download (sha256 {})", &actual[..12]);
     Ok(())
 }
@@ -530,11 +766,16 @@ fn brew_available() -> bool {
     find_tool("brew").is_some()
 }
 
-async fn brew_install(formula: &str) -> Result<(), String> {
-    let brew = find_tool("brew").ok_or("Homebrew not found")?;
-    let out = crate::util::tokio_cmd(brew).args(["install", formula]).output().await.map_err(|e| e.to_string())?;
-    if out.status.success() { Ok(()) } else { Err(format!("brew install {formula} failed: {}", String::from_utf8_lossy(&out.stderr).chars().take(200).collect::<String>())) }
+async fn brew_install(formula: &str) -> Result<(), Trouble> {
+    let brew = find_tool("brew").ok_or_else(|| Trouble::Say("This needs Homebrew on a Mac. Get it from https://brew.sh, then try again.".into()))?;
+    let out = crate::util::tokio_cmd(brew).args(["install", formula]).output().await?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(told(format!("brew install {formula} failed: {}", String::from_utf8_lossy(&out.stderr).chars().take(600).collect::<String>()), "Homebrew couldn't install it this time. Try again."))
 }
+
+const NO_LISTENER: &str = "There's no ready-made listener for this kind of computer. If you run a speech server, put its address in Studio, under Settings.";
 
 /// Status of every component (fast; no network except Ollama on localhost).
 pub async fn component_report() -> Value {
@@ -544,6 +785,9 @@ pub async fn component_report() -> Value {
     let alive = ollama_alive().await;
     let installed_models = if alive { ollama_models().await } else { Vec::new() };
     let has = |m: &str| installed_models.contains(&normalize_model(m));
+    let s = load_settings();
+    // What's in use counts. Somebody who picked another model, or got the next best one, is done.
+    let models_here = if own_ai(&s) { has(&editor) && has(&vision) } else { saved_models_here(&s, &installed_models) };
     let ffmpeg = ffmpeg_ready();
     let ollama_bin = find_tool("ollama").is_some();
     let os = std::env::consts::OS;
@@ -555,8 +799,8 @@ pub async fn component_report() -> Value {
         json!({"id": "yt_dlp", "name": "yt-dlp (downloads VODs & reference Shorts)", "required": true, "installed": find_tool("yt-dlp").is_some() && find_tool("deno").is_some(), "approx_mb": 62, "supported": true}),
         json!({"id": "ollama", "name": "Ollama (free local AI engine)", "required": true, "installed": ollama_bin || alive, "running": alive, "approx_mb": if cfg!(windows) { 1200 } else { 1600 }, "supported": true}),
         json!({"id": "whisper", "name": "Whisper speech-to-text (word captions)", "required": false, "installed": whisper_ready(), "approx_mb": 160, "supported": whisper_supported,
-               "note": if whisper_supported { "" } else if cfg!(target_os = "macos") { "The listener needs Homebrew on a Mac. Get it from https://brew.sh, then try again." } else { "No prebuilt whisper.cpp for this OS/CPU — point STT_BASE_URL at a faster-whisper server instead." }}),
-        json!({"id": "models", "name": if editor == vision { format!("Local AI ({editor}), writes and looks") } else { format!("Local AI ({editor} writes, {vision} looks)") }, "required": true, "installed": has(&editor) && has(&vision) && saved_models_here(&load_settings(), &installed_models),
+               "note": if whisper_supported { "" } else if cfg!(target_os = "macos") { "The listener needs Homebrew on a Mac. Get it from https://brew.sh, then try again." } else { NO_LISTENER }}),
+        json!({"id": "models", "name": if editor == vision { format!("Local AI ({editor}), writes and looks") } else { format!("Local AI ({editor} writes, {vision} looks)") }, "required": true, "installed": models_here,
                "editor_model": editor, "vision_model": vision, "approx_mb": (models_gb * 1000.0) as u64, "supported": true}),
         json!({"id": "cloudflared", "name": "Cloudflare Tunnel (optional — phone access outside Wi-Fi)", "required": false, "optional": true, "installed": find_tool("cloudflared").is_some(), "approx_mb": 40, "supported": true}),
         json!({"id": "obsidian", "name": "Obsidian (optional — a nice way to read CutLoop's notes)", "required": false, "optional": true, "installed": crate::library::obsidian_app().is_some(), "approx_mb": 340,
@@ -597,13 +841,13 @@ pub fn free_disk_gb(path: &Path) -> f64 {
         .unwrap_or(f64::MAX)
 }
 
-async fn install_ffmpeg(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
+async fn install_ffmpeg(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Trouble> {
     if ffmpeg_ready() {
         return Ok("already installed".into());
     }
     if cfg!(target_os = "macos") {
-        brew_install("ffmpeg-full").await.map_err(|e| format!("{e}. Install Homebrew (https://brew.sh) then retry."))?;
-        return if ffmpeg_ready() { Ok("installed with Homebrew".into()) } else { Err("Homebrew installed FFmpeg, but it can't draw captions".into()) };
+        brew_install("ffmpeg-full").await?;
+        return if ffmpeg_ready() { Ok("installed with Homebrew".into()) } else { Err(Trouble::Say("Homebrew installed one, but it can't draw captions.".into())) };
     }
     let name = if cfg!(windows) {
         "ffmpeg-master-latest-win64-gpl.zip"
@@ -612,20 +856,20 @@ async fn install_ffmpeg(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Stri
     } else {
         "ffmpeg-master-latest-linux64-gpl.tar.xz"
     };
-    ctx.step("FFmpeg: looking up the latest official BtbN build...");
+    ctx.step("Video engine: looking for the newest one");
     let assets = github_release("BtbN/FFmpeg-Builds", Some("latest")).await?;
-    let asset = assets.iter().find(|a| a.name == name).ok_or(format!("FFmpeg build {name} not found"))?;
-    let sha = expected_sha(&assets, asset, Some("checksums.sha256")).await;
+    let asset = asset_named(&assets, name)?;
+    let sha = expected_sha(&assets, asset, Some("checksums.sha256")).await?;
     let dl = tools_dir().join("downloads").join(name);
-    download(ctx, "FFmpeg", &asset.url, &dl, sha.as_deref(), from, to - 3.0).await?;
+    download(ctx, part_name("ffmpeg"), &asset.url, &dl, sha.as_deref(), from, to - 3.0).await?;
     let ex = tools_dir().join("downloads").join("ffmpeg-extract");
     let _ = tokio::fs::remove_dir_all(&ex).await;
     extract_any(&dl, &ex).await?;
-    tokio::fs::create_dir_all(tools_bin()).await.map_err(|e| e.to_string())?;
+    tokio::fs::create_dir_all(tools_bin()).await?;
     for b in ["ffmpeg", "ffprobe"] {
         let src = find_file(&ex, &exe_name(b)).ok_or(format!("{b} missing from the FFmpeg archive"))?;
         let dst = tools_bin().join(exe_name(b));
-        tokio::fs::copy(&src, &dst).await.map_err(|e| e.to_string())?;
+        tokio::fs::copy(&src, &dst).await?;
         make_executable(&dst);
     }
     let _ = tokio::fs::remove_dir_all(&ex).await;
@@ -633,12 +877,12 @@ async fn install_ffmpeg(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Stri
     Ok(format!("installed to {}", tools_bin().display()))
 }
 
-async fn install_ytdlp(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
+async fn install_ytdlp(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Trouble> {
     let mid = from + (to - from) * 0.3;
     let said = fetch_ytdlp(ctx, from, mid).await?;
     // Twitch and the rest work without it, so a hiccup here doesn't undo the downloader.
     if let Err(e) = install_deno(ctx, mid, to).await {
-        tracing::warn!("couldn't install the YouTube helper: {e}");
+        tracing::warn!("couldn't install the YouTube helper: {}", e.plain());
     }
     Ok(said)
 }
@@ -658,7 +902,7 @@ fn deno_asset_name() -> Option<&'static str> {
 
 /// YouTube makes downloaders run its own script before it hands over a video. yt-dlp uses Deno for
 /// that and finds it by itself once it sits in the tools folder.
-async fn install_deno(ctx: &JobCtx, from: f64, to: f64) -> Result<(), String> {
+async fn install_deno(ctx: &JobCtx, from: f64, to: f64) -> Result<(), Trouble> {
     static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = ONE.lock().await;
     if find_tool("deno").is_some() {
@@ -667,16 +911,16 @@ async fn install_deno(ctx: &JobCtx, from: f64, to: f64) -> Result<(), String> {
     let name = deno_asset_name().ok_or("no Deno build for this computer")?;
     ctx.step("Getting a small helper YouTube links need...");
     let assets = github_release("denoland/deno", None).await?;
-    let asset = assets.iter().find(|a| a.name == name).ok_or(format!("Deno build {name} not found"))?;
+    let asset = asset_named(&assets, name)?;
     let dl = tools_dir().join("downloads").join(name);
-    download(ctx, "the YouTube helper", &asset.url, &dl, asset.sha256.as_deref(), from, to).await?;
+    download(ctx, "YouTube helper", &asset.url, &dl, asset.sha256.as_deref(), from, to).await?;
     let ex = tools_dir().join("downloads").join("deno-extract");
     let _ = tokio::fs::remove_dir_all(&ex).await;
     extract_any(&dl, &ex).await?;
     let src = find_file(&ex, &exe_name("deno")).ok_or("deno missing from its archive")?;
-    tokio::fs::create_dir_all(tools_bin()).await.map_err(|e| e.to_string())?;
+    tokio::fs::create_dir_all(tools_bin()).await?;
     let dst = tools_bin().join(exe_name("deno"));
-    tokio::fs::copy(&src, &dst).await.map_err(|e| e.to_string())?;
+    tokio::fs::copy(&src, &dst).await?;
     make_executable(&dst);
     let _ = tokio::fs::remove_dir_all(&ex).await;
     let _ = tokio::fs::remove_file(&dl).await;
@@ -693,7 +937,7 @@ fn is_youtube(url: &str) -> bool {
 pub async fn ready_for_link(ctx: &JobCtx, url: &str) {
     if is_youtube(url) && find_tool("yt-dlp").is_some()
         && let Err(e) = install_deno(ctx, 1.0, 2.0).await {
-            tracing::warn!("couldn't install the YouTube helper: {e}");
+            tracing::warn!("couldn't install the YouTube helper: {}", e.plain());
         }
 }
 
@@ -712,7 +956,7 @@ pub async fn update_ytdlp() -> bool {
     after.is_some() && after != before
 }
 
-async fn fetch_ytdlp(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
+async fn fetch_ytdlp(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Trouble> {
     if find_tool("yt-dlp").is_some() {
         return Ok("already installed".into());
     }
@@ -725,19 +969,19 @@ async fn fetch_ytdlp(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String>
     } else {
         "yt-dlp_linux"
     };
-    ctx.step("yt-dlp: looking up the latest release...");
+    ctx.step("Link downloader: looking for the newest one");
     let assets = github_release("yt-dlp/yt-dlp", None).await?;
-    let asset = assets.iter().find(|a| a.name == name).ok_or(format!("yt-dlp asset {name} not found"))?;
-    let sha = expected_sha(&assets, asset, Some("SHA2-256SUMS")).await;
+    let asset = asset_named(&assets, name)?;
+    let sha = expected_sha(&assets, asset, Some("SHA2-256SUMS")).await?;
     let dst = tools_bin().join(exe_name("yt-dlp"));
-    download(ctx, "yt-dlp", &asset.url, &dst, sha.as_deref(), from, to).await?;
+    download(ctx, part_name("yt_dlp"), &asset.url, &dst, sha.as_deref(), from, to).await?;
     make_executable(&dst);
     Ok(format!("installed to {}", dst.display()))
 }
 
 /// Obsidian through the system's own package manager, so it comes from its maker and updates itself.
-async fn install_obsidian(ctx: &JobCtx) -> Result<String, String> {
-    ctx.step("Obsidian: installing (this can take a few minutes)...");
+async fn install_obsidian(ctx: &JobCtx) -> Result<String, Trouble> {
+    ctx.step("Obsidian: installing. This can take a few minutes.");
     let (bin, args): (&str, &[&str]) = if cfg!(windows) {
         ("winget", &["install", "--id", "Obsidian.Obsidian", "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"])
     } else if cfg!(target_os = "macos") {
@@ -749,15 +993,15 @@ async fn install_obsidian(ctx: &JobCtx) -> Result<String, String> {
         let _ = crate::util::tokio_cmd("flatpak").args(["remote-add", "--user", "--if-not-exists", "flathub", "https://dl.flathub.org/repo/flathub.flatpakrepo"]).output().await;
     }
     let run = crate::util::tokio_cmd(bin).args(args).stdin(Stdio::null()).kill_on_drop(true).output();
-    let out = tokio::time::timeout(Duration::from_secs(1200), run).await.map_err(|_| "It took too long".to_string())?.map_err(|e| e.to_string())?;
+    let out = tokio::time::timeout(Duration::from_secs(1200), run).await.map_err(|_| Trouble::Say("It took too long. Try again, or get it from https://obsidian.md/download".into()))??;
     if crate::library::obsidian_app().is_some() {
         return Ok("installed".into());
     }
     tracing::warn!(code = ?out.status.code(), "Obsidian didn't install");
-    Err("That didn't work. Get it from https://obsidian.md/download instead".into())
+    Err(Trouble::Say("That didn't work. Get it from https://obsidian.md/download instead.".into()))
 }
 
-async fn install_cloudflared(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
+async fn install_cloudflared(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Trouble> {
     if find_tool("cloudflared").is_some() {
         return Ok("already installed".into());
     }
@@ -773,10 +1017,10 @@ async fn install_cloudflared(ctx: &JobCtx, from: f64, to: f64) -> Result<String,
         "cloudflared-linux-amd64"
     };
     let assets = github_release("cloudflare/cloudflared", None).await?;
-    let asset = assets.iter().find(|a| a.name == name).ok_or(format!("cloudflared asset {name} not found"))?;
-    let sha = expected_sha(&assets, asset, None).await;
+    let asset = asset_named(&assets, name)?;
+    let sha = expected_sha(&assets, asset, None).await?;
     let dst = tools_bin().join(exe_name("cloudflared"));
-    download(ctx, "cloudflared", &asset.url, &dst, sha.as_deref(), from, to).await?;
+    download(ctx, part_name("cloudflared"), &asset.url, &dst, sha.as_deref(), from, to).await?;
     make_executable(&dst);
     Ok(format!("installed to {}", dst.display()))
 }
@@ -802,34 +1046,33 @@ fn ollama_asset_for<'a>(assets: &'a [Asset], os: &str, arm: bool) -> Option<&'a 
         .min_by_key(|a| a.name.len())
 }
 
-async fn install_ollama(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
+async fn install_ollama(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Trouble> {
     if find_tool("ollama").is_some() || ollama_alive().await {
         return Ok("already installed".into());
     }
     if cfg!(windows) && winget_available() {
-        ctx.step("Ollama: installing the official package with winget (this can take a few minutes)...");
+        ctx.step("AI engine: installing. This can take a few minutes.");
         let mut child = crate::util::tokio_cmd("winget")
             .args(["install", "--id", "Ollama.Ollama", "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+            .spawn()?;
         // winget reports no progress to us: show a live elapsed-time heartbeat with slowly creeping
         // progress so the wizard never looks frozen during the ~2 GB download + install.
         let started = std::time::Instant::now();
         let status = loop {
             tokio::select! {
-                s = child.wait() => break s.map_err(|e| e.to_string())?,
+                s = child.wait() => break s?,
                 _ = tokio::time::sleep(Duration::from_secs(3)) => {
                     let secs = started.elapsed().as_secs();
                     let creep = 1.0 - (-(secs as f64) / 240.0).exp();
-                    ctx.progress(from + (to - from) * 0.9 * creep, &format!("Ollama: downloading & installing the official package ({}:{:02} elapsed)...", secs / 60, secs % 60));
+                    ctx.progress(from + (to - from) * 0.9 * creep, &format!("AI engine: installing, {}:{:02} so far", secs / 60, secs % 60));
                 }
             }
         };
         if find_tool("ollama").is_some() {
-            ctx.progress(to, "Ollama installed");
+            ctx.progress(to, "AI engine: installed");
             return Ok("installed with winget (official package)".into());
         }
         tracing::warn!(code = ?status.code(), "winget Ollama install did not produce ollama.exe — falling back to the portable build");
@@ -838,19 +1081,19 @@ async fn install_ollama(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Stri
         brew_install("ollama").await?;
         return Ok("installed with Homebrew".into());
     }
-    ctx.step("Ollama: looking up the latest official release...");
+    ctx.step("AI engine: looking for the newest one");
     let assets = github_release("ollama/ollama", None).await?;
-    let asset = pick_ollama_asset(&assets).ok_or("No Ollama build published for this OS/architecture")?.clone();
+    let asset = pick_ollama_asset(&assets).ok_or_else(|| Trouble::Say(NO_BUILD.into()))?.clone();
     // `tar` needs a separate program for these. Say so before a big download, not after.
     if asset.name.ends_with(".tar.zst") && find_tool("zstd").is_none() {
-        return Err("Unpacking Ollama needs zstd, which isn't on this computer. Install it (on Debian or Ubuntu: sudo apt install zstd), then try again.".into());
+        return Err(Trouble::Say("Unpacking it needs zstd, which isn't on this computer. Install it (on Debian or Ubuntu: sudo apt install zstd), then try again.".into()));
     }
-    let sha = expected_sha(&assets, &asset, Some("sha256sum.txt")).await;
+    let sha = expected_sha(&assets, &asset, Some("sha256sum.txt")).await?;
     let dl = tools_dir().join("downloads").join(&asset.name);
-    download(ctx, "Ollama", &asset.url, &dl, sha.as_deref(), from, to - 3.0).await?;
+    download(ctx, part_name("ollama"), &asset.url, &dl, sha.as_deref(), from, to - 3.0).await?;
     let dest = tools_dir().join("ollama");
     let _ = tokio::fs::remove_dir_all(&dest).await;
-    ctx.step("Ollama: extracting...");
+    ctx.step("AI engine: unpacking");
     extract_any(&dl, &dest).await?;
     let _ = tokio::fs::remove_file(&dl).await;
     let bin = find_file(&dest, &exe_name("ollama")).ok_or("ollama binary missing from the archive")?;
@@ -909,105 +1152,179 @@ pub async fn autostart_ollama_if_configured() {
     }
 }
 
+/// Why a model didn't come.
+#[derive(Debug, PartialEq)]
+enum Pull {
+    /// Ollama's library doesn't have that name.
+    Missing,
+    Stopped(String),
+}
+
+impl Pull {
+    fn of(e: String) -> Pull {
+        let l = e.to_lowercase();
+        if l.contains("file does not exist") || l.contains("manifest unknown") || (l.contains("model") && l.contains("not found")) { Pull::Missing } else { Pull::Stopped(e) }
+    }
+}
+
+/// How long to wait: for something to move, and between tries.
+#[derive(Clone, Copy)]
+struct Patience {
+    stall: Duration,
+    pause: Duration,
+}
+const PATIENT: Patience = Patience { stall: STALL, pause: PAUSE };
+
 /// Pull one model with live progress (streams Ollama's NDJSON pull status).
-async fn pull_model(ctx: &JobCtx, model: &str, from: f64, to: f64) -> Result<(), String> {
-    let mut resp = http(7200)
-        .await?
-        .post(format!("{OLLAMA_URL}/api/pull"))
-        .json(&json!({"model": model, "stream": true}))
-        .send()
-        .await
-        .map_err(|e| format!("Ollama not reachable: {e}"))?;
+async fn pull_once(ctx: &JobCtx, ollama: &str, model: &str, from: f64, to: f64, stall: Duration) -> Result<(), Pull> {
+    let stopped = |e: reqwest::Error| Pull::Stopped(e.to_string());
+    let mut resp = client().build().map_err(stopped)?.post(format!("{ollama}/api/pull")).json(&json!({"model": model, "stream": true})).send().await.map_err(stopped)?;
     if !resp.status().is_success() {
-        return Err(format!("Ollama pull {model} returned HTTP {}", resp.status()));
+        let status = resp.status();
+        let said = resp.text().await.unwrap_or_default();
+        return Err(if status.as_u16() == 404 { Pull::Missing } else { Pull::of(format!("HTTP {status}: {said}")) });
     }
     let mut buf = String::new();
-    let mut last_err: Option<String> = None;
-    let mut success = false;
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("pull interrupted: {e}"))? {
+    // Ollama keeps talking while its own download stands still, so what counts is whether the
+    // numbers change.
+    let (mut last, mut moved) = ((String::new(), 0.0), Instant::now());
+    let mut downloading = true;
+    loop {
+        // Checking a big model afterwards is silent, and takes minutes on a slow disk.
+        let wait = if downloading { stall } else { stall * 5 };
+        let chunk = match tokio::time::timeout(wait.saturating_sub(moved.elapsed()), resp.chunk()).await {
+            Err(_) => return Err(Pull::Stopped(format!("nothing moved for {} s", wait.as_secs()))),
+            Ok(c) => c.map_err(stopped)?,
+        };
+        let Some(chunk) = chunk else { return Err(Pull::Stopped("it ended early".into())) };
         buf.push_str(&String::from_utf8_lossy(&chunk));
         while let Some(i) = buf.find('\n') {
             let line: String = buf.drain(..=i).collect();
             let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
             if let Some(e) = v["error"].as_str() {
-                last_err = Some(e.to_string());
+                return Err(Pull::of(e.to_string()));
             }
             let status = v["status"].as_str().unwrap_or("");
             if status == "success" {
-                success = true;
+                return Ok(());
             }
-            if let (Some(t), Some(c)) = (v["total"].as_f64(), v["completed"].as_f64()) {
-                if t > 0.0 {
-                    ctx.progress(from + (to - from) * (c / t), &format!("Pulling {model}: {:.1} / {:.1} GB", c / 1e9, t / 1e9));
-                }
-            } else if !status.is_empty() {
-                ctx.progress(from, &format!("{model}: {status}"));
+            let (total, done) = (v["total"].as_f64().unwrap_or(0.0), v["completed"].as_f64().unwrap_or(0.0));
+            downloading = total > 0.0;
+            if last != (status.to_string(), done) {
+                (last, moved) = ((status.to_string(), done), Instant::now());
+            }
+            // The other pieces are tiny, and would only make the bar jump.
+            if total > 5e7 {
+                ctx.progress(from + (to - from) * (done / total), &format!("AI models: {:.1} of {:.1} GB", done / 1e9, total / 1e9));
+            } else if status.starts_with("verifying") {
+                ctx.progress(to, "AI models: checking that it all arrived");
             }
         }
     }
-    match (success, last_err) {
-        (true, _) => Ok(()),
-        (false, Some(e)) => Err(e),
-        (false, None) => Err(format!("Ollama pull of {model} ended without success")),
+}
+
+/// Get one model. Ollama carries on where it stopped, so a dropped connection is worth trying again.
+async fn pull_model(ctx: &JobCtx, ollama: &str, model: &str, from: f64, to: f64, p: Patience) -> Result<(), Pull> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match pull_once(ctx, ollama, model, from, to, p.stall).await {
+            Err(Pull::Stopped(e)) => {
+                tracing::warn!(model, tries, "the model stopped downloading: {e}");
+                if tries == 3 {
+                    return Err(Pull::Stopped(e));
+                }
+            }
+            r => return r,
+        }
+        tokio::time::sleep(p.pause).await;
     }
 }
 
-async fn install_models(ctx: &JobCtx, editor: &str, vision: &str, from: f64, to: f64) -> Result<(String, String), String> {
-    ensure_ollama_running().await?;
-    let have = ollama_models().await;
-    let need_gb: f64 = [editor, vision][..if editor == vision { 1 } else { 2 }].iter().filter(|m| !have.contains(&normalize_model(m))).map(|m| approx_model_gb(m)).sum();
-    let free = free_disk_gb(&home_dir());
-    if need_gb > 0.0 && free < need_gb + 3.0 {
-        return Err(format!("Not enough disk space for the AI models: need ~{need_gb:.0} GB + 3 GB headroom, only {free:.0} GB free"));
+fn pull_trouble(e: String) -> Trouble {
+    let l = e.to_lowercase();
+    if l.contains("newer version of ollama") {
+        return Trouble::Say("The AI engine on this computer is too old for this model. Update Ollama from https://ollama.com/download, then try again.".into());
+    }
+    if l.contains("no space left") || l.contains("not enough space") {
+        return Trouble::Say(NO_ROOM.into());
+    }
+    Trouble::Say("The download stopped. Try again, and it carries on from there.".into())
+}
+
+/// Get one model by name, for the Studio's own button.
+pub async fn pull_named(model: &str) -> Result<(), String> {
+    match pull_model(&JobCtx::detached(), OLLAMA_URL, model, 0.0, 100.0, PATIENT).await {
+        Ok(()) => Ok(()),
+        Err(Pull::Missing) => Err(format!("Ollama doesn't have a model called {model}. Check the name.")),
+        Err(Pull::Stopped(_)) if !ollama_alive().await => Err("Ollama isn't running on this computer. Open it, then try again.".into()),
+        Err(Pull::Stopped(e)) => Err(pull_trouble(e).plain()),
+    }
+}
+
+/// The first of these that's here or can be had. Only a name Ollama doesn't know moves on to the
+/// next one: a bad connection is no reason to start a different big download.
+async fn first_there_is(ctx: &JobCtx, ollama: &str, names: Vec<String>, from: f64, to: f64, p: Patience) -> Result<String, Trouble> {
+    let have = models_at(ollama).await;
+    for name in names {
+        if have.contains(&normalize_model(&name)) {
+            return Ok(name);
+        }
+        ctx.step(&format!("AI models: getting {name}"));
+        match pull_model(ctx, ollama, &name, from, to, p).await {
+            Ok(()) => return Ok(name),
+            Err(Pull::Missing) => tracing::warn!(model = %name, "Ollama doesn't have this one, trying the next"),
+            Err(Pull::Stopped(e)) => return Err(pull_trouble(e)),
+        }
+    }
+    Err(Trouble::Say("Ollama doesn't have any of the models CutLoop knows. Update CutLoop, then try again.".into()))
+}
+
+/// Get the model that writes and the one that looks. When that's the same one, it's fetched once and
+/// does both.
+async fn get_models(ctx: &JobCtx, ollama: &str, editor: &str, vision: &str, from: f64, to: f64, p: Patience) -> Result<(String, String), Trouble> {
+    if normalize_model(editor) == normalize_model(vision) {
+        let both = first_there_is(ctx, ollama, model_fallbacks(vision, true), from, to, p).await?;
+        return Ok((both.clone(), both));
     }
     let mid = from + (to - from) * 0.6;
-    let mut chosen = Vec::new();
-    for (role, primary, (a, b), vision_role) in [("editor", editor, (from, mid), false), ("VL Eyes", vision, (mid, to), true)] {
-        let mut ok_name = None;
-        let mut errors = Vec::new();
-        for cand in model_fallbacks(primary, vision_role) {
-            if ollama_models().await.contains(&normalize_model(&cand)) {
-                ok_name = Some(cand);
-                break;
-            }
-            ctx.step(&format!("Pulling {role} model {cand}..."));
-            match pull_model(ctx, &cand, a, b).await {
-                Ok(()) => {
-                    ok_name = Some(cand);
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!(model = %cand, error = %e, "model pull failed, trying fallback");
-                    errors.push(format!("{cand}: {e}"));
-                }
-            }
-        }
-        chosen.push(ok_name.ok_or_else(|| format!("Could not pull a {role} model ({})", errors.join("; ")))?);
-    }
-    Ok((chosen[0].clone(), chosen[1].clone()))
+    let writes = first_there_is(ctx, ollama, model_fallbacks(editor, false), from, mid, p).await?;
+    let looks = first_there_is(ctx, ollama, model_fallbacks(vision, true), mid, to, p).await?;
+    Ok((writes, looks))
 }
 
-async fn install_whisper(ctx: &JobCtx, from: f64, to: f64) -> Result<String, String> {
+async fn install_models(ctx: &JobCtx, editor: &str, vision: &str, from: f64, to: f64) -> Result<(String, String), Trouble> {
+    if let Err(e) = ensure_ollama_running().await {
+        let say = if find_tool("ollama").is_none() { "They need the AI engine, and that isn't here yet. Install it first." } else { "The AI engine didn't start. Restart this computer, then try again." };
+        return Err(told(e, say));
+    }
+    let have = ollama_models().await;
+    let mut need: Vec<String> = [editor, vision].map(normalize_model).into_iter().filter(|m| !have.contains(m)).collect();
+    need.dedup();
+    let need_gb: f64 = need.iter().map(|m| approx_model_gb(m)).sum();
+    let free = free_disk_gb(&home_dir());
+    if need_gb > 0.0 && free < need_gb + 3.0 {
+        return Err(Trouble::Say(format!("They need about {need_gb:.0} GB, with 3 GB to spare, and this disk has {free:.0} GB free. Make some space, then try again.")));
+    }
+    get_models(ctx, OLLAMA_URL, editor, vision, from, to, PATIENT).await
+}
+
+async fn install_whisper(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Trouble> {
     if whisper_ready() {
         return Ok("already installed".into());
     }
     let dir = whisper_dir();
-    tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
-    let bin = if let Some(name) = whisper_asset_name() {
+    tokio::fs::create_dir_all(&dir).await?;
+    let third = from + (to - from) * 0.3;
+    // One that's already here may be the one that doesn't work, so it gets one replacement.
+    let mut old = false;
+    let mut bin = if let Some(name) = whisper_asset_name() {
         match find_whisper_cli(&dir) {
-            Some(b) => b,
-            None => {
-                ctx.step("Whisper: looking up the newest whisper.cpp build...");
-                let (assets, asset) = github_recent_asset("ggml-org/whisper.cpp", name).await?;
-                let sha = expected_sha(&assets, &asset, None).await;
-                let dl = tools_dir().join("downloads").join(name);
-                download(ctx, "whisper.cpp", &asset.url, &dl, sha.as_deref(), from, from + (to - from) * 0.3).await?;
-                extract_any(&dl, &dir).await?;
-                let _ = tokio::fs::remove_file(&dl).await;
-                let b = find_whisper_cli(&dir).ok_or("whisper-cli missing from the whisper.cpp archive")?;
-                make_executable(&b);
+            Some(b) => {
+                old = true;
                 b
             }
+            None => fetch_listener(ctx, name, from, third).await?,
         }
     } else if cfg!(target_os = "macos") {
         if find_tool("whisper-cli").is_none() {
@@ -1015,14 +1332,22 @@ async fn install_whisper(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Str
         }
         find_tool("whisper-cli").ok_or("whisper-cli not found after brew install")?
     } else {
-        return Err("No prebuilt whisper.cpp for this OS/CPU — set STT_BASE_URL to a faster-whisper / whisper.cpp server for captions".into());
+        return Err(Trouble::Say(NO_LISTENER.into()));
     };
     let model = whisper_model_path();
     if !model.is_file() {
-        ctx.step("Whisper: downloading the speech model (ggml-base, ~142 MB)...");
-        let sha = huggingface_lfs_sha(WHISPER_MODEL_URL).await;
-        download(ctx, "Whisper model", WHISPER_MODEL_URL, &model, sha.as_deref(), from + (to - from) * 0.3, to).await?;
+        let sha = huggingface_lfs_sha(WHISPER_MODEL_URL, PAUSE).await?;
+        download(ctx, part_name("whisper"), WHISPER_MODEL_URL, &model, sha.as_deref(), third, to).await?;
     }
+    ctx.step("Listener: trying it out");
+    let mut tried = try_listener(&bin, &model).await;
+    if let (true, Err(e), Some(name)) = (old, &tried, whisper_asset_name()) {
+        tracing::warn!("the listener that was here doesn't work, getting a new one: {e}");
+        bin = fetch_listener(ctx, name, third, to).await?;
+        ctx.step("Listener: trying it out");
+        tried = try_listener(&bin, &model).await;
+    }
+    tried.map_err(Trouble::Say)?;
     let mut env = HashMap::new();
     env.insert("STT_PROVIDER".to_string(), "whisper_cpp".to_string());
     env.insert("WHISPER_CPP_BIN".to_string(), bin.to_string_lossy().to_string());
@@ -1031,13 +1356,99 @@ async fn install_whisper(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Str
     Ok(format!("whisper.cpp ready ({})", bin.display()))
 }
 
-/// Hugging Face publishes an LFS file's SHA-256 as `X-Linked-Etag` on the resolve URL.
-async fn huggingface_lfs_sha(url: &str) -> Option<String> {
-    let c = Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build().ok()?;
-    let r = c.head(url).send().await.ok()?;
-    let tag = r.headers().get("x-linked-etag").or_else(|| r.headers().get("etag"))?.to_str().ok()?;
+/// Get the listener program into its folder.
+async fn fetch_listener(ctx: &JobCtx, name: &str, from: f64, to: f64) -> Result<PathBuf, Trouble> {
+    ctx.step("Listener: looking for the newest one");
+    let (assets, asset) = github_recent_asset("ggml-org/whisper.cpp", name).await?;
+    let sha = expected_sha(&assets, &asset, None).await?;
+    let dl = tools_dir().join("downloads").join(name);
+    download(ctx, part_name("whisper"), &asset.url, &dl, sha.as_deref(), from, to).await?;
+    let dir = whisper_dir();
+    extract_any(&dl, &dir).await?;
+    let _ = tokio::fs::remove_file(&dl).await;
+    let b = find_whisper_cli(&dir).ok_or("whisper-cli missing from the whisper.cpp archive")?;
+    make_executable(&b);
+    Ok(b)
+}
+
+/// Let the listener hear two seconds of silence, to know it works before anybody counts on it. If it
+/// doesn't, CutLoop's own copy of the program goes, so the next try starts with a new one. The speech
+/// model stays: it's the big part, and it was checked when it came. The error is for the person.
+#[doc(hidden)]
+pub async fn try_listener(bin: &Path, model: &Path) -> Result<(), String> {
+    let heard = hear_silence(bin, model).await;
+    // Remembered either way, in case the file can't be deleted.
+    remember_listener(bin, heard.is_ok());
+    let Err(e) = heard else { return Ok(()) };
+    let dir = whisper_dir();
+    if bin.starts_with(&dir) {
+        for f in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|f| f.path()) {
+            if f.is_dir() {
+                let _ = std::fs::remove_dir_all(&f);
+            } else if f.extension().is_none_or(|x| x != "bin") {
+                let _ = std::fs::remove_file(&f);
+            }
+        }
+    }
+    Err(e.plain())
+}
+
+async fn hear_silence(bin: &Path, model: &Path) -> Result<(), Trouble> {
+    let dir = tempfile::tempdir()?;
+    let (wav, out) = (dir.path().join("silence.wav"), dir.path().join("heard"));
+    std::fs::write(&wav, silence(2))?;
+    let run = crate::util::tokio_cmd(bin)
+        .arg("-m")
+        .arg(model)
+        .arg("-f")
+        .arg(&wav)
+        .args(["-l", "en", "-ml", "1", "-sow", "-oj", "-of"])
+        .arg(&out)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    // It has to read the whole speech model first, and that's slow on an old disk.
+    let ran = tokio::time::timeout(Duration::from_secs(300), run).await.map_err(|_| Trouble::Say("The listener was too slow to answer. Close what you're not using, then try again.".into()))?;
+    if let Some(why) = cannot_start(ran.as_ref().map(|o| o.status)) {
+        return Err(told(format!("the listener can't start: {:?}", ran.map(|o| o.status)), why));
+    }
+    const DEAF: &str = "The listener arrived, but it doesn't work on this computer. Try again to get a new copy.";
+    let o = ran.map_err(|e| told(e, DEAF))?;
+    let heard = std::fs::read(out.with_extension("json")).ok().and_then(|b| serde_json::from_str::<Value>(&String::from_utf8_lossy(&b)).ok());
+    if o.status.success() && heard.is_some_and(|v| v["transcription"].is_array()) {
+        return Ok(());
+    }
+    Err(told(format!("the listener ended with {}: {}", o.status, String::from_utf8_lossy(&o.stderr).chars().take(600).collect::<String>()), DEAF))
+}
+
+/// A sound file with nothing in it, the way the listener wants them: 16 bits, 16 kHz, one channel.
+fn silence(seconds: u32) -> Vec<u8> {
+    let data = seconds * 32_000;
+    let mut w = Vec::with_capacity(44 + data as usize);
+    w.extend(b"RIFF");
+    w.extend((36 + data).to_le_bytes());
+    w.extend(b"WAVEfmt ");
+    w.extend(16u32.to_le_bytes());
+    w.extend(1u16.to_le_bytes());
+    w.extend(1u16.to_le_bytes());
+    w.extend(16_000u32.to_le_bytes());
+    w.extend(32_000u32.to_le_bytes());
+    w.extend(2u16.to_le_bytes());
+    w.extend(16u16.to_le_bytes());
+    w.extend(b"data");
+    w.extend(data.to_le_bytes());
+    w.resize(44 + data as usize, 0);
+    w
+}
+
+/// Hugging Face publishes an LFS file's SHA-256 as `X-Linked-Etag` on the resolve URL. `None` when it
+/// answered without one, which is not the same as not answering.
+async fn huggingface_lfs_sha(url: &str, pause: Duration) -> Result<Option<String>, Trouble> {
+    let c = client().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
+    let r = look_up(c.head(url), pause).await?;
+    let tag = r.headers().get("x-linked-etag").or_else(|| r.headers().get("etag")).and_then(|t| t.to_str().ok()).unwrap_or("");
     let h = tag.trim_matches('"').trim_start_matches("W/").trim_matches('"').to_ascii_lowercase();
-    (h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())).then_some(h)
+    Ok((h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())).then_some(h))
 }
 
 /// Parts somebody asked for that can't be installed on this computer, each with the reason.
@@ -1080,17 +1491,18 @@ pub async fn in_turn<F: Future<Output = Result<String, String>>>(ctx: &JobCtx, o
         PAST_ESSENTIALS.store(!order[i..].iter().any(|c| ESSENTIALS.contains(c)), Ordering::Relaxed);
         let from = at / total * 100.0;
         at += weight(c);
-        ctx.progress(from, &format!("Installing {c}..."));
+        let name = part_name(c);
+        ctx.progress(from, &format!("{name}: starting"));
         match put_in(c, from, at / total * 100.0).await {
             Ok(msg) => {
                 tracing::info!(component = c, "{msg}");
-                ctx.step(&format!("✓ {c}: {msg}"));
+                ctx.step(&format!("{name}: installed"));
                 installed.push(json!({"id": c, "detail": msg}));
             }
             Err(e) => {
                 tracing::warn!(component = c, error = %e, "install failed");
-                ctx.step(&format!("✗ {c}: {e}"));
-                failed.push(json!({"id": c, "error": e}));
+                ctx.step(&format!("{name}: {e}"));
+                failed.push(json!({"id": c, "name": name, "error": e}));
             }
         }
     }
@@ -1101,7 +1513,7 @@ pub async fn in_turn<F: Future<Output = Result<String, String>>>(ctx: &JobCtx, o
 /// Continues past individual failures and reports each one.
 pub async fn install(ctx: &JobCtx, requested: &[String], editor: Option<&str>, vision: Option<&str>) -> Result<Value, String> {
     let report = component_report().await;
-    let missing: Vec<String> = report["components"]
+    let mut missing: Vec<String> = report["components"]
         .as_array()
         .cloned()
         .unwrap_or_default()
@@ -1112,6 +1524,10 @@ pub async fn install(ctx: &JobCtx, requested: &[String], editor: Option<&str>, v
         .collect();
     let comp = |id: &str| report["components"].as_array().and_then(|a| a.iter().find(|c| c["id"] == id).cloned()).unwrap_or(json!({}));
     let (editor_named, vision_named) = (editor.is_some(), vision.is_some());
+    // Having a model doesn't mean having the one that was asked for by name.
+    if (editor_named || vision_named) && requested.iter().any(|r| r == "models") && !missing.iter().any(|m| m == "models") {
+        missing.push("models".into());
+    }
     let editor = editor.map(String::from).unwrap_or_else(|| comp("models")["editor_model"].as_str().unwrap_or("qwen3:8b").to_string());
     let vision = vision.map(String::from).unwrap_or_else(|| comp("models")["vision_model"].as_str().unwrap_or("qwen2.5vl:7b").to_string());
 
@@ -1130,27 +1546,31 @@ pub async fn install(ctx: &JobCtx, requested: &[String], editor: Option<&str>, v
     let named = (editor_named, vision_named);
     let (editor, vision) = (editor.as_str(), vision.as_str());
     let (installed, mut failed) = in_turn(ctx, &order, |c, from, to| async move {
-        match c {
+        let done: Result<String, Trouble> = match c {
             "ffmpeg" => install_ffmpeg(ctx, from, to).await,
             "yt_dlp" => install_ytdlp(ctx, from, to).await,
             "ollama" => install_ollama(ctx, from, to).await,
             "whisper" => install_whisper(ctx, from, to).await,
             "cloudflared" => install_cloudflared(ctx, from, to).await,
             "obsidian" => install_obsidian(ctx).await,
-            "models" => {
-                let (e, v) = install_models(ctx, editor, vision, from, to).await?;
-                let env = model_settings(&load_settings(), (e.as_str(), named.0), (v.as_str(), named.1));
-                save_env_updates(&env).map(|_| format!("editor {e} + VL Eyes {v} ready"))
-            }
+            "models" => match install_models(ctx, editor, vision, from, to).await {
+                Ok((e, v)) => {
+                    let env = model_settings(&load_settings(), (e.as_str(), named.0), (v.as_str(), named.1));
+                    save_env_updates(&env).map(|_| format!("{e} writes, {v} looks")).map_err(Trouble::Raw)
+                }
+                Err(e) => Err(e),
+            },
             _ => Ok("skipped".into()),
-        }
+        };
+        done.map_err(Trouble::plain)
     })
     .await;
-    failed.splice(0..0, cannot.into_iter().map(|(id, why)| json!({"id": id, "error": why})));
-    let summary = if failed.is_empty() {
-        format!("Installed {} component(s) — CutLoop is ready", installed.len())
-    } else {
-        format!("Installed {}, {} failed: {}", installed.len(), failed.len(), failed.iter().filter_map(|f| f["id"].as_str()).collect::<Vec<_>>().join(", "))
+    failed.splice(0..0, cannot.into_iter().map(|(id, why)| json!({"id": id, "name": part_name(&id), "error": why})));
+    let names = |l: &[Value]| l.iter().map(|x| part_name(x["id"].as_str().unwrap_or(""))).collect::<Vec<_>>().join(", ");
+    let summary = match (installed.is_empty(), failed.is_empty()) {
+        (_, true) => format!("Installed: {}.", names(&installed)),
+        (true, false) => format!("These didn't install: {}.", names(&failed)),
+        _ => format!("Installed: {}. These didn't install: {}.", names(&installed), names(&failed)),
     };
     Ok(json!({"installed": installed, "failed": failed, "summary": summary, "engine": "installer"}))
 }
@@ -1161,8 +1581,8 @@ pub async fn job_install(ctx: &JobCtx, payload: &Value) -> Result<Value, String>
     let res = install(ctx, &requested, payload["editor_model"].as_str().filter(|s| !s.is_empty()), payload["vision_model"].as_str().filter(|s| !s.is_empty())).await?;
     if res["failed"].as_array().is_some_and(|f| !f.is_empty()) && res["installed"].as_array().is_some_and(|i| i.is_empty()) {
         // Nothing worked, so say why, not only which ones.
-        let why: Vec<String> = res["failed"].as_array().into_iter().flatten().map(|f| format!("{} ({})", f["id"].as_str().unwrap_or(""), f["error"].as_str().unwrap_or(""))).collect();
-        return Err(format!("These didn't install: {}", why.join(", ")));
+        let why: Vec<String> = res["failed"].as_array().into_iter().flatten().map(|f| format!("{}: {}", f["name"].as_str().unwrap_or(""), f["error"].as_str().unwrap_or(""))).collect();
+        return Err(why.join(" "));
     }
     Ok(res)
 }
@@ -1321,6 +1741,173 @@ mod tests {
         assert!(!saved_models_here(&with("ollama", "qwen3.5:4b", "qwen2.5vl:7b"), &have));
         assert!(saved_models_here(&with("ollama", "qwen3.5:4b", "qwen3.5:4b"), &have));
         assert!(saved_models_here(&with("anthropic", "claude", "qwen2.5vl:7b"), &have), "someone else's AI isn't Ollama's to have");
+    }
+
+    /// One line of what Ollama says, and how long after the one before.
+    type Said = (u64, Value);
+
+    /// Stands in for Ollama. `says` gets the model and how often it was asked for. Whatever it says,
+    /// the connection just ends after the last line.
+    async fn ollama(says: impl Fn(&str, usize) -> Vec<Said> + Send + Sync + 'static) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+        use axum::{Json, Router, body::Body, routing::{get, post}};
+        let asked: std::sync::Arc<Mutex<Vec<String>>> = Default::default();
+        let (log, says) = (asked.clone(), std::sync::Arc::new(says));
+        let pull = move |Json(b): Json<Value>| {
+            let (log, says) = (log.clone(), says.clone());
+            async move {
+                let model = b["model"].as_str().unwrap().to_string();
+                let nth = { let mut l = log.lock().unwrap(); l.push(model.clone()); l.iter().filter(|m| **m == model).count() };
+                let lines = futures_util::stream::iter(says(&model, nth));
+                Body::from_stream(futures_util::StreamExt::then(lines, |(ms, v)| async move {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    Ok::<_, std::io::Error>(format!("{v}\n"))
+                }))
+            }
+        };
+        let app = Router::new().route("/api/tags", get(async || Json(json!({"models": []})))).route("/api/pull", post(pull));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (at, asked)
+    }
+
+    fn part_way(mb: u64) -> Value {
+        json!({"status": "pulling abc", "total": 6_550_000_000u64, "completed": mb * 1_000_000})
+    }
+
+    const QUICK: Patience = Patience { stall: Duration::from_secs(1), pause: Duration::from_millis(1) };
+
+    async fn models(at: &str, editor: &str, vision: &str) -> Result<(String, String), Trouble> {
+        get_models(&JobCtx::detached(), at, editor, vision, 0.0, 100.0, QUICK).await
+    }
+
+    #[tokio::test]
+    async fn a_dropped_model_carries_on_with_the_same_one() {
+        let (at, asked) = ollama(|_, nth| if nth == 1 { vec![(0, part_way(5000))] } else { vec![(0, part_way(6000)), (0, json!({"status": "success"}))] }).await;
+        assert_eq!(models(&at, "qwen3.5:9b", "qwen3.5:9b").await, Ok(("qwen3.5:9b".into(), "qwen3.5:9b".into())));
+        assert_eq!(*asked.lock().unwrap(), ["qwen3.5:9b", "qwen3.5:9b"], "once more, and once for both jobs");
+
+        // It never gets through. That's no reason to start a different big download.
+        let (at, asked) = ollama(|_, _| vec![(0, json!({"error": "max retries exceeded: read tcp 10.0.0.2:5511: connection reset"}))]).await;
+        let why = models(&at, "qwen3.5:9b", "qwen3.5:9b").await.unwrap_err().plain();
+        assert!(why.contains("carries on from there") && !why.contains("tcp"), "{why}");
+        assert_eq!(*asked.lock().unwrap(), ["qwen3.5:9b"; 3]);
+    }
+
+    #[tokio::test]
+    async fn only_a_model_that_does_not_exist_is_replaced() {
+        let (at, asked) = ollama(|m, _| vec![(0, if m == "gone:9b" { json!({"error": "pull model manifest: file does not exist"}) } else { json!({"status": "success"}) })]).await;
+        assert_eq!(models(&at, "gone:9b", "gone:9b").await, Ok(("qwen3-vl:4b-instruct".into(), "qwen3-vl:4b-instruct".into())));
+        assert_eq!(*asked.lock().unwrap(), ["gone:9b", "qwen3-vl:4b-instruct"]);
+        // Two different ones are still two downloads.
+        asked.lock().unwrap().clear();
+        assert_eq!(models(&at, "writes:1b", "looks:1b").await, Ok(("writes:1b".into(), "looks:1b".into())));
+        assert_eq!(*asked.lock().unwrap(), ["writes:1b", "looks:1b"]);
+    }
+
+    #[tokio::test]
+    async fn slow_is_fine_and_stuck_is_not() {
+        // Longer than the wait, but always moving.
+        let (at, asked) = ollama(|_, _| (1..=10).map(|i| (150, part_way(i * 100))).chain([(0, json!({"status": "success"}))]).collect()).await;
+        assert!(models(&at, "a:1b", "a:1b").await.is_ok());
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        // Ollama keeps talking, but nothing arrives.
+        let (at, asked) = ollama(|_, nth| if nth == 1 { (0..200).map(|_| (50, part_way(7))).collect() } else { vec![(0, json!({"status": "success"}))] }).await;
+        let from = Instant::now();
+        assert!(models(&at, "a:1b", "a:1b").await.is_ok());
+        assert!(asked.lock().unwrap().len() == 2 && from.elapsed() < Duration::from_secs(9));
+    }
+
+    /// Stands in for a download site. `/slow` takes its time, `/cut` breaks off, `/stuck` stops,
+    /// `/busy` works the third time, `/wait` says to wait, and `/plain` has no checksum.
+    async fn site() -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+        use axum::{Router, body::Body, http::{StatusCode, Uri}, response::IntoResponse};
+        let asked: std::sync::Arc<Mutex<Vec<String>>> = Default::default();
+        let log = asked.clone();
+        let app = Router::new().fallback(move |u: Uri| {
+            let log = log.clone();
+            async move {
+                let path = u.path().to_string();
+                let nth = { let mut l = log.lock().unwrap(); l.push(path.clone()); l.iter().filter(|p| **p == path).count() };
+                let drip = |n: usize, ms: u64, end: bool| {
+                    Body::from_stream(futures_util::StreamExt::then(futures_util::stream::iter(0..=n), move |i| async move {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        if i < n { Ok("x") } else if end { Ok("") } else { Err(std::io::Error::other("cut")) }
+                    }))
+                    .into_response()
+                };
+                match path.as_str() {
+                    "/slow" => drip(10, 150, true),
+                    "/cut" => drip(3, 1, false),
+                    "/stuck" => drip(2, 5000, true),
+                    "/busy" if nth < 3 => StatusCode::BAD_GATEWAY.into_response(),
+                    "/busy" => [("x-linked-etag", format!("\"{}\"", "ab".repeat(32)))].into_response(),
+                    "/wait" => StatusCode::FORBIDDEN.into_response(),
+                    _ => "fine".into_response(),
+                }
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (at, asked)
+    }
+
+    #[tokio::test]
+    async fn downloads_may_take_long_but_have_to_be_the_real_thing() {
+        let (at, _) = site().await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("tool.exe");
+        let real = hex::encode(Sha256::digest(b"xxxxxxxxxx"));
+        let get = async |path: &str, sha: Option<&str>| download_within(&JobCtx::detached(), "Video engine", &format!("{at}{path}"), &dest, sha, (0.0, 1.0), Duration::from_secs(1)).await.map_err(Trouble::plain);
+        assert_eq!(get("/slow", Some(&real)).await, Ok(()), "longer than the wait, but always moving");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"xxxxxxxxxx");
+        std::fs::remove_file(&dest).unwrap();
+        assert_eq!(get("/cut", Some(&real)).await, Err(DROPPED.into()));
+        assert_eq!(get("/stuck", Some(&real)).await, Err(DROPPED.into()));
+        assert_eq!(get("/wait", Some(&real)).await, Err(WAIT.into()));
+        assert_eq!(get("/plain", Some(&real)).await, Err(NOT_REAL.into()));
+        assert_eq!(get("/plain", None).await, Err(NO_PROOF.into()));
+        assert!(!dest.exists(), "nothing unchecked is ever kept");
+    }
+
+    #[tokio::test]
+    async fn a_hiccup_is_asked_again_and_being_told_to_wait_is_not() {
+        let (at, asked) = site().await;
+        let sha = async |path: &str| huggingface_lfs_sha(&format!("{at}{path}"), Duration::from_millis(1)).await.map_err(Trouble::plain);
+        assert_eq!(sha("/busy").await, Ok(Some("ab".repeat(32))));
+        assert_eq!(asked.lock().unwrap().len(), 3);
+        assert_eq!(sha("/wait").await, Err(WAIT.into()));
+        assert_eq!(asked.lock().unwrap().len(), 4);
+        // Having no checksum isn't the same as not getting an answer.
+        assert_eq!(sha("/plain").await, Ok(None));
+        assert_eq!(huggingface_lfs_sha("http://127.0.0.1:9/x", Duration::from_millis(1)).await.map_err(Trouble::plain), Err(OFFLINE.into()));
+        // The same goes for a release's list of checksums.
+        let file = |name: &str, path: &str, sha256: Option<String>| Asset { name: name.into(), url: format!("{at}{path}"), size: 1, sha256 };
+        let list = file("sums", "/wait", None);
+        assert_eq!(expected_sha(&[list.clone()], &file("a", "/", None), Some("sums")).await, Err(Trouble::Say(WAIT.into())));
+        assert_eq!(expected_sha(&[list], &file("a", "/", Some("cd".repeat(32))), Some("sums")).await, Ok(Some("cd".repeat(32))));
+    }
+
+    #[test]
+    fn nobody_is_shown_what_the_computer_said() {
+        let say = |e: &str| Trouble::Raw(e.into()).plain();
+        assert_eq!(say("Es steht nicht genug Speicherplatz auf dem Datenträger zur Verfügung. (os error 112)"), NO_ROOM);
+        assert!(say("Zugriff verweigert (os error 5)").contains("antivirus"));
+        for e in ["ffprobe missing from the FFmpeg archive", "Bad zip: invalid Zip archive", "C:\\Users\\someone\\x: (os error 3)"] {
+            assert_eq!(say(e), "It didn't work this time. Try again.");
+        }
+        for c in COMPONENTS {
+            assert_ne!(part_name(c), part_name("?"), "{c} has a name for the page");
+        }
+    }
+
+    #[test]
+    fn an_ai_at_another_address_is_left_alone() {
+        let s = settings(&[("EDITOR_PROVIDER", "ollama"), ("EDITOR_BASE_URL", "http://192.168.1.20:11434/v1"), ("VISION_PROVIDER", "ollama")]);
+        assert!(own_ai(&s) && own_ai(&settings(&[("EDITOR_PROVIDER", "anthropic")])) && !own_ai(&settings(&[])));
+        let env = model_settings(&s, ("qwen3.5:4b", false), ("qwen3.5:4b", false));
+        assert!(!env.contains_key("EDITOR_BASE_URL") && env["VISION_MODEL"] == "qwen3.5:4b", "{env:?}");
     }
 
     #[test]
