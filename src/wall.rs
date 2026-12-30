@@ -20,8 +20,30 @@ fn ok(v: Value) -> Response {
     Json(v).into_response()
 }
 
-fn fail(code: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn fail(code: StatusCode, msg: impl Into<String>) -> Response {
     (code, Json(json!({"ok": false, "error": msg.into()}))).into_response()
+}
+
+pub(crate) const VIDEO_GONE: &str = "The stream's video was deleted, so this clip can't be changed.";
+
+/// The clip somebody wants to change, or why it can't be changed right now. Ask this first: whatever
+/// is worked out or saved for a change that's then turned down would be left lying around.
+pub(crate) fn to_change(id: &str) -> Result<db::ClipRecord, (StatusCode, &'static str)> {
+    let clip = db::get_clip(id).ok_or((StatusCode::NOT_FOUND, "That clip is gone."))?;
+    if clip.status == "trashed" {
+        return Err((StatusCode::CONFLICT, "This clip was thrown away, so it can't be changed."));
+    }
+    if db::clip_job(id).is_some() {
+        return Err((StatusCode::CONFLICT, db::CLIP_BUSY));
+    }
+    Ok(clip)
+}
+
+/// Queue one change to a clip. Another one can still get in between [`to_change`] and this.
+pub(crate) async fn change(clip: &db::ClipRecord, mut what: Value) -> Result<String, (StatusCode, String)> {
+    what["clip_id"] = json!(clip.id);
+    let job = jobs::enqueue("manual_edit", &clip.channel_slug, &clip.id, what).await;
+    job.map(|j| j.id).map_err(|e| (if e == db::CLIP_BUSY { StatusCode::CONFLICT } else { StatusCode::INTERNAL_SERVER_ERROR }, e))
 }
 
 fn close(a: f64, b: f64) -> bool {
@@ -79,6 +101,7 @@ fn vod_card(v: &VodRecord) -> Value {
         "curve": v.signals["curve"], "error": v.signals["error"], "created_at": v.created_at,
         "has_chat": v.signals["chat_messages"].as_u64().unwrap_or(0) > 0,
         "viewer_clips": v.signals["viewer_clips"]["clips"], "viewer_clips_from": v.signals["viewer_clips"]["from"], "viewer_clips_failed": v.signals["viewer_clips"]["error"].is_string(),
+        "language": captions::language_of(Path::new(&v.source_path)),
         "words_failed": v.signals["transcript"]["error"].is_string(), "has_replay": v.signals["has_heatmap"], "has_words": v.signals["transcript"]["words"].as_u64().unwrap_or(0) > 0,
     })
 }
@@ -132,7 +155,25 @@ fn pick_channel(q: &str) -> String {
     if !q.trim().is_empty() {
         return vault::slugify(q);
     }
-    vault::list_channels().first().and_then(|c| c["slug"].as_str()).unwrap_or("my-clips").to_string()
+    // The sample's channel sorts before most, and nobody means that one when they have their own.
+    let all = vault::list_channels();
+    let own = all.iter().find(|c| c["slug"] != "demo-studio").or(all.first());
+    own.and_then(|c| c["slug"].as_str()).unwrap_or("my-clips").to_string()
+}
+
+/// Did this clip get its captions and bleeps? Clips made before this was written down count as fine.
+fn captions_view(c: &db::ClipRecord, can_listen: bool) -> Value {
+    let (made, asked) = (&c.vl_report["render"]["captions"], &c.plan["captions"]);
+    let bleep = made["bleep_wanted"].as_bool().or(asked["censor"].as_bool()).unwrap_or(false);
+    let wanted = bleep || made["enabled"].as_bool().or(asked["enabled"].as_bool()).unwrap_or(false);
+    let state = match () {
+        _ if !wanted => "ok",
+        _ if made["error"].is_string() => "failed",
+        _ if made["skipped"].is_string() => "skipped",
+        _ => "ok",
+    };
+    let missing = state != "ok";
+    json!({"state": state, "bleep_missing": missing && bleep, "can_redo": missing && can_listen && Path::new(&c.source_path).is_file()})
 }
 
 fn taste_view(ch: &str) -> Value {
@@ -144,9 +185,8 @@ fn wall_state(ch: &str) -> Value {
     let vods = db::list_vods(Some(ch));
     let js = db::list_judgements(ch);
     // Jobs before clips: one that finishes in between is then in at least one of the two.
-    let mut making = db::jobs_with_status("queued");
-    making.extend(db::jobs_with_status("running"));
-    making.retain(|j| j.kind == "import_render");
+    let open = db::unfinished_jobs();
+    let making: Vec<db::JobRecord> = open.iter().filter(|j| j.kind == "import_render").cloned().collect();
     let clips = db::list_clips(Some(ch));
     let moments: Vec<Value> = vods.iter().flat_map(|v| moments_of(v, &js, &clips, &making)).collect();
     let prof = vault::load_channel_profile(ch);
@@ -160,20 +200,31 @@ fn wall_state(ch: &str) -> Value {
             json!({"url": u, "last_checked": st.as_ref().map(|s| s.last_checked), "note": st.as_ref().map(|s| s.last_note.clone()), "ok": st.as_ref().is_none_or(|s| s.ok)})
         })
         .collect();
-    let jobs: Vec<Value> = db::list_jobs(40)
-        .into_iter()
-        .filter(|j| matches!(j.status.as_str(), "queued" | "running"))
-        .map(|j| json!({"id": j.id, "kind": j.kind, "clip_id": j.clip_id, "vod_id": j.payload["vod_id"], "status": j.status, "pct": j.progress_pct, "text": j.progress_text}))
+    let channels = vault::list_channels();
+    // Everybody's jobs, because another channel's scan is why this one waits.
+    let name_of = |slug: &str| channels.iter().find(|c| c["slug"] == slug).map_or(json!(slug), |c| c["display_name"].clone());
+    let installing = installer::essentials_pending();
+    let jobs: Vec<Value> = open
+        .iter()
+        .map(|j| {
+            let waits = installing && j.status == "queued" && !matches!(j.kind.as_str(), "install_deps" | "publish_package");
+            json!({
+                "id": j.id, "kind": j.kind, "clip_id": j.clip_id, "vod_id": j.payload["vod_id"], "status": j.status, "pct": j.progress_pct, "text": j.progress_text,
+                "channel": j.channel_slug, "channel_name": if j.channel_slug.is_empty() { Value::Null } else { name_of(&j.channel_slug) },
+                "waiting_for": waits.then_some("The parts it needs are still being installed"),
+            })
+        })
         .collect();
+    let can_listen = captions::stt_configured();
     json!({
         "channel": ch,
-        "first_time": vods.is_empty() && clips.is_empty() && !crate::config::load_settings().onboarding_completed && vault::list_channels().is_empty(),
-        "channels": vault::list_channels().iter().map(|c| json!({"slug": c["slug"], "name": c["display_name"]})).collect::<Vec<_>>(),
+        "first_time": vods.is_empty() && clips.is_empty() && !crate::config::load_settings().onboarding_completed && channels.is_empty(),
+        "channels": channels.iter().map(|c| json!({"slug": c["slug"], "name": c["display_name"]})).collect::<Vec<_>>(),
         "vods": vods.iter().map(vod_card).collect::<Vec<_>>(),
         "moments": moments,
         "clips": clips.iter().filter(|c| c.status != "trashed").map(|c| json!({
             "id": c.id, "title": c.title, "status": c.status, "version": c.version, "url": format!("/media/{}?ver={}", c.id, c.version),
-            "thumb": format!("/media/{}/thumb?ver={}", c.id, c.version), "duration": c.probes["video"]["duration_sec"], "ready": !c.export_path.is_empty(), "voice": if c.plan["voice_line"].is_object() { json!({"text": c.plan["voice_line"]["text"], "at": c.plan["voice_line"]["at_sec"], "provider": c.plan["voice_line"]["provider"], "voice": c.plan["voice_line"]["voice"]}) } else { Value::Null }, "opener": c.plan["opener"]["text"], "shape": c.plan["composition"]["mode"], "extras": crate::extras::Extras::of(&c.plan["extras"]), "updated_at": c.updated_at,
+            "thumb": format!("/media/{}/thumb?ver={}", c.id, c.version), "duration": c.probes["video"]["duration_sec"], "ready": !c.export_path.is_empty(), "voice": if c.plan["voice_line"].is_object() { json!({"text": c.plan["voice_line"]["text"], "at": c.plan["voice_line"]["at_sec"], "provider": c.plan["voice_line"]["provider"], "voice": c.plan["voice_line"]["voice"]}) } else { Value::Null }, "opener": c.plan["opener"]["text"], "shape": c.plan["composition"]["mode"], "extras": crate::extras::Extras::of(&c.plan["extras"]), "captions": captions_view(c, can_listen), "updated_at": c.updated_at,
         })).collect::<Vec<_>>(),
         "taste": taste_view(ch),
         "liked": crate::judge::liked(ch).iter().rev().map(|l| json!({"url": l.url, "title": l.title})).collect::<Vec<_>>(),
@@ -182,7 +233,7 @@ fn wall_state(ch: &str) -> Value {
         "calm": crate::calm::status(),
         "jobs": jobs,
         "reasons": taste::REASONS.iter().map(|(id, l)| json!({"id": id, "label": l})).collect::<Vec<_>>(),
-        "tools": {"links": installer::find_tool("yt-dlp").is_some(), "video": installer::ffmpeg_ready(), "words": captions::stt_configured()},
+        "tools": {"links": installer::find_tool("yt-dlp").is_some(), "video": installer::ffmpeg_ready(), "words": can_listen},
     })
 }
 
@@ -201,22 +252,65 @@ struct AddReq {
     url: String,
 }
 
+/// What has to be installed before a stream can be scanned. A part that's on its way is waited for.
+pub(crate) async fn missing_part(link: bool) -> Option<&'static str> {
+    tokio::task::spawn_blocking(move || look_for_parts(link)).await.ok().flatten()
+}
+
+fn look_for_parts(link: bool) -> Option<&'static str> {
+    let coming = |part: &str| db::unfinished_jobs().iter().any(|j| j.kind == "install_deps" && installer::brings(&j.payload, part, &Value::Null));
+    if !installer::ffmpeg_ready() && !coming("ffmpeg") {
+        return Some("This needs the video engine. Install it above.");
+    }
+    (link && installer::find_tool("yt-dlp").is_none() && !coming("yt_dlp")).then_some("Links need the free downloader (yt-dlp). Install it with the button above, or drop in a video file.")
+}
+
+/// Held from looking for a stream or its scan until the new one is in line, so tapping twice can't add it twice.
+static ADDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn same_video(a: &str, b: &str) -> bool {
+    a == b || watchlist::pick_new(&[(a.into(), String::new())], &[b.into()], false).is_empty()
+}
+
+fn accepted(v: Value) -> Response {
+    (StatusCode::ACCEPTED, Json(v)).into_response()
+}
+
 async fn api_add(Json(b): Json<AddReq>) -> Response {
     let url = match crate::util::validate_remote_media_url(&b.url) {
         Ok(u) => u,
         Err(_) => return fail(StatusCode::BAD_REQUEST, "That doesn't look like a link. Paste the whole thing, starting with https://"),
     };
-    if installer::find_tool("yt-dlp").is_none() {
-        return fail(StatusCode::CONFLICT, "Links need the free downloader (yt-dlp). Install it with the button above, or drop in a video file.");
-    }
     let ch = pick_channel(&b.channel);
+    let _one = ADDING.lock().await;
+    // A creator's page means their newest stream, which can be another one by now.
+    if !harvester::looks_like_channel(&url) {
+        let working = |id: Value, job: &str| ok(json!({"ok": true, "vod_id": id, "job_id": job, "existing": true, "note": "I'm already working on that one."}));
+        let open = db::unfinished_jobs();
+        if let Some(v) = db::list_vods(Some(&ch)).into_iter().find(|v| !v.source_url.is_empty() && same_video(&v.source_url, &url)) {
+            if let Some(j) = open.iter().find(|j| j.payload["vod_id"] == json!(v.id) || j.payload["scanning"] == json!(v.id)) {
+                return working(json!(v.id), &j.id);
+            }
+            if v.status == "ready" && Path::new(&v.source_path).is_file() {
+                return ok(json!({"ok": true, "vod_id": v.id, "job_id": null, "existing": true, "note": "That stream is already here."}));
+            }
+            return scan_again(v).await;
+        }
+        // Found by the watchlist, and not started yet.
+        if let Some(j) = open.iter().find(|j| j.kind == "vod_autopilot" && j.channel_slug == ch && j.payload["url"].as_str().is_some_and(|u| same_video(u, &url))) {
+            return working(Value::Null, &j.id);
+        }
+    }
+    if let Some(m) = missing_part(true).await {
+        return fail(StatusCode::CONFLICT, m);
+    }
     vault::ensure_channel_vault(&ch, &ch, "General", "vod_clip", &[], "full_action");
     let vod = match harvester::create_vod(&ch, &url, "", "") {
         Ok(v) => v,
         Err(e) => return fail(StatusCode::BAD_REQUEST, e),
     };
     match jobs::enqueue("vod_harvest", &ch, "", scan_payload(&vod.id)).await {
-        Ok(job) => (StatusCode::ACCEPTED, Json(json!({"ok": true, "vod_id": vod.id, "job_id": job.id}))).into_response(),
+        Ok(job) => accepted(json!({"ok": true, "vod_id": vod.id, "job_id": job.id, "existing": false})),
         Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -226,10 +320,91 @@ fn scan_payload(vod_id: &str) -> Value {
 }
 
 async fn api_rescan(AxPath(id): AxPath<String>) -> Response {
+    let _one = ADDING.lock().await;
+    match db::get_vod(&id) {
+        Some(vod) => scan_again(vod).await,
+        None => fail(StatusCode::NOT_FOUND, "That stream is gone"),
+    }
+}
+
+/// Scan a stream that's already here, and download it again if its video is gone. Call it holding [`ADDING`].
+async fn scan_again(mut vod: VodRecord) -> Response {
+    // One that's running may be past the part this was asked for, so only a waiting one will do.
+    let waiting = db::unfinished_jobs().into_iter().find(|j| j.kind == "vod_harvest" && j.status == "queued" && j.payload["vod_id"] == json!(vod.id));
+    if let Some(j) = waiting {
+        return accepted(json!({"ok": true, "vod_id": vod.id, "job_id": j.id, "existing": true}));
+    }
+    let here = Path::new(&vod.source_path).is_file();
+    if !here && vod.source_url.is_empty() {
+        return fail(StatusCode::CONFLICT, "This stream's video file is gone, so it can't be scanned again.");
+    }
+    if let Some(m) = missing_part(!here).await {
+        return fail(StatusCode::CONFLICT, m);
+    }
+    // It's waiting now, so the page shouldn't go on saying it didn't work.
+    let failed = vod.status == "failed";
+    if failed {
+        vod.status = "queued".into();
+        let _ = db::upsert_vod(&vod);
+    }
+    match jobs::enqueue("vod_harvest", &vod.channel_slug, "", scan_payload(&vod.id)).await {
+        Ok(job) => accepted(json!({"ok": true, "vod_id": vod.id, "job_id": job.id, "existing": true})),
+        Err(e) => {
+            if failed {
+                vod.status = "failed".into();
+                let _ = db::upsert_vod(&vod);
+            }
+            fail(StatusCode::INTERNAL_SERVER_ERROR, e)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct LanguageReq {
+    /// A code like "es", or a name. Empty has it worked out from the sound again.
+    #[serde(default)]
+    language: String,
+}
+
+/// Say what's spoken in a stream. The next scan, and clips made from here on, listen for that.
+async fn api_language(AxPath(id): AxPath<String>, Json(b): Json<LanguageReq>) -> Response {
     let Some(vod) = db::get_vod(&id) else { return fail(StatusCode::NOT_FOUND, "That stream is gone") };
-    match jobs::enqueue("vod_harvest", &vod.channel_slug, "", scan_payload(&id)).await {
-        Ok(job) => (StatusCode::ACCEPTED, Json(json!({"ok": true, "job_id": job.id}))).into_response(),
-        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let file = Path::new(&vod.source_path);
+    if !file.is_file() {
+        return fail(StatusCode::CONFLICT, "This stream's video isn't on this computer, so there's nothing to listen to.");
+    }
+    match captions::set_language(file, Some(&b.language)) {
+        Ok(()) => ok(json!({"ok": true, "language": captions::language_of(file)})),
+        Err(e) => fail(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// Stop something that's waiting or running.
+async fn api_stop(AxPath(id): AxPath<String>) -> Response {
+    if db::get_job(&id).is_none() {
+        return fail(StatusCode::NOT_FOUND, "That job is gone.");
+    }
+    match jobs::cancel(&id) {
+        Ok(()) => ok(json!({"ok": true})),
+        Err(e) => fail(StatusCode::CONFLICT, e),
+    }
+}
+
+/// Make the same clip again, for when its captions or bleeps didn't work out.
+async fn api_redo(AxPath(id): AxPath<String>) -> Response {
+    let clip = match to_change(&id) {
+        Ok(c) => c,
+        Err((code, m)) => return fail(code, m),
+    };
+    if !Path::new(&clip.source_path).is_file() {
+        return fail(StatusCode::CONFLICT, VIDEO_GONE);
+    }
+    if captions_view(&clip, true)["state"] != "ok" && !captions::stt_configured() {
+        return fail(StatusCode::CONFLICT, "There's still nothing here that can listen, so it would come out the same. Install the listener first.");
+    }
+    match change(&clip, json!({"redo": true})).await {
+        Ok(job) => accepted(json!({"ok": true, "job_id": job})),
+        Err((code, m)) => fail(code, m),
     }
 }
 
@@ -286,7 +461,12 @@ async fn api_twitch(Json(b): Json<TwitchReq>) -> Response {
     if let Err(e) = vault::save_channel_profile(&ch, &prof) {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
-    if name.is_some() && db::get_vod(&b.vod_id).is_some_and(|v| v.channel_slug == ch) {
+    if let (Some(n), Some(mut v)) = (&name, db::get_vod(&b.vod_id).filter(|v| v.channel_slug == ch)) {
+        // Kept with the stream too, because one channel can clip several people.
+        v.signals["twitch"] = json!(n);
+        if let Err(e) = db::upsert_vod(&v) {
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
         return api_rescan(AxPath(b.vod_id)).await;
     }
     ok(json!({"ok": true, "twitch": name}))
@@ -327,17 +507,17 @@ async fn api_judge(Json(b): Json<JudgeReq>) -> Response {
     }
 }
 
-/// Re-sort every scanned stream of a channel with the latest taste.
+/// Re-sort every scanned stream of a channel with the latest taste. Counts the ones it did, and the
+/// ones an older version scanned, which can't be.
+fn resort(ch: &str) -> (usize, usize) {
+    let (done, skipped): (Vec<_>, Vec<_>) = db::list_vods(Some(ch)).into_iter().filter(|v| v.status == "ready").map(|v| harvester::rerank(&v.id)).partition(Result::is_ok);
+    (done.len(), skipped.len())
+}
+
 async fn api_resort(Query(q): Query<WallQuery>) -> Response {
     let ch = pick_channel(&q.channel);
     let res = tokio::task::spawn_blocking(move || {
-        let (mut done, mut skipped) = (0, 0);
-        for v in db::list_vods(Some(&ch)).into_iter().filter(|v| v.status == "ready") {
-            match harvester::rerank(&v.id) {
-                Ok(_) => done += 1,
-                Err(_) => skipped += 1,
-            }
-        }
+        let (done, skipped) = resort(&ch);
         json!({"ok": true, "sorted": done, "skipped": skipped, "wall": wall_state(&ch)})
     })
     .await;
@@ -414,10 +594,21 @@ struct ForgetReq {
 
 async fn api_forget(Json(b): Json<ForgetReq>) -> Response {
     let ch = pick_channel(&b.channel);
-    let res = if b.what == "moments" { db::clear_judgements(&ch).map(|n| n > 0) } else { learning::forget_edit(&ch, &b.what) };
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        if b.what != "moments" {
+            let changed = learning::forget_edit(&ch, &b.what)?;
+            return Ok(json!({"ok": true, "changed": changed, "taste": taste_view(&ch)}));
+        }
+        let changed = db::clear_judgements(&ch)? > 0;
+        // Or the wall would keep the order and the marks of the taste that's gone.
+        let (done, skipped) = resort(&ch);
+        Ok(json!({"ok": true, "changed": changed, "taste": taste_view(&ch), "sorted": done, "skipped": skipped, "wall": wall_state(&ch)}))
+    })
+    .await;
     match res {
-        Ok(changed) => ok(json!({"ok": true, "changed": changed, "taste": taste_view(&ch)})),
-        Err(e) => fail(StatusCode::BAD_REQUEST, e),
+        Ok(Ok(v)) => ok(v),
+        Ok(Err(e)) => fail(StatusCode::BAD_REQUEST, e),
+        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -453,6 +644,7 @@ async fn api_watch(Json(b): Json<WatchReq>) -> Response {
                     urls.push(u);
                 }
                 prof["autopilot"]["enabled"] = json!(true);
+                prof["autopilot"]["auto_download"] = json!(true);
             }
             Ok(_) => return fail(StatusCode::BAD_REQUEST, "That's one video. Paste the creator's page, like youtube.com/@name or twitch.tv/name"),
             Err(_) => return fail(StatusCode::BAD_REQUEST, "That doesn't look like a link. Paste the whole thing, starting with https://"),
@@ -460,6 +652,10 @@ async fn api_watch(Json(b): Json<WatchReq>) -> Response {
     }
     if let Some(e) = b.enabled {
         prof["autopilot"]["enabled"] = json!(e);
+        if e {
+            // Left off by an older version, this would keep the watchlist from ever looking.
+            prof["autopilot"]["auto_download"] = json!(true);
+        }
     }
     prof["autopilot"]["watch_urls"] = json!(urls);
     if let Err(e) = vault::save_channel_profile(&ch, &prof) {
@@ -529,6 +725,9 @@ pub fn routes() -> Router {
         .route("/api/wall/like", post(api_like))
         .route("/api/wall/streams/{id}", delete(api_delete_vod))
         .route("/api/wall/streams/{id}/rescan", post(api_rescan))
+        .route("/api/wall/streams/{id}/language", post(api_language))
+        .route("/api/wall/clips/{id}/redo", post(api_redo))
+        .route("/api/wall/jobs/{id}/stop", post(api_stop))
         .route("/media/vod/{id}/frame", get(vod_frame))
 }
 
