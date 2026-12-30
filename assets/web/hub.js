@@ -74,13 +74,15 @@
 
   // ------------------------------------------------------------------ setup
   const wand = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"><path d="M4 20L15 9M18 3v5M15.5 5.5h5M20 12v3M18.5 13.5h3"/></svg>`;
+  /** Is something still missing? An AI that isn't ticked is an extra. */
+  const wants = (S) => S.tools.some((t) => t.need === "must" || (t.need === "ai" && S.ai.on));
   /** What this computer still needs. `said` is what the last try came to. */
   function kit(S, said = "") {
     const box = $("kit"), by = (need) => S.tools.filter((t) => t.need === need), must = by("must"), ai = by("ai"), extra = by("extra");
     const mb = (l) => l.reduce((n, t) => n + (t.mb || 0), 0);
     const part = (l, title, why, on, need) => (l.length ? `<label class="check1"><input type="checkbox" value="${esc(l.map((t) => t.id).join(","))}" data-mb="${mb(l)}"${on ? " checked" : ""}${need ? " disabled" : ""}><span><b>${esc(title)}</b>, ${size(mb(l))}<small>${esc(why)}</small></span></label>` : "");
     const pc = [S.pc.os, `${S.pc.ram_gb} GB of memory`, S.pc.gpu, `${S.pc.free_gb} GB free`].filter(Boolean).join(", ");
-    const needed = must.length + ai.length;
+    const needed = wants(S);
     box.innerHTML = `<p class="fine">${esc(pc)}. ${esc(S.pc.can)}</p>
       ${S.needs_brew ? `<p>First, get <a href="https://brew.sh" target="_blank" rel="noopener">Homebrew</a>. CutLoop uses it on a Mac to install the video engine and the listener. Then come back here and press Download.</p>` : ""}
       ${needed ? "" : "<p><b>Everything CutLoop needs is here.</b> Paste a stream link on the Clips page.</p>"}
@@ -96,7 +98,7 @@
         if (!$("prog")) return;  // they've moved on
         // What did make it leaves the list.
         const now = await api("/api/start").catch(() => null);
-        const said = !ok ? $("prog").innerHTML : now && !now.tools.some((t) => t.need !== "extra") ? "" : `<p><b>Ready.</b> Paste a stream link on the Clips page.</p>`;
+        const said = !ok ? $("prog").innerHTML : now && !wants(now) ? "" : `<p><b>Ready.</b> Paste a stream link on the Clips page.</p>`;
         if (now) kit(now, said); else { $("prog").innerHTML = said; get.hidden = $("tools").hidden = false; }
         if (ok) for (const b of [$("get"), $("toclips")]) b?.classList.toggle("go", b.id === "toclips");
       }, running);
@@ -187,7 +189,7 @@
         try {
           const { plan } = await api("/api/start", { have: true, name: a.name, language: a.language || guess.id });
           keep.set(null); remember(plan);
-          if (!S.tools.some((t) => t.need === "must" || (t.need === "ai" && S.ai.on))) return location.assign("/");
+          if (!wants(S)) return location.assign("/");
           history.replaceState(null, "", "/start?setup=1"); title(); computer(S); focusTop();
         } catch (e) { oops(e); at = 0; draw(); }
         return;

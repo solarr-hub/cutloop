@@ -140,6 +140,22 @@ const say = async (...a) => console.log(await run(...a));
     assert_eq!(said.lines().collect::<Vec<_>>(), want, "{}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// An AI that starts unticked is an extra: a computer with everything else is ready.
+#[test]
+fn only_what_is_really_needed_counts_as_missing() {
+    let js = std::fs::read_to_string("assets/web/hub.js").unwrap();
+    let wants = js.lines().find(|l| l.trim_start().starts_with("const wants = ")).unwrap();
+    let test = wants.to_string() + r#"
+const ask = (needs, on) => wants({ tools: needs.map((need) => ({ need })), ai: { on } });
+console.log(JSON.stringify([ask([], true), ask(["extra"], true), ask(["ai", "extra"], false), ask(["ai"], true), ask(["must", "ai"], false)]));
+"#;
+    let Ok(out) = std::process::Command::new("node").args(["-e", &test]).output() else {
+        eprintln!("skipped: no Node");
+        return;
+    };
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[false,false,false,true,true]", "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_whole_trip() {
     let bin = std::env::temp_dir().join(format!("cutloop-hub-{}", std::process::id()));
