@@ -194,7 +194,10 @@
     if (extra > 1) rows.push(["queue", `<button class="quiet left" type="button" data-queue="1" aria-expanded="${allJobs}">${allJobs ? "Show fewer" : `Show ${extra} more waiting`}</button>`]);
     for (const [id, msg] of failed) rows.push([`x${id}`, `<div class="job err" role="alert"><span>${esc(msg)}</span><button class="quiet" data-dismiss="${esc(id)}">Dismiss</button></div>`]);
     for (const v of W.vods.filter((x) => x.status === "failed")) rows.push([v.id, `<div class="job ${halted(v) ? "off" : "err"}"><span><b>${esc(v.title || v.url || "Stream")}</b><br>${esc(v.error || "Couldn't scan this one.")}</span><span class="two"><button class="quiet" data-retry="${esc(v.id)}">Try again</button><button class="quiet" data-dropvod="${esc(v.id)}">Remove</button></span></div>`]);
+    // A row that moves or changes lets go of the keyboard. Give back the same button, never another row's.
+    const b = document.activeElement, on = $("work").contains(b) && [...b.attributes].find((a) => a.name.startsWith("data-"));
     patch($("work"), rows);
+    if (on && document.activeElement !== b) $("work").querySelector(`[${on.name}="${CSS.escape(on.value)}"]`)?.focus({ preventScroll: true });
     for (const j of live.values()) tick(j);
   }
   /** Progress comes several times a second, so it only touches the numbers. */
@@ -1076,7 +1079,7 @@
     try { await api(`/api/wall/streams/${encodeURIComponent(v.id)}/language`, { language: c }); v.language = c; } finally { drawReel(); }
     toast(c ? `Saved. New clips from this stream are heard as ${tongues.of(c)}. Press Scan again to pick its moments that way too.` : "Saved. CutLoop works it out the next time it listens.", 8000);
   }));
-  $("work").addEventListener("click", (e) => { const d = e.target.dataset; if (d.dismiss) { failed.delete(d.dismiss); hush("cl.hushjobs", [d.dismiss]); drawJobs(); } else if (d.stop) halt(e.target); else if (d.queue) { allJobs = !allJobs; drawJobs(); document.querySelector("[data-queue]")?.focus(); } else if (d.retry) rescan(d.retry); else if (d.dropvod) dropVod(d.dropvod); });
+  $("work").addEventListener("click", (e) => { const d = e.target.dataset; if (d.dismiss) { failed.delete(d.dismiss); hush("cl.hushjobs", [d.dismiss]); drawJobs(); } else if (d.stop) halt(e.target); else if (d.queue) { allJobs = !allJobs; drawJobs(); } else if (d.retry) rescan(d.retry); else if (d.dropvod) dropVod(d.dropvod); });
   $("edits").addEventListener("click", guard(async (e) => { const k = e.target.dataset.forget; if (k) { W.taste = (await api("/api/wall/forget", { channel: W.channel, what: k })).taste; drawRail(); } }));
   $("forgetAll").addEventListener("click", guard(async () => { if (!(await ask("Forget what you like?", "Every Good and Bad on this channel goes. This can't be undone.", "Forget it all"))) return; await api("/api/wall/forget", { channel: W.channel, what: "moments" }); taught = 0; asking.clear(); load(); }));
   $("likeAdd").addEventListener("submit", guard(async (e) => { e.preventDefault(); let u = $("likeUrl").value.trim(); if (!u) return; if (!/^https?:\/\//i.test(u)) u = `https://${u}`; await api("/api/wall/like", { channel: W.channel, url: u }); $("likeUrl").value = ""; load(); }));

@@ -64,6 +64,11 @@ t("jobs: what one is waiting for, and the channel it's on", async (m, p) => {
   assert.ok(l.some((x) => /^Finding clips: Stream A.*still being installed/.test(x)), l.join()); assert.ok(l.some((x) => x.startsWith(`On ${evil}: Making a clip`))); assert.ok(l.some((x) => /^Installing/.test(x))); await unhurt(p);
   m.s.jobs = []; m.emit("job", { job_id: "q2", kind: "import_render", clip_id: "x", channel_slug: "other", status: "done", result: {} }); await says(p, /Clip finished on Other/);
 });
+t("stop: the keyboard stays on the same Stop while rows move and come and go", async (m, p) => {
+  const j = (id, o) => ({ id, kind: "import_render", clip_id: id, vod_id: null, status: "queued", pct: 0, text: "", ...o }); m.s.jobs = [j("a", { status: "running" }), j("b"), j("c")]; await load(p); await p.ev(() => document.querySelector('[data-stop="c"]').focus());
+  const on = () => document.activeElement.dataset.stop; m.s.jobs[2].status = "running"; m.emit("job", { job_id: "c", kind: "import_render", clip_id: "c", channel_slug: "mine", status: "running", pct: 1 }); await sleep(200); assert.equal(await p.ev(on), "c");
+  m.s.clips = [clip("c", { title: "Now it has a name" })]; m.s.jobs.shift(); m.emit("clip", {}); await sleep(900); assert.equal(await p.ev(on), "c"); m.s.jobs.pop(); m.emit("clip", {}); await sleep(900); assert.equal(await p.ev(on), undefined);
+});
 t("jobs: a long line folds up and opens", async (m, p) => {
   m.s.jobs = Array.from({ length: 9 }, (_, i) => ({ id: `q${i}`, kind: "import_render", clip_id: `x${i}`, vod_id: null, status: i ? "queued" : "running", pct: 0, text: "" })); await load(p);
   const n = () => document.querySelectorAll("#work .job").length; assert.equal(await p.ev(n), 3); assert.match(await p.ev(work), /Show 6 more waiting/);
