@@ -601,7 +601,7 @@ fn wont_fit(len: u64, max: u64, free: u64) -> Option<ApiErr> {
     (need > free).then(|| {
         err(
             StatusCode::INSUFFICIENT_STORAGE,
-            format!("This file needs {} of free space, and there's {} left. Free up some space, then try again.", size_text(need), size_text(free)),
+            format!("This file needs {} of free space, counting 1 GB to spare, and there's {} left. Free up some space, then try again.", size_text(need), size_text(free)),
         )
     })
 }
@@ -827,6 +827,8 @@ async fn stop_posts(clip_id: String) -> Vec<String> {
         !unsure(p)
             && match posting::cancel(&p.id).await {
                 Ok(()) => true,
+                // Somebody else took it off first, or "Throw away" was tapped twice.
+                Err(_) if db::get_scheduled_post(&p.id).is_none() => true,
                 Err(e) => {
                     tracing::warn!(post = %p.id, "a thrown away clip may still go out: {e}");
                     false
@@ -1403,7 +1405,7 @@ async fn api_test_provider(Json(body): Json<TestProvReq>) -> ApiResult {
     };
     let key = saved.iter().find(|(url, _)| same_origin(url, &body.base_url)).map(|(_, k)| k.as_str());
     let mut v = probe_endpoint(&body.base_url, key.unwrap_or("")).await;
-    if key.is_none() && matches!(v["status"].as_u64(), Some(401 | 403)) {
+    if key.is_none_or(|k| !real_key(k)) && matches!(v["status"].as_u64(), Some(401 | 403)) {
         v["error"] = json!("This address needs its own key. Paste it, then test again.");
     }
     ok(v)
@@ -1706,10 +1708,10 @@ async fn api_publish_push(AxPath(clip_id): AxPath<String>, Json(b): Json<PushReq
 /// Default request-body cap: JSON routes never buffer more than 2 MB into RAM.
 pub const JSON_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
-/// `MAX_UPLOAD_MB` as a body cap, for upload routes that don't go through `read_upload`, which
-/// counts for itself.
+/// For upload routes that don't go through `read_upload`, which counts for itself. Those hold the
+/// whole file in memory (a voice note, a zip of notes), so `MAX_UPLOAD_MB` would let one fill it.
 pub fn upload_body_limit() -> DefaultBodyLimit {
-    DefaultBodyLimit::max((load_settings().max_upload_mb as usize).saturating_mul(1024 * 1024))
+    DefaultBodyLimit::max(64 * MIB as usize)
 }
 
 pub fn build_router() -> Router {

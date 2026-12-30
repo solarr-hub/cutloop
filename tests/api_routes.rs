@@ -421,6 +421,46 @@ async fn throwing_a_clip_away_stops_its_posts() {
     assert!(db::get_scheduled_post(&other).is_some(), "saying yes to a clip leaves its post alone");
 }
 
+/// Two taps, two phones: a post the other one just stopped is not one that is still going out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn throwing_a_clip_away_twice_at_once_warns_about_nothing() {
+    let app = init();
+    for round in 0..10 {
+        let clip = format!("TWICE-{round:06}");
+        insert_clip(&clip, std::path::Path::new("gone.mp4"));
+        for n in 0..12 {
+            lined_up(&clip, "reminder", &format!("Phone {n}"), "ready");
+        }
+        let tap = || {
+            let (app, uri) = (app.clone(), format!("/api/clips/{clip}/critique"));
+            tokio::spawn(async move { body_json(send(&app, json_req("POST", &uri, &json!({"verdict": "TRASH"}))).await).await })
+        };
+        let (a, b) = tokio::join!(tap(), tap());
+        for v in [a.unwrap(), b.unwrap()] {
+            assert_eq!(v["still_up"], json!([]), "round {round}");
+        }
+    }
+}
+
+/// These two keep the whole file in memory, so the limit for recordings isn't theirs.
+#[tokio::test]
+async fn an_upload_held_in_memory_has_its_own_small_limit() {
+    let app = init();
+    for uri in ["/api/brains/starter/import", "/api/clips/NOPE-000001/voice-critique"] {
+        let taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let t = taken.clone();
+        let mut chunks = vec![Ok(form_start("big.bin"))];
+        chunks.extend((0..90).map(|_| Ok(vec![0u8; 1 << 20])));
+        let body = tokio_stream::iter(chunks).map(move |c: Result<Vec<u8>, std::io::Error>| {
+            t.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            c
+        });
+        let r = send(&app, streamed(uri, None, axum::body::Body::from_stream(body))).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{uri}");
+        assert!(taken.load(std::sync::atomic::Ordering::Relaxed) < 70, "{uri} kept reading");
+    }
+}
+
 #[tokio::test]
 async fn asking_for_a_change_brings_a_thrown_away_clip_back() {
     let app = init();
@@ -609,6 +649,8 @@ async fn a_saved_key_stays_with_its_address() {
         assert_eq!(saved(), secret);
         assert_eq!(save_settings(&app, json!({url: theirs})).await["cleared_keys"], json!([key]));
         assert_eq!(saved(), "");
+        let v = body_json(send(&app, test(&theirs, "")).await).await;
+        assert!(v["error"].as_str().unwrap().contains("needs its own key"), "still said once the address is saved: {v}");
         assert_eq!(save_settings(&app, json!({url: ours, key: "sk-new"})).await["cleared_keys"], json!([]));
         assert_eq!(saved(), "sk-new");
     }
