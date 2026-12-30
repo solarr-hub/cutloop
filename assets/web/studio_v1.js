@@ -975,14 +975,11 @@
   });
 
   // -------------------------------------------------------------------------
-  // 4. Clip Review 6-Dimension AI Rater + Pre-Flight + Motion Reframe
+  // 4. Clip Review 6-Dimension AI Rater + Pre-Flight
   // -------------------------------------------------------------------------
-  function activeClipId() {
-    const sel = document.querySelector("#clipsList .selected[data-cid], #clipsList .active[data-cid]");
-    if (sel) return sel.dataset.cid;
-    const first = document.querySelector("#clipsList [data-cid]");
-    return first ? first.dataset.cid : null;
-  }
+  // The clip on screen, even when the filter hides its row. An answer that comes back after
+  // another clip was opened is dropped, so a score never shows next to the wrong clip.
+  const activeClipId = () => window.cutloopStudio.selectedClipId();
 
   $("btnRate6D")?.addEventListener("click", async () => {
     const cid = activeClipId();
@@ -990,6 +987,7 @@
     $("rating6DBox").innerHTML = `<div class="sub">Running 6-Dimension AI Video & Packaging Rating (3 Hooks, Thumbnail, Title, Description, Video, Playlist Fit)...</div>`;
     try {
       const r = await api(`/api/clips/${encodeURIComponent(cid)}/rate`, { method: "POST" });
+      if (activeClipId() !== cid) return;
       const d = r.dimensions || {};
       $("rating6DBox").innerHTML = `
         <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px;">
@@ -1009,7 +1007,7 @@
         </div>
       `;
     } catch (e) {
-      $("rating6DBox").innerHTML = `<div class="sub">${esc(e.message)}</div>`;
+      if (activeClipId() === cid) $("rating6DBox").innerHTML = `<div class="sub">${esc(e.message)}</div>`;
     }
   });
 
@@ -1017,6 +1015,7 @@
     const cid = activeClipId();
     if (!cid) return showToast("Select a clip first");
     const r = await api(`/api/clips/${encodeURIComponent(cid)}/preflight?platform=youtube_shorts`);
+    if (activeClipId() !== cid) return;
     showToast(r.ok ? `Pre-flight PASSED (${r.issues.length} notice(s))` : `Pre-flight flagged ${(r.issues || []).length} issue(s)`);
     $("rating6DBox").innerHTML = `<pre class="prebox mono">${esc(JSON.stringify(r, null, 2))}</pre>`;
   });

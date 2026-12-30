@@ -167,8 +167,9 @@
     if (d.status === "done") {
       toast(`✅ ${j.kind}: ${(d.text || "done").slice(0, 110)}`);
       if (["import_render", "critique", "manual_edit"].includes(j.kind)) {
-        if (S.pendingSelectClip && S.pendingSelectClip === j.clip_id) { S.selectedClipId = j.clip_id; S.pendingSelectClip = null; }
-        loadClips().then(() => { if (S.rpane === "compare" && j.clip_id === S.selectedClipId) loadCompare(); });
+        let open = null;
+        if (S.pendingSelectClip && S.pendingSelectClip === j.clip_id) { open = j.clip_id; S.pendingSelectClip = null; }
+        loadClips(open).then(() => { if (S.rpane === "compare" && j.clip_id === S.selectedClipId) loadCompare(); });
         loadSystem();
       }
       if (j.kind === "publish_package" && j.clip_id === S.selectedClipId) loadPublish();
@@ -710,11 +711,13 @@
   }
   $("eyesFrames").addEventListener("click", (e) => { const im = e.target.closest("[data-seekclip]"); if (im) { $("revVideo").currentTime = Number(im.dataset.seekclip); } });
 
+  // S.selectedClipId is always the clip on screen: every button works on it.
   function selectClip(id) {
-    S.selectedClipId = id;
-    renderClipsList();
     const c = S.clips.find((x) => x.id === id);
     if (!c) return;
+    if (id !== S.selectedClipId) $("rating6DBox").innerHTML = "";
+    S.selectedClipId = id;
+    renderClipsList();
     $("reviewEmpty").classList.add("hidden");
     $("reviewStage").classList.remove("hidden");
     $("revChan").textContent = c.channel_slug;
@@ -736,13 +739,20 @@
     if (S.rpane === "publish") loadPublish();
   }
 
-  async function loadClips() {
+  async function loadClips(open) {
     const d = await api("/api/clips");
     S.clips = d.clips || [];
     renderClipsList();
-    const vis = visibleClips();
-    if (S.selectedClipId && S.clips.some((c) => c.id === S.selectedClipId)) selectClip(S.selectedClipId);
+    const vis = visibleClips(), has = (id) => id && S.clips.some((c) => c.id === id);
+    if (has(open)) selectClip(open);
+    else if (has(S.selectedClipId)) selectClip(S.selectedClipId);
     else if (vis.length) selectClip(vis[0].id);
+    else if (S.selectedClipId) { // it was deleted, and there is nothing to show instead
+      S.selectedClipId = null;
+      $("revVideo").pause();
+      $("reviewStage").classList.add("hidden");
+      $("reviewEmpty").classList.remove("hidden");
+    }
   }
   $("clipsList").addEventListener("click", (e) => { const it = e.target.closest("[data-cid]"); if (it) selectClip(it.dataset.cid); });
 
@@ -1573,7 +1583,7 @@
     try { await api("/api/auth/set-password", { method: "POST", body: JSON.stringify({ password: $("newStudioPass").value }) }); $("newStudioPass").value = ""; toast("✓ Studio Password saved — you remain signed in."); $("logoutBtn")?.classList.remove("hidden"); } catch (err) { toast(err.message); }
   });
 
-  window.cutloopStudio = { showLock, CLOUD, keyKind, keyHint, keyFailed, shareKey, presetPicked };
+  window.cutloopStudio = { selectedClipId: () => S.selectedClipId, showLock, CLOUD, keyKind, keyHint, keyFailed, shareKey, presetPicked };
 
   // ---------------------------------------------------------------- boot
   async function refreshAll() {
