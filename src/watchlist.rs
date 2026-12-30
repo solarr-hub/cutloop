@@ -67,10 +67,16 @@ pub fn tick() {
     });
 }
 
+/// Is this channel's watchlist on? Older versions also had a switch for downloading. Someone who
+/// turned that off was told nothing would be fetched, so it still counts as off.
+fn watching(cfg: &Value) -> bool {
+    cfg["enabled"].as_bool().unwrap_or(false) && cfg["auto_download"].as_bool().unwrap_or(true)
+}
+
 async fn run_due(now: f64) {
     for ch in vault::list_channels() {
         let (Some(slug), cfg) = (ch["slug"].as_str(), &ch["autopilot"]) else { continue };
-        if !cfg["enabled"].as_bool().unwrap_or(false) {
+        if !watching(cfg) {
             continue;
         }
         let every = cfg["check_every_hours"].as_f64().unwrap_or(6.0);
@@ -164,6 +170,15 @@ mod tests {
         assert_eq!(pick_new(&tw, &["https://www.twitch.tv/videos/1234".into()], false), tw);
         let other = l(&["https://a.com/show?id=2"]);
         assert_eq!(pick_new(&other, &["https://a.com/show?id=1".into()], false), other);
+    }
+
+    #[test]
+    fn a_saved_download_switch_that_was_off_stays_off() {
+        assert!(!watching(&json!({"enabled": true, "auto_download": false})));
+        assert!(watching(&json!({"enabled": true})), "no switch saved: the front page's channels");
+        assert!(watching(&json!({"enabled": true, "auto_download": true})));
+        assert!(!watching(&json!({"enabled": false, "auto_download": true})));
+        assert!(!watching(&Value::Null), "a channel without a watchlist");
     }
 
     #[test]

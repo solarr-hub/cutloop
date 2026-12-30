@@ -2113,11 +2113,10 @@
 
   // --- Clips Auto-Clipper (inside Clips tab) ---
   function syncAutopilotStepCards() {
-    $("apStepDownload")?.classList.toggle("on", !!$("apAutoDownload")?.checked);
     $("apStepClip")?.classList.toggle("on", !!$("apAutoClip")?.checked);
     $("apStepUpload")?.classList.toggle("on", !!$("apAutoUpload")?.checked);
   }
-  for (const id of ["apAutoDownload", "apAutoClip", "apAutoUpload"]) {
+  for (const id of ["apAutoClip", "apAutoUpload"]) {
     $(id)?.addEventListener("change", syncAutopilotStepCards);
   }
 
@@ -2142,10 +2141,10 @@
         $("apToolPill").textContent = d.has_yt_dlp ? "✓ yt-dlp Ready for VOD Downloads" : "⚠ Install yt-dlp in Quick Setup";
         $("apToolPill").className = `tag ${d.has_yt_dlp ? "tag-green" : "tag-red"}`;
       }
-      if ($("apAutoDownload")) $("apAutoDownload").checked = c.auto_download !== false;
       if ($("apAutoClip")) $("apAutoClip").checked = c.auto_clip !== false;
       if ($("apAutoUpload")) $("apAutoUpload").checked = !!c.auto_upload;
-      if ($("apEnabled")) $("apEnabled").checked = !!c.enabled;
+      // Older versions had a separate download switch. Off meant "don't fetch", so watching shows as off too.
+      if ($("apEnabled")) $("apEnabled").checked = !!c.enabled && c.auto_download !== false;
       if (c.clip_count) pickSaved($("apClipCount"), String(c.clip_count), `Top ${c.clip_count} best moments`);
       if (c.layout_mode) pickSaved($("apLayout"), c.layout_mode, `Keep what I have (${c.layout_mode})`);
       if (c.check_every_hours) pickSaved($("apCheckHours"), String(c.check_every_hours), `${c.check_every_hours} hours`);
@@ -2180,7 +2179,6 @@
         body: JSON.stringify({
           channel_slug: ch,
           enabled: !!$("apEnabled")?.checked,
-          auto_download: !!$("apAutoDownload")?.checked,
           auto_clip: !!$("apAutoClip")?.checked,
           auto_upload: !!$("apAutoUpload")?.checked,
           watch_urls: urls,
