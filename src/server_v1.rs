@@ -546,7 +546,7 @@ struct SetupInstallReq {
     vision_model: String,
 }
 
-/// Queue the one-click dependency installer (one install job at a time).
+/// Queue the one-click installer for whatever no install in line already brings. They run one at a time.
 async fn api_setup_install(body: Option<Json<SetupInstallReq>>) -> Response {
     let b = body.map(|j| j.0).unwrap_or_default();
     if let Some(unknown) = b.components.iter().find(|c| !crate::installer::COMPONENTS.contains(&c.as_str())) {
@@ -556,11 +556,27 @@ async fn api_setup_install(body: Option<Json<SetupInstallReq>>) -> Response {
     if !model_ok(&b.editor_model) || !model_ok(&b.vision_model) {
         return bad("Invalid model name");
     }
-    if let Some(running) = db::list_jobs(50).into_iter().find(|j| j.kind == "install_deps" && matches!(j.status.as_str(), "queued" | "running")) {
-        return ok(json!({"ok": true, "already_running": true, "job": running}));
+    // Pressing two buttons quickly shouldn't queue the same part twice.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    let mut wanted = json!({"components": b.components, "editor_model": b.editor_model, "vision_model": b.vision_model});
+    let active: Vec<db::JobRecord> = db::unfinished_jobs().into_iter().filter(|j| j.kind == "install_deps").collect();
+    let coming: Vec<Value> = active.iter().map(|j| j.payload.clone()).collect();
+    let (all, missing) = crate::installer::still_needed(&coming, &wanted);
+    // Everything somebody has to wait for, the last to finish at the end.
+    let mut jobs: Vec<db::JobRecord> = active.into_iter().filter(|j| all.iter().any(|p| crate::installer::brings(&j.payload, p, &wanted))).collect();
+    let ids = |jobs: &[db::JobRecord]| jobs.iter().map(|j| j.id.clone()).collect::<Vec<_>>();
+    if missing.is_empty() {
+        return ok(json!({"ok": true, "already_running": true, "job": jobs.last(), "jobs": ids(&jobs)}));
     }
-    match crate::jobs::enqueue("install_deps", "", "", json!({"components": b.components, "editor_model": b.editor_model, "vision_model": b.vision_model})).await {
-        Ok(job) => (StatusCode::ACCEPTED, Json(json!({"ok": true, "job": job}))).into_response(),
+    if missing.len() < all.len() {
+        wanted["components"] = json!(missing);
+    }
+    match crate::jobs::enqueue("install_deps", "", "", wanted).await {
+        Ok(job) => {
+            jobs.push(job);
+            (StatusCode::ACCEPTED, Json(json!({"ok": true, "job": jobs.last(), "jobs": ids(&jobs)}))).into_response()
+        }
         Err(e) => bad(e),
     }
 }

@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -475,7 +476,51 @@ fn arch_is_arm() -> bool {
 // Components
 // ---------------------------------------------------------------------------
 
-pub const COMPONENTS: &[&str] = &["ffmpeg", "yt_dlp", "ollama", "whisper", "models", "cloudflared", "obsidian"];
+/// In the order they're installed: first what a captioned clip needs, then the big AI downloads.
+/// The models need Ollama.
+pub const COMPONENTS: &[&str] = &["ffmpeg", "yt_dlp", "whisper", "ollama", "models", "cloudflared", "obsidian"];
+/// What a scan or a clip can't do without. The rest can arrive while they work.
+const ESSENTIALS: &[&str] = &["ffmpeg", "yt_dlp", "whisper"];
+/// The install that's running has done its essentials and is on the big parts.
+static PAST_ESSENTIALS: AtomicBool = AtomicBool::new(false);
+
+/// What an install that names no parts is for.
+fn basics() -> Vec<&'static str> {
+    COMPONENTS.iter().copied().filter(|c| !matches!(*c, "cloudflared" | "obsidian") && (*c != "whisper" || whisper_supported())).collect()
+}
+
+fn whisper_supported() -> bool {
+    whisper_asset_name().is_some() || (cfg!(target_os = "macos") && brew_available())
+}
+
+/// The parts an install job is for.
+fn parts_of(payload: &Value) -> Vec<String> {
+    let named: Vec<String> = payload["components"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+    if named.is_empty() { basics().into_iter().map(String::from).collect() } else { named }
+}
+
+/// Whether something a scan or a clip needs is still on its way in. Not once it's there, or didn't
+/// make it: then there's nothing left to wait for.
+pub fn essentials_pending() -> bool {
+    !PAST_ESSENTIALS.load(Ordering::Relaxed)
+        && crate::db::unfinished_jobs().iter().any(|j| j.kind == "install_deps" && parts_of(&j.payload).iter().any(|p| ESSENTIALS.contains(&p.as_str())))
+}
+
+/// Does this install job bring that part? A model somebody picked by name only counts if it's the same one.
+pub fn brings(job: &Value, part: &str, wanted: &Value) -> bool {
+    let same = |k: &str| {
+        let want = wanted[k].as_str().unwrap_or("");
+        want.is_empty() || normalize_model(want) == normalize_model(job[k].as_str().unwrap_or(""))
+    };
+    parts_of(job).iter().any(|p| p == part) && (part != "models" || (same("editor_model") && same("vision_model")))
+}
+
+/// The parts a new install is for, and which of those no waiting or running install will bring.
+pub fn still_needed(active: &[Value], wanted: &Value) -> (Vec<String>, Vec<String>) {
+    let all = parts_of(wanted);
+    let missing = all.iter().filter(|p| !active.iter().any(|j| brings(j, p, wanted))).cloned().collect();
+    (all, missing)
+}
 
 fn winget_available() -> bool {
     crate::util::cmd("winget").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
@@ -502,7 +547,7 @@ pub async fn component_report() -> Value {
     let ffmpeg = ffmpeg_ready();
     let ollama_bin = find_tool("ollama").is_some();
     let os = std::env::consts::OS;
-    let whisper_supported = whisper_asset_name().is_some() || (cfg!(target_os = "macos") && brew_available());
+    let whisper_supported = whisper_supported();
     let models_gb = (if has(&editor) { 0.0 } else { approx_model_gb(&editor) }) + (if vision == editor || has(&vision) { 0.0 } else { approx_model_gb(&vision) });
     let free_gb = free_disk_gb(&home_dir());
     let comps = vec![
@@ -1009,6 +1054,49 @@ fn cannot_install(report: &Value, requested: &[String]) -> Vec<(String, String)>
         .collect()
 }
 
+/// Install parts one after another, going on when one fails: what worked, and what didn't.
+#[doc(hidden)]
+pub async fn in_turn<F: Future<Output = Result<String, String>>>(ctx: &JobCtx, order: &[&'static str], put_in: impl Fn(&'static str, f64, f64) -> F) -> (Vec<Value>, Vec<Value>) {
+    /// However this ends, the next install starts with a clean slate.
+    struct Over;
+    impl Drop for Over {
+        fn drop(&mut self) {
+            PAST_ESSENTIALS.store(false, Ordering::Relaxed);
+        }
+    }
+    let _over = Over;
+    let weight = |c: &str| match c {
+        "ffmpeg" => 10.0,
+        "ollama" => 20.0,
+        "whisper" => 7.0,
+        "models" => 55.0,
+        "obsidian" => 8.0,
+        _ => 3.0,
+    };
+    let total: f64 = order.iter().map(|c| weight(c)).sum();
+    let mut at = 0.0;
+    let (mut installed, mut failed) = (Vec::new(), Vec::new());
+    for (i, c) in order.iter().enumerate() {
+        PAST_ESSENTIALS.store(!order[i..].iter().any(|c| ESSENTIALS.contains(c)), Ordering::Relaxed);
+        let from = at / total * 100.0;
+        at += weight(c);
+        ctx.progress(from, &format!("Installing {c}..."));
+        match put_in(c, from, at / total * 100.0).await {
+            Ok(msg) => {
+                tracing::info!(component = c, "{msg}");
+                ctx.step(&format!("✓ {c}: {msg}"));
+                installed.push(json!({"id": c, "detail": msg}));
+            }
+            Err(e) => {
+                tracing::warn!(component = c, error = %e, "install failed");
+                ctx.step(&format!("✗ {c}: {e}"));
+                failed.push(json!({"id": c, "error": e}));
+            }
+        }
+    }
+    (installed, failed)
+}
+
 /// Install the requested components (default: everything required that is missing).
 /// Continues past individual failures and reports each one.
 pub async fn install(ctx: &JobCtx, requested: &[String], editor: Option<&str>, vision: Option<&str>) -> Result<Value, String> {
@@ -1027,8 +1115,7 @@ pub async fn install(ctx: &JobCtx, requested: &[String], editor: Option<&str>, v
     let editor = editor.map(String::from).unwrap_or_else(|| comp("models")["editor_model"].as_str().unwrap_or("qwen3:8b").to_string());
     let vision = vision.map(String::from).unwrap_or_else(|| comp("models")["vision_model"].as_str().unwrap_or("qwen2.5vl:7b").to_string());
 
-    // Ollama must exist before models; order matters.
-    let order: Vec<&str> = COMPONENTS.iter().copied().filter(|c| missing.iter().any(|m| m == c)).collect();
+    let order: Vec<&'static str> = COMPONENTS.iter().copied().filter(|c| missing.iter().any(|m| m == c)).collect();
     let cannot = cannot_install(&report, requested);
     if order.is_empty() {
         let why = cannot.iter().map(|(_, why)| why.as_str()).collect::<Vec<_>>().join(" ");
@@ -1040,45 +1127,26 @@ pub async fn install(ctx: &JobCtx, requested: &[String], editor: Option<&str>, v
         ctx.progress(100.0, &summary);
         return Ok(json!({"installed": [], "failed": [], "skipped": [], "summary": summary}));
     }
-    let weights: HashMap<&str, f64> = [("ffmpeg", 10.0), ("yt_dlp", 3.0), ("ollama", 20.0), ("whisper", 7.0), ("models", 55.0), ("cloudflared", 3.0), ("obsidian", 8.0)].into_iter().collect();
-    let total: f64 = order.iter().map(|c| weights[c]).sum();
-    let mut at = 0.0;
-    let mut installed = Vec::new();
-    let mut failed: Vec<Value> = cannot.into_iter().map(|(id, why)| json!({"id": id, "error": why})).collect();
-    for c in &order {
-        let from = at / total * 100.0;
-        at += weights[c];
-        let to = at / total * 100.0;
-        ctx.progress(from, &format!("Installing {c}..."));
-        let res = match *c {
+    let named = (editor_named, vision_named);
+    let (editor, vision) = (editor.as_str(), vision.as_str());
+    let (installed, mut failed) = in_turn(ctx, &order, |c, from, to| async move {
+        match c {
             "ffmpeg" => install_ffmpeg(ctx, from, to).await,
             "yt_dlp" => install_ytdlp(ctx, from, to).await,
             "ollama" => install_ollama(ctx, from, to).await,
             "whisper" => install_whisper(ctx, from, to).await,
             "cloudflared" => install_cloudflared(ctx, from, to).await,
             "obsidian" => install_obsidian(ctx).await,
-            "models" => match install_models(ctx, &editor, &vision, from, to).await {
-                Ok((e, v)) => {
-                    let env = model_settings(&load_settings(), (e.as_str(), editor_named), (v.as_str(), vision_named));
-                    save_env_updates(&env).map(|_| format!("editor {e} + VL Eyes {v} ready"))
-                }
-                Err(e) => Err(e),
-            },
+            "models" => {
+                let (e, v) = install_models(ctx, editor, vision, from, to).await?;
+                let env = model_settings(&load_settings(), (e.as_str(), named.0), (v.as_str(), named.1));
+                save_env_updates(&env).map(|_| format!("editor {e} + VL Eyes {v} ready"))
+            }
             _ => Ok("skipped".into()),
-        };
-        match res {
-            Ok(msg) => {
-                tracing::info!(component = c, "{msg}");
-                ctx.step(&format!("✓ {c}: {msg}"));
-                installed.push(json!({"id": c, "detail": msg}));
-            }
-            Err(e) => {
-                tracing::warn!(component = c, error = %e, "install failed");
-                ctx.step(&format!("✗ {c}: {e}"));
-                failed.push(json!({"id": c, "error": e}));
-            }
         }
-    }
+    })
+    .await;
+    failed.splice(0..0, cannot.into_iter().map(|(id, why)| json!({"id": id, "error": why})));
     let summary = if failed.is_empty() {
         format!("Installed {} component(s) — CutLoop is ready", installed.len())
     } else {
@@ -1102,6 +1170,30 @@ pub async fn job_install(ctx: &JobCtx, payload: &Value) -> Result<Value, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_install_only_adds_what_is_missing() {
+        let ask = |parts: &[&str], editor: &str| json!({"components": parts, "editor_model": editor, "vision_model": ""});
+        let left = |active: &[Value], w: Value| still_needed(active, &w).1;
+        let listener = ask(&["whisper"], "");
+        assert_eq!(left(&[], listener.clone()), ["whisper"]);
+        assert_eq!(left(&[ask(&["yt_dlp"], "")], listener.clone()), ["whisper"]);
+        assert!(left(&[ask(&["yt_dlp"], ""), listener.clone()], ask(&["whisper", "yt_dlp"], "")).is_empty());
+        // Naming nothing means everything a new computer needs.
+        let rest: Vec<&str> = basics().into_iter().filter(|p| *p != "yt_dlp").collect();
+        assert_eq!(left(&[ask(&["yt_dlp"], "")], ask(&[], "")), rest);
+        assert!(left(&[ask(&[], "")], ask(&["ffmpeg", "models"], "")).is_empty());
+        assert_eq!(left(&[ask(&[], "")], ask(&["obsidian"], "")), ["obsidian"]);
+        // Another model isn't the one that's coming.
+        assert_eq!(left(&[ask(&[], "")], ask(&["models"], "qwen3:14b")), ["models"]);
+        assert!(left(&[ask(&["models"], "qwen3")], ask(&["models"], "qwen3:latest")).is_empty());
+    }
+
+    #[test]
+    fn what_clips_need_is_installed_before_the_big_downloads() {
+        let at = |c: &str| COMPONENTS.iter().position(|x| *x == c).unwrap();
+        assert!(ESSENTIALS.iter().all(|e| at(e) < at("ollama")) && at("ollama") < at("models"));
+    }
 
     #[test]
     fn youtube_links_are_known() {

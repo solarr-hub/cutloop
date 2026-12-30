@@ -330,11 +330,14 @@ fn inside(p: &Path, base: &Path) -> bool {
 /// side-by-side comparison) or any source referenced by another clip / VOD.
 pub fn cleanup_candidates() -> Vec<Value> {
     let mut items: Vec<(PathBuf, String)> = Vec::new();
+    // A clip that's being changed isn't finished with, whatever it was before.
+    let changing: HashSet<String> = db::unfinished_jobs().into_iter().map(|j| j.clip_id).collect();
     let clips = db::list_clips(None);
+    let gone = |c: &db::ClipRecord| c.status == "trashed" && !changing.contains(&c.id);
     let current: HashMap<String, (i64, String)> = clips.iter().map(|c| (c.id.clone(), (c.version, c.status.clone()))).collect();
     for v in db::all_versions() {
         let Some((cur_ver, status)) = current.get(&v.clip_id) else { continue };
-        let finished = status == "approved" || status == "trashed";
+        let finished = (status == "approved" || status == "trashed") && !changing.contains(&v.clip_id);
         if !finished || (v.version == *cur_ver && status == "approved") || v.export_path.is_empty() {
             continue;
         }
@@ -347,9 +350,9 @@ pub fn cleanup_candidates() -> Vec<Value> {
         }
     }
     // Trashed-clip sources nobody else references.
-    let vod_sources: HashSet<String> = db::list_vods(None).into_iter().map(|v| v.source_path).collect();
-    for c in clips.iter().filter(|c| c.status == "trashed" && !c.source_path.is_empty()) {
-        let shared = vod_sources.contains(&c.source_path) || clips.iter().any(|o| o.id != c.id && o.source_path == c.source_path && o.status != "trashed");
+    let vod_sources: HashSet<String> = db::stream_files().into_iter().map(|v| v.path).collect();
+    for c in clips.iter().filter(|c| gone(c) && !c.source_path.is_empty()) {
+        let shared = vod_sources.contains(&c.source_path) || clips.iter().any(|o| o.source_path == c.source_path && !gone(o));
         let p = PathBuf::from(&c.source_path);
         if !shared && p.exists() && inside(&p, &uploads_dir()) {
             items.push((p, "unused source of trashed clip".into()));

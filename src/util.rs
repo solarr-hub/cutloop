@@ -115,6 +115,58 @@ pub fn tokio_cmd(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Comman
     c
 }
 
+/// A running program that takes everything it started with it. Some programs, like yt-dlp on Windows,
+/// start through a small launcher, and `kill_on_drop` only stops that. Dropping this before the
+/// program was waited for ends the whole family.
+///
+/// Read its output from the pipes and then `wait()`. Use it like the [`tokio::process::Child`] it holds.
+pub struct ProcTree(tokio::process::Child);
+
+impl ProcTree {
+    pub fn new(child: tokio::process::Child) -> Self {
+        ProcTree(child)
+    }
+}
+
+impl std::ops::Deref for ProcTree {
+    type Target = tokio::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ProcTree {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ProcTree {
+    fn drop(&mut self) {
+        // No number any more once it has ended and been waited for.
+        let Some(pid) = self.0.id() else { return };
+        // The launcher has to be alive for this, so its family goes first.
+        #[cfg(windows)]
+        let _ = cmd("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).stdin(std::process::Stdio::null()).output();
+        #[cfg(not(windows))]
+        {
+            let mut sys = sysinfo::System::new();
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+            let mut family = vec![sysinfo::Pid::from_u32(pid)];
+            let mut at = 0;
+            while at < family.len() {
+                let of = family[at];
+                family.extend(sys.processes().iter().filter(|(_, p)| p.parent() == Some(of) && p.thread_kind().is_none()).map(|(id, _)| *id));
+                at += 1;
+            }
+            for p in family.iter().skip(1).filter_map(|id| sys.process(*id)) {
+                p.kill();
+            }
+        }
+        let _ = self.0.start_kill();
+    }
+}
+
 /// Validate a user-supplied remote media URL before it reaches `yt-dlp` (or any CLI tool).
 /// Rejects option injection (`--exec=...`), non-http(s) schemes, whitespace and control chars.
 pub fn validate_remote_media_url(raw: &str) -> Result<String, String> {
@@ -191,6 +243,49 @@ mod security_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_dropped_program_takes_what_it_started_along() {
+        let family = |of: u32| -> Vec<sysinfo::Pid> {
+            let mut sys = sysinfo::System::new();
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+            sys.processes().iter().filter(|(_, p)| p.parent() == Some(sysinfo::Pid::from_u32(of)) && p.name().to_string_lossy().to_lowercase().starts_with(if cfg!(windows) { "ping" } else { "sleep" })).map(|(id, _)| *id).collect()
+        };
+        let alive = |id: sysinfo::Pid| {
+            let mut sys = sysinfo::System::new();
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[id]), true);
+            sys.process(id).is_some_and(|p| !matches!(p.status(), sysinfo::ProcessStatus::Zombie))
+        };
+        // A shell that starts the program that does the work, like a launcher does.
+        let (shell, args) = if cfg!(windows) { ("cmd", ["/C", "ping -n 60 127.0.0.1 & echo over"]) } else { ("sh", ["-c", "sleep 60; echo over"]) };
+        let start = || tokio_cmd(shell).args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).kill_on_drop(true).spawn().unwrap();
+        let tree = ProcTree::new(start());
+        let mut worker = None;
+        for _ in 0..200 {
+            worker = family(tree.id().unwrap()).first().copied();
+            if worker.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let worker = worker.expect("the shell started its program");
+        drop(tree);
+        for _ in 0..100 {
+            if !alive(worker) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("it went on without its launcher");
+    }
+
+    #[tokio::test]
+    async fn a_program_that_ended_by_itself_is_left_alone() {
+        let (shell, args) = if cfg!(windows) { ("cmd", ["/C", "exit 3"]) } else { ("sh", ["-c", "exit 3"]) };
+        let mut tree = ProcTree::new(tokio_cmd(shell).args(args).spawn().unwrap());
+        assert_eq!(tree.wait().await.unwrap().code(), Some(3));
+        assert!(tree.id().is_none(), "so there's nothing to end when it's dropped");
+    }
 
     #[test]
     fn safe_join_blocks_traversal_and_absolute_paths() {

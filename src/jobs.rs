@@ -5,17 +5,21 @@
 //!   headless `cutloop worker` nodes) `BRPOP`s from the same list. Progress events are
 //!   `PUBLISH`ed on `cutloop:events` and mirrored into the HQ's SQLite + SSE feed.
 //!
-//! Concurrency on each node is bounded by a Tokio `Semaphore` (`MAX_CONCURRENT_WORKERS`).
+//! On one computer jobs wait in four lines (see [`Lane`]), so a clip or an install never waits for a
+//! whole stream to be scanned. With redis every node takes `MAX_CONCURRENT_WORKERS` jobs of any kind.
 
 use crate::config::{load_settings, node_id};
 use crate::db::{self, JobRecord};
 use crate::events::{self, StudioEvent};
 use crate::resp::RedisConn;
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::AbortHandle;
 
 pub const REDIS_QUEUE_KEY: &str = "cutloop:jobs";
 pub const REDIS_EVENTS_CHANNEL: &str = "cutloop:events";
@@ -34,8 +38,36 @@ pub const KNOWN_KINDS: &[&str] = &[
     "vod_autopilot",
 ];
 
-static LOCAL_TX: OnceLock<mpsc::UnboundedSender<String>> = OnceLock::new();
-static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+/// The line a job waits in. A clip is never changed by two jobs at once, because
+/// [`db::queue_job`] lets only one in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lane {
+    /// Streams, and anything else that takes a while: `MAX_CONCURRENT_WORKERS` at a time.
+    Scans,
+    /// Making and changing clips, one at a time.
+    Clips,
+    /// Installing, one at a time.
+    Installs,
+    /// Getting a clip ready to post, one at a time.
+    Posts,
+}
+
+const LANES: [Lane; 4] = [Lane::Scans, Lane::Clips, Lane::Installs, Lane::Posts];
+
+fn lane(kind: &str) -> Lane {
+    match kind {
+        k if db::CLIP_KINDS.contains(&k) => Lane::Clips,
+        "install_deps" => Lane::Installs,
+        "publish_package" => Lane::Posts,
+        _ => Lane::Scans,
+    }
+}
+
+/// One sender per lane, in the order of [`LANES`].
+static LOCAL_TX: OnceLock<Vec<mpsc::UnboundedSender<String>>> = OnceLock::new();
+static CAPACITY: OnceLock<usize> = OnceLock::new();
+/// What's being worked on right now, and how to stop it.
+static RUNNING: LazyLock<Mutex<HashMap<String, AbortHandle>>> = LazyLock::new(Default::default);
 static SHUTDOWN: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
 static REDIS_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Outgoing event forwarder for redis mode (events published by this node's jobs).
@@ -54,12 +86,15 @@ pub fn is_redis_backend() -> bool {
 }
 
 pub fn worker_capacity() -> usize {
-    SEMAPHORE.get().map(|_| load_settings().max_concurrent_workers).unwrap_or(0)
+    CAPACITY.get().copied().unwrap_or(0)
 }
 
 pub fn busy_workers() -> usize {
-    let cap = load_settings().max_concurrent_workers;
-    SEMAPHORE.get().map(|s| cap.saturating_sub(s.available_permits())).unwrap_or(0)
+    running().len()
+}
+
+fn running() -> MutexGuard<'static, HashMap<String, AbortHandle>> {
+    RUNNING.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 // ---------------------------------------------------------------------------
@@ -185,26 +220,63 @@ pub async fn enqueue(kind: &str, channel_slug: &str, clip_id: &str, payload: Val
         payload,
         ..Default::default()
     };
-    db::insert_job(&job)?;
-    JobCtx::new(&job).emit("queued", Some(0.0), "Queued", json!({}));
-    dispatch(&job).await?;
+    queue(job).await
+}
+
+async fn queue(job: JobRecord) -> Result<JobRecord, String> {
+    db::queue_job(&job)?;
+    let ctx = JobCtx::new(&job);
+    ctx.emit("queued", Some(0.0), &job.progress_text, json!({}));
+    if let Err(e) = dispatch(&job).await {
+        // Left waiting, it would keep its clip from being changed for good.
+        db::finish_job(&job.id, "failed", "", &e, &json!({}), &e);
+        ctx.emit("failed", None, &e, json!({"error": e}));
+        return Err(e);
+    }
     Ok(job)
 }
 
-/// Re-dispatch a failed / interrupted job with its original payload.
+/// Re-dispatch a failed / interrupted / stopped job with its original payload.
 pub async fn retry(job_id: &str) -> Result<JobRecord, String> {
     let mut job = db::get_job(job_id).ok_or("Job not found")?;
-    if matches!(job.status.as_str(), "queued" | "running") {
-        return Err("Job is already queued or running".into());
+    if running().contains_key(job_id) {
+        return Err("This is still stopping. Try again in a moment.".into());
     }
     job.status = "queued".into();
     job.error.clear();
     job.progress_pct = 0.0;
     job.progress_text = "Queued (retry)".into();
-    db::insert_job(&job)?;
-    JobCtx::new(&job).emit("queued", Some(0.0), "Queued (retry)", json!({}));
-    dispatch(&job).await?;
-    Ok(job)
+    queue(job).await
+}
+
+/// Stop a job, whether it's waiting or running. It counts as cancelled right away. Work that's going
+/// on ends a moment later, at its next pause.
+pub fn cancel(job_id: &str) -> Result<(), String> {
+    let job = db::get_job(job_id).ok_or("That job is gone.")?;
+    if is_redis_backend() && !running().contains_key(job_id) {
+        return Err("This job is shared with your other computers, so it can't be stopped from here.".into());
+    }
+    if !db::cancel_job(job_id) {
+        return Err("That's already finished.".into());
+    }
+    JobCtx::new(&job).emit("cancelled", None, "Stopped", json!({}));
+    // Looked up after that, because a job is on the list before it's marked as running.
+    let work = running().get(job_id).cloned();
+    match work {
+        Some(w) => w.abort(),
+        None => release_stream(job_id, STOPPED),
+    }
+    Ok(())
+}
+
+const STOPPED: &str = "You stopped this before it finished.";
+
+/// The stream a scan was on shouldn't say it's being scanned for ever.
+fn release_stream(job_id: &str, why: &str) {
+    if let Some(id) = db::release_stream(job_id, why) {
+        let status = db::get_vod(&id).map(|v| v.status);
+        events::publish("vod", json!({"vod_id": id, "status": status}));
+    }
 }
 
 /// Snapshot rows a remote worker needs (it has its own local SQLite).
@@ -222,7 +294,7 @@ async fn dispatch(job: &JobRecord) -> Result<(), String> {
         c.lpush(REDIS_QUEUE_KEY, &msg).await
     } else {
         match LOCAL_TX.get() {
-            Some(tx) => tx.send(job.id.clone()).map_err(|_| "Worker pool is shut down".to_string()),
+            Some(tx) => tx[lane(&job.kind) as usize].send(job.id.clone()).map_err(|_| "Worker pool is shut down".to_string()),
             // Workers not started (CLI / tests): job stays queued and runs on next start.
             None => Ok(()),
         }
@@ -233,7 +305,20 @@ async fn dispatch(job: &JobRecord) -> Result<(), String> {
 // Execution
 // ---------------------------------------------------------------------------
 
+#[doc(hidden)]
+pub type StandIn = fn(JobCtx, JobRecord) -> Option<Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>>;
+static STAND_IN: OnceLock<StandIn> = OnceLock::new();
+
+/// Do this in place of the real work, for the jobs it answers for. Only for tests.
+#[doc(hidden)]
+pub fn pretend(work: StandIn) {
+    let _ = STAND_IN.set(work);
+}
+
 async fn run_handler(ctx: &JobCtx, job: &JobRecord) -> Result<Value, String> {
+    if let Some(work) = STAND_IN.get().and_then(|f| f(ctx.clone(), job.clone())) {
+        return work.await;
+    }
     match job.kind.as_str() {
         "import_render" => crate::learning::job_import_render(ctx, &job.payload).await,
         "critique" => crate::learning::job_critique(ctx, &job.payload).await,
@@ -250,102 +335,137 @@ async fn run_handler(ctx: &JobCtx, job: &JobRecord) -> Result<Value, String> {
     }
 }
 
-/// Execute one job end-to-end (status bookkeeping + events).
+/// Execute one job end-to-end (status bookkeeping + events). Does nothing when it was stopped first.
 pub async fn execute(job: JobRecord) {
     let ctx = JobCtx::new(&job);
-    db::mark_job_started(&job.id, &node_id());
-    ctx.emit("running", Some(0.0), "Started", json!({}));
-    tracing::info!(job = %job.id, kind = %job.kind, "job started");
     let started = Instant::now();
-    let outcome = run_handler(&ctx, &job).await;
+    let work = {
+        // Held until the job is on the list, so a stop that comes in right now still finds it.
+        let mut list = running();
+        if list.contains_key(&job.id) {
+            // Stopped and tried again while it waited, so it's in line twice.
+            return;
+        }
+        let (ctx, job) = (ctx.clone(), job.clone());
+        let id = job.id.clone();
+        let work = tokio::spawn(async move {
+            if !db::mark_job_started(&job.id, &node_id()) {
+                return None;
+            }
+            ctx.emit("running", Some(0.0), "Started", json!({}));
+            tracing::info!(job = %job.id, kind = %job.kind, "job started");
+            Some(run_handler(&ctx, &job).await)
+        });
+        list.insert(id, work.abort_handle());
+        work
+    };
+    // When it's stopped, this comes back once everything it was holding is let go.
+    let outcome = work.await;
+    running().remove(&job.id);
+    let outcome = match outcome {
+        Ok(None) => {
+            if db::get_job(&job.id).is_some_and(|j| j.status == "cancelled") {
+                release_stream(&job.id, STOPPED);
+            }
+            return;
+        }
+        Ok(Some(r)) => r,
+        Err(_) => Err("This stopped because of a mistake in CutLoop. Try again.".to_string()),
+    };
     let secs = started.elapsed().as_secs_f64();
-    match outcome {
+    let kept = match outcome {
         Ok(result) => {
             let engine = result["engine"].as_str().unwrap_or("").to_string();
             let text = result["summary"].as_str().map(String::from).unwrap_or_else(|| format!("Done in {secs:.1}s"));
-            db::finish_job(&job.id, "done", &engine, &text, &result, "");
-            let mirror = json!({"clip": result.get("clip").cloned(), "vod": result.get("vod").cloned(), "version_note": result.get("version_note").cloned()});
-            ctx.emit("done", Some(100.0), &text, json!({"engine": engine, "result": result, "mirror": mirror}));
-            tracing::info!(job = %job.id, secs, "job done");
+            let kept = db::finish_job(&job.id, "done", &engine, &text, &result, "");
+            if kept {
+                let mirror = json!({"clip": result.get("clip").cloned(), "vod": result.get("vod").cloned(), "version_note": result.get("version_note").cloned()});
+                ctx.emit("done", Some(100.0), &text, json!({"engine": engine, "result": result, "mirror": mirror}));
+                tracing::info!(job = %job.id, secs, "job done");
+            }
+            kept
         }
         Err(e) => {
-            db::finish_job(&job.id, "failed", "", &e, &json!({}), &e);
-            ctx.emit("failed", None, &e, json!({"error": e}));
-            tracing::warn!(job = %job.id, error = %e, "job failed");
+            let kept = db::finish_job(&job.id, "failed", "", &e, &json!({}), &e);
+            if kept {
+                ctx.emit("failed", None, &e, json!({"error": e}));
+                tracing::warn!(job = %job.id, error = %e, "job failed");
+                release_stream(&job.id, &e);
+            }
+            kept
         }
+    };
+    if !kept {
+        tracing::info!(job = %job.id, secs, "job stopped");
+        release_stream(&job.id, STOPPED);
     }
 }
 
-/// Whether a job waits for a game to end. Installing something was asked for just now, and posting
-/// has a time to keep.
-fn gives_way(kind: &str) -> bool {
-    !matches!(kind, "install_deps" | "publish_package")
+/// Wait until nobody is gaming and the parts a video needs aren't on their way in.
+async fn good_time() {
+    loop {
+        crate::calm::wait().await;
+        if !crate::installer::essentials_pending() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
-async fn run_permitted(sem: Arc<Semaphore>, job: JobRecord) {
-    let Ok(permit) = sem.acquire_owned().await else { return };
-    tokio::spawn(async move {
-        execute(job).await;
-        drop(permit);
-    });
+/// Take the jobs of one lane in the order they came.
+async fn run_lane(lane: Lane, size: usize, mut line: mpsc::UnboundedReceiver<String>) {
+    let sem = Arc::new(Semaphore::new(size));
+    let mut shutdown = shutdown_signal();
+    loop {
+        let id = tokio::select! {
+            _ = shutdown.changed() => break,
+            next = line.recv() => match next { Some(id) => id, None => break },
+        };
+        let Ok(permit) = sem.clone().acquire_owned().await else { break };
+        // Installing something was asked for just now, and posting has a time to keep.
+        if matches!(lane, Lane::Scans | Lane::Clips) {
+            good_time().await;
+        }
+        if *shutdown.borrow() {
+            break;
+        }
+        // Its turn can be hours after it got in line, so look at it only now.
+        let Some(job) = db::get_job(&id).filter(|j| j.status == "queued") else { continue };
+        tokio::spawn(async move {
+            execute(job).await;
+            drop(permit);
+        });
+    }
 }
 
 /// Start the worker pool. Call once per process (HQ server or `cutloop worker`).
 pub fn start_workers() {
     let s = load_settings();
-    let sem = SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(s.max_concurrent_workers))).clone();
     db::mark_interrupted_jobs();
 
     if s.queue_backend == "redis" {
         REDIS_ACTIVE.store(true, Ordering::Relaxed);
-        start_redis_loops(s.redis_url.clone(), sem);
+        let _ = CAPACITY.set(s.max_concurrent_workers);
+        start_redis_loops(s.redis_url.clone(), Arc::new(Semaphore::new(s.max_concurrent_workers)));
         tracing::info!(workers = s.max_concurrent_workers, node = %node_id(), "Redis job queue active");
         return;
     }
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let _ = LOCAL_TX.set(tx.clone());
+    let size = |l: Lane| if l == Lane::Scans { s.max_concurrent_workers } else { 1 };
+    let mut lines = Vec::new();
+    for l in LANES {
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        lines.push(tx);
+        tokio::spawn(run_lane(l, size(l), rx));
+    }
+    let _ = CAPACITY.set(LANES.into_iter().map(size).sum());
+    // Open before looking for older ones, so a job that comes in right now can't be missed.
+    let lines = LOCAL_TX.get_or_init(|| lines);
     // Re-dispatch anything still queued from a previous run.
     for j in db::jobs_with_status("queued") {
-        let _ = tx.send(j.id);
+        let _ = lines[lane(&j.kind) as usize].send(j.id);
     }
-    // Jobs that give way to a game wait in a line of their own, so an install is never stuck behind them.
-    let (later, mut waiting) = mpsc::unbounded_channel::<String>();
-    let (sem_later, mut shutdown_later) = (sem.clone(), shutdown_signal());
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = shutdown_later.changed() => break,
-                msg = waiting.recv() => {
-                    let Some(id) = msg else { break };
-                    crate::calm::wait().await;
-                    // That can take hours, so look again.
-                    let Some(job) = db::get_job(&id) else { continue };
-                    if job.status != "queued" { continue; }
-                    run_permitted(sem_later.clone(), job).await;
-                }
-            }
-        }
-    });
-    let mut shutdown = shutdown_signal();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => break,
-                msg = rx.recv() => {
-                    let Some(id) = msg else { break };
-                    let Some(job) = db::get_job(&id) else { continue };
-                    if job.status != "queued" { continue; }
-                    if gives_way(&job.kind) {
-                        let _ = later.send(id);
-                    } else {
-                        run_permitted(sem.clone(), job).await;
-                    }
-                }
-            }
-        }
-    });
-    tracing::info!(workers = s.max_concurrent_workers, "SQLite job queue active");
+    tracing::info!(scans = s.max_concurrent_workers, "SQLite job queue active");
 }
 
 /// Mirror a remote node's terminal job event into the local SQLite (HQ side).
@@ -378,7 +498,9 @@ pub fn mirror_remote_event(ev: &StudioEvent) {
                 }
             db::finish_job(job_id, "done", d["engine"].as_str().unwrap_or(""), text, &d["result"], "");
         }
-        "failed" => db::finish_job(job_id, "failed", "", text, &json!({}), d["error"].as_str().unwrap_or(text)),
+        "failed" => {
+            db::finish_job(job_id, "failed", "", text, &json!({}), d["error"].as_str().unwrap_or(text));
+        }
         _ => {
             if let Some(p) = d["pct"].as_f64() {
                 db::update_job_progress(job_id, p, text);
@@ -486,7 +608,8 @@ fn start_redis_loops(url: String, sem: Arc<Semaphore>) {
                         && !vod.id.is_empty() && db::get_vod(&vod.id).is_none() {
                             let _ = db::upsert_vod(&vod);
                         }
-                    if db::get_job(&job.id).is_none() {
+                    // This node may still have it from an earlier try.
+                    if !db::get_job(&job.id).is_some_and(|j| matches!(j.status.as_str(), "queued" | "cancelled")) {
                         let _ = db::insert_job(&job);
                     }
                     tokio::spawn(async move {
@@ -515,6 +638,21 @@ mod tests {
         ctx.progress(50.0, "x");
         ctx.step("y");
         assert!(ctx.is_detached());
+    }
+
+    #[test]
+    fn a_short_job_never_shares_a_line_with_a_long_one() {
+        for k in KNOWN_KINDS {
+            let want = match *k {
+                "import_render" | "critique" | "manual_edit" => Lane::Clips,
+                "install_deps" => Lane::Installs,
+                "publish_package" => Lane::Posts,
+                _ => Lane::Scans,
+            };
+            assert_eq!(lane(k), want, "{k}");
+        }
+        assert_eq!(lane("something new"), Lane::Scans);
+        assert!(LANES.iter().enumerate().all(|(i, l)| *l as usize == i), "the senders are looked up by this number");
     }
 
     #[test]
