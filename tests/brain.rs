@@ -20,6 +20,7 @@ async fn openrouter(seen: Seen) -> String {
         .route("/key", get(move |h: HeaderMap| async move {
             if good(&h) { Json(json!({"data": {"free_model_daily_requests": {"used": 3, "limit": 50, "remaining": 47}}})).into_response() } else { StatusCode::UNAUTHORIZED.into_response() }
         }))
+        .route("/models", get(async || Json(json!({"data": [{"id": "qwen3.5:4b"}]}))))
         .route("/chat/completions", post(async |State(seen): State<Seen>, Json(b): Json<Value>| {
             seen.lock().unwrap().push(b.clone());
             if b["model"] == "maker/broke" {
@@ -122,4 +123,32 @@ async fn pick_who_writes() {
     call(SAVE, json!({"brain": "openrouter", "key": ""})).await.unwrap();
     assert_eq!(state().await["brain"], "local");
     assert!(!std::fs::read_to_string(home.join(".env")).unwrap().contains("sk-or-good"));
+
+    // Going back to this PC is always possible, but whether an AI is there is said separately.
+    let env = |pairs: &[(&str, &str)]| cutloop::config::save_env_updates(&pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()).unwrap();
+    for (url, model, there) in [(at.as_str(), "qwen3.5:4b", true), (&at, "not-pulled:1b", false), ("http://127.0.0.1:9/v1", "qwen3.5:4b", false)] {
+        env(&[("EDITOR_PROVIDER", "ollama"), ("EDITOR_BASE_URL", url), ("EDITOR_MODEL", model)]);
+        let local = one(&state().await, "local");
+        assert_eq!((&local["installed"], &local["ready"]), (&json!(there), &json!(true)), "{url} {model}");
+    }
+
+    // An AI in the cloud, set up in Studio, is never called the one on this computer.
+    assert!(call(SAVE, json!({"brain": "studio"})).await.unwrap_err().contains("in Studio first"));
+    env(&[("EDITOR_PROVIDER", "gemini"), ("EDITOR_BASE_URL", "https://cloud.example/v1"), ("EDITOR_API_KEY", "gem-key"), ("EDITOR_MODEL", "gem")]);
+    let s = state().await;
+    assert_eq!((&s["brain"], &one(&s, "studio")["name"]), (&json!("studio"), &json!("Google Gemini")));
+    assert!(!s.to_string().contains("gem-key"));
+    assert!(cutloop::brain::plain("HTTP 401: no").contains("Google Gemini didn't accept your key"));
+    for b in s["brains"].as_array().unwrap() {
+        assert_eq!(b["about"].as_str().unwrap().contains("what was said in your stream"), b["id"] != "local", "{b}");
+    }
+    // Picking this computer really moves the writing here.
+    call(SAVE, json!({"brain": "local"})).await.unwrap();
+    assert_eq!(state().await["brain"], "local");
+    assert_eq!(cutloop::router::editor_endpoint(None).base_url, "http://127.0.0.1:9/v1");
+    assert!(!std::fs::read_to_string(home.join(".env")).unwrap().contains("gem-key"));
+    // Changed their mind: the page puts back what it was after a try that didn't work.
+    assert_eq!(call(SAVE, json!({"brain": "studio"})).await.unwrap()["brain"], "studio");
+    let ep = cutloop::router::editor_endpoint(None);
+    assert_eq!((ep.base_url.as_str(), ep.api_key.as_str(), ep.model.as_str()), ("https://cloud.example/v1", "gem-key", "gem"));
 }
