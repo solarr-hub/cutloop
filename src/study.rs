@@ -87,6 +87,8 @@ pub struct Channel {
 #[derive(Debug, Clone, Serialize)]
 pub struct Study {
     pub topic: String,
+    /// What was typed into YouTube's search, which isn't always the topic.
+    pub searched: String,
     pub looked_at: usize,
     pub channels: usize,
     pub usual: f64,
@@ -118,6 +120,7 @@ pub fn sum_up(topic: &str, mut all: Vec<Found>, checked: Vec<Channel>, now: f64)
     let total: i64 = all.iter().map(|f| f.views).sum();
     Some(Study {
         topic: topic.into(),
+        searched: topic.into(),
         looked_at: all.len(),
         channels: all.iter().map(|f| f.channel_id.as_str()).collect::<HashSet<_>>().len(),
         usual: middle(all.iter().map(|f| f.views as f64).collect())?,
@@ -136,7 +139,7 @@ fn cell(s: &str) -> String {
 pub fn as_note(s: &Study, day: &str) -> String {
     let mut o = format!(
         "Read from YouTube's public search on {day}. These are the {} results YouTube showed for \"{}\", which isn't every video there is.\n\n## What it looks like\n- The middle video had about **{}** views.\n- {} different channels made them.\n- The three biggest took **{:.0}%** of all the views.\n- {} of them were posted in the last year or so.\n\n## Do small channels get through?\n{}\n",
-        s.looked_at, cell(&s.topic), say(s.usual), s.channels, s.top_share * 100.0, s.this_year, s.verdict()
+        s.looked_at, cell(&s.searched), say(s.usual), s.channels, s.top_share * 100.0, s.this_year, s.verdict()
     );
     if !s.checked.is_empty() {
         o += "\n| Channel | Usual views | Here |\n|---|---|---|\n";
@@ -160,7 +163,17 @@ pub fn clean_topic(t: &str) -> Result<String, String> {
     }
 }
 
-pub async fn study(topic: &str, search: &str) -> Result<Study, String> {
+/// `(topic, what to search for)`. A niche from the library has a better search than its own name, and
+/// is always called by that name, so the web page and the terminal save the same note.
+pub fn search_for(topic: &str) -> (String, String) {
+    let known = library::niches().into_iter().find(|n| n.title.eq_ignore_ascii_case(topic));
+    let topic = known.as_ref().map_or(topic, |n| &n.title).to_string();
+    let search = known.and_then(|n| n.frontmatter["search"].as_str().map(String::from)).unwrap_or_else(|| topic.clone());
+    (topic, search)
+}
+
+pub async fn study(topic: &str) -> Result<Study, String> {
+    let (topic, search) = search_for(topic);
     static ONE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
     let _turn = ONE.acquire().await.map_err(|e| e.to_string())?;
     let all = read(&ytdlp_list(&format!("ytsearch{LOOK_AT}:{search}"), LOOK_AT).await?);
@@ -186,7 +199,8 @@ pub async fn study(topic: &str, search: &str) -> Result<Study, String> {
         (others.len() >= 5).then(|| middle(others)).flatten().map(|usual| Channel { name: f.channel.clone(), usual, best: f })
     });
     let checked: Vec<Channel> = futures_util::future::join_all(looks).await.into_iter().flatten().collect();
-    let mut s = sum_up(topic, all, checked, db::now_f64()).ok_or("YouTube showed nothing for that.")?;
+    let mut s = sum_up(&topic, all, checked, db::now_f64()).ok_or("YouTube showed nothing for that.")?;
+    s.searched = search;
     let day = chrono::Local::now().format("%Y-%m-%d").to_string();
     match keep("Studies", &s, &day) {
         Ok(name) => s.note = format!("Library/Studies/{name}.md"),
@@ -262,9 +276,7 @@ async fn api_study(Json(b): Json<Req>) -> Response {
         Ok(t) => t,
         Err(e) => return bad(e),
     };
-    let known = library::niches().into_iter().find(|n| n.title.eq_ignore_ascii_case(&topic));
-    let search = known.and_then(|n| n.frontmatter["search"].as_str().map(String::from)).unwrap_or_else(|| topic.clone());
-    match study(&topic, &search).await {
+    match study(&topic).await {
         Ok(s) => Json(json!({"ok": true, "verdict": s.verdict(), "study": s})).into_response(),
         Err(e) => bad(e),
     }
@@ -292,11 +304,13 @@ mod tests {
     #[test]
     fn only_small_channels_that_broke_out_count() {
         let checked = vec![Channel { name: "tiny".into(), usual: 200.0, best: f("tiny", 5000) }, Channel { name: "giant".into(), usual: 900_000.0, best: f("giant", 9_000_000) }, Channel { name: "same".into(), usual: 4000.0, best: f("same", 5000) }];
-        let s = sum_up("cars", vec![f("tiny", 5000), f("giant", 9_000_000), f("same", 5000)], checked, 2000.0).unwrap();
+        let mut s = sum_up("cars", vec![f("tiny", 5000), f("giant", 9_000_000), f("same", 5000)], checked, 2000.0).unwrap();
         assert_eq!(s.small_ones().len(), 1);
         assert_eq!((s.usual, s.channels, s.this_year), (5000.0, 3, 3));
         assert!(s.verdict().starts_with("1 of the 3 channels I checked is small"));
+        s.searched = "car engineering".into();
         let n = as_note(&s, "2026-12-25");
+        assert!(n.contains("showed for \"car engineering\""), "{n}");
         assert!(n.contains("2026-12-25") && n.contains("[tiny video x]("), "{n}");
         assert!(sum_up("x", vec![], vec![], 0.0).is_none());
     }
