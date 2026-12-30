@@ -185,7 +185,7 @@ fn keep(clip: &db::ClipRecord, new: &Extras) -> Result<bool, String> {
 }
 
 async fn api_set(AxPath(id): AxPath<String>, Json(b): Json<Set>) -> Response {
-    let clip = match wall::to_change(&id) {
+    let clip = match wall::to_render(&id) {
         Ok(c) => c,
         Err((code, m)) => return fail(code, m),
     };

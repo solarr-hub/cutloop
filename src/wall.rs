@@ -24,8 +24,6 @@ pub(crate) fn fail(code: StatusCode, msg: impl Into<String>) -> Response {
     (code, Json(json!({"ok": false, "error": msg.into()}))).into_response()
 }
 
-pub(crate) const VIDEO_GONE: &str = "The stream's video was deleted, so this clip can't be changed.";
-
 /// The clip somebody wants to change, or why it can't be changed right now. Ask this first: whatever
 /// is worked out or saved for a change that's then turned down would be left lying around.
 pub(crate) fn to_change(id: &str) -> Result<db::ClipRecord, (StatusCode, &'static str)> {
@@ -35,6 +33,15 @@ pub(crate) fn to_change(id: &str) -> Result<db::ClipRecord, (StatusCode, &'stati
     }
     if db::clip_job(id).is_some() {
         return Err((StatusCode::CONFLICT, db::CLIP_BUSY));
+    }
+    Ok(clip)
+}
+
+/// The same, for a change that makes the video again.
+pub(crate) fn to_render(id: &str) -> Result<db::ClipRecord, (StatusCode, &'static str)> {
+    let clip = to_change(id)?;
+    if !Path::new(&clip.source_path).is_file() {
+        return Err((StatusCode::CONFLICT, "The stream's video was deleted, so this clip can't be changed."));
     }
     Ok(clip)
 }
@@ -228,7 +235,8 @@ fn wall_state(ch: &str) -> Value {
         })).collect::<Vec<_>>(),
         "taste": taste_view(ch),
         "liked": crate::judge::liked(ch).iter().rev().map(|l| json!({"url": l.url, "title": l.title})).collect::<Vec<_>>(),
-        "watch": {"enabled": prof["autopilot"]["enabled"].as_bool().unwrap_or(false), "every_hours": prof["autopilot"]["check_every_hours"].as_u64().unwrap_or(6), "creators": watch},
+        // The watchlist looks at both. With downloading left off it never checks anybody.
+        "watch": {"enabled": prof["autopilot"]["enabled"].as_bool().unwrap_or(false) && prof["autopilot"]["auto_download"].as_bool().unwrap_or(true), "every_hours": prof["autopilot"]["check_every_hours"].as_u64().unwrap_or(6), "creators": watch},
         "twitch": prof["twitch"],
         "calm": crate::calm::status(),
         "jobs": jobs,
@@ -392,13 +400,10 @@ async fn api_stop(AxPath(id): AxPath<String>) -> Response {
 
 /// Make the same clip again, for when its captions or bleeps didn't work out.
 async fn api_redo(AxPath(id): AxPath<String>) -> Response {
-    let clip = match to_change(&id) {
+    let clip = match to_render(&id) {
         Ok(c) => c,
         Err((code, m)) => return fail(code, m),
     };
-    if !Path::new(&clip.source_path).is_file() {
-        return fail(StatusCode::CONFLICT, VIDEO_GONE);
-    }
     if captions_view(&clip, true)["state"] != "ok" && !captions::stt_configured() {
         return fail(StatusCode::CONFLICT, "There's still nothing here that can listen, so it would come out the same. Install the listener first.");
     }
@@ -469,9 +474,9 @@ async fn api_twitch(Json(b): Json<TwitchReq>) -> Response {
         }
         return api_rescan(AxPath(b.vod_id)).await;
     }
-    if name.is_none() && before.is_string() {
-        // The streams it was kept with would go on using it.
-        for mut v in db::list_vods(Some(&ch)).into_iter().filter(|v| v.signals["twitch"] == before) {
+    if name.is_none() {
+        // The streams it was kept with would go on using it. So would the one it's asked for, whatever its name.
+        for mut v in db::list_vods(Some(&ch)).into_iter().filter(|v| v.signals["twitch"].is_string() && (v.signals["twitch"] == before || v.id == b.vod_id)) {
             v.signals["twitch"] = Value::Null;
             if let Err(e) = db::upsert_vod(&v) {
                 return fail(StatusCode::INTERNAL_SERVER_ERROR, e);

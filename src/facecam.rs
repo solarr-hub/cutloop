@@ -422,15 +422,12 @@ struct ShapeReq {
 
 /// Give a finished clip another shape.
 async fn api_shape(AxPath(id): AxPath<String>, Json(b): Json<ShapeReq>) -> Response {
-    let clip = match wall::to_change(&id) {
+    let clip = match wall::to_render(&id) {
         Ok(c) => c,
         Err((code, m)) => return fail(code, m),
     };
     if !SHAPES.contains(&b.shape.as_str()) {
         return fail(StatusCode::BAD_REQUEST, "Pick a shape first.");
-    }
-    if !Path::new(&clip.source_path).is_file() {
-        return fail(StatusCode::CONFLICT, wall::VIDEO_GONE);
     }
     let cuts = clip.plan["cuts"].as_array().cloned().unwrap_or_default();
     let start = cuts.iter().filter_map(|c| c["start"].as_f64()).fold(f64::MAX, f64::min);

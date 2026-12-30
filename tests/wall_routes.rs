@@ -128,6 +128,27 @@ async fn a_clip_is_made_again_once() {
 }
 
 #[tokio::test]
+async fn a_clip_whose_stream_was_deleted_says_so_before_anything_is_queued() {
+    let p = Page::open().await;
+    let mut c = p.clip("deleted", "LEFT", json!({}), json!({}));
+    c.source_path = p.home.join("deleted.mp4").to_string_lossy().into();
+    db::upsert_clip(&c).unwrap();
+    for (path, body) in [
+        ("/api/looks/use", json!({"clip": "LEFT", "look": "tape", "always": true})),
+        ("/api/clips/LEFT/extras", json!({"zoom": true, "always": true})),
+        ("/api/clips/LEFT/shape", json!({"shape": "fit"})),
+        ("/api/wall/clips/LEFT/redo", json!({})),
+    ] {
+        let (st, r) = p.post(path, body).await;
+        assert!(st == StatusCode::CONFLICT && r["error"].as_str().unwrap().contains("video was deleted"), "{path}: {st} {r}");
+    }
+    assert!(db::unfinished_jobs().is_empty());
+    assert!(vault::load_channel_profile("deleted")["extras"].is_null(), "a refused change isn't kept for new clips either");
+    // A name isn't part of the video.
+    assert_eq!(p.post("/api/wall/words", json!({"clip_id": "LEFT", "title": "Renamed", "opener": ""})).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn changes_are_refused_while_one_is_going_or_after_throwing_a_clip_away() {
     let p = Page::open().await;
     p.clip("busy", "BUSY", json!({}), json!({}));
@@ -280,6 +301,8 @@ async fn scanning_again_twice_waits_in_line_once() {
     let (st, _) = p.post("/api/wall/twitch", json!({"channel": "rescans", "name": "", "vod_id": ""})).await;
     let kept = |id: &str| db::get_vod(id).unwrap().signals["twitch"].clone();
     assert_eq!((st, kept(&vod.id), kept(&other.id)), (StatusCode::OK, Value::Null, json!("ben")));
+    p.post("/api/wall/twitch", json!({"channel": "rescans", "name": "", "vod_id": other.id})).await;
+    assert_eq!(kept(&other.id), Value::Null, "unless it's that stream's own name being taken off");
 
     std::fs::remove_file(&vod.source_path).unwrap();
     for j in db::unfinished_jobs() {
@@ -481,8 +504,13 @@ async fn switching_watching_on_really_looks() {
     let cfg = || vault::load_channel_profile("watches")["autopilot"].clone();
     p.post("/api/wall/watch", json!({"channel": "watches", "enabled": false})).await;
     assert_eq!(cfg()["auto_download"], false);
+    // An older version could leave it on without downloading. Nothing is looked for then, so it isn't on.
+    prof["autopilot"]["enabled"] = json!(true);
+    vault::save_channel_profile("watches", &prof).unwrap();
+    assert_eq!(p.wall("watches").await["watch"]["enabled"], false);
     p.post("/api/wall/watch", json!({"channel": "watches", "enabled": true})).await;
     assert_eq!((&cfg()["enabled"], &cfg()["auto_download"]), (&json!(true), &json!(true)));
+    assert_eq!(p.wall("watches").await["watch"]["enabled"], true);
 }
 
 #[tokio::test]

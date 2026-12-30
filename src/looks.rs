@@ -324,7 +324,7 @@ struct UseReq {
 
 async fn api_use(Json(b): Json<UseReq>) -> Response {
     let Some(look) = all().into_iter().find(|l| l.id == b.look) else { return fail(StatusCode::NOT_FOUND, "That look is gone.") };
-    let clip = match (!b.clip.is_empty()).then(|| wall::to_change(&b.clip)).transpose() {
+    let clip = match (!b.clip.is_empty()).then(|| wall::to_render(&b.clip)).transpose() {
         Ok(c) => c,
         Err((code, m)) => return fail(code, m),
     };
