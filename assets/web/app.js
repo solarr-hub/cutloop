@@ -1069,7 +1069,7 @@
     $("pubThumb").src = d.thumbnail_url ? `${d.thumbnail_url}?t=${Date.now()}` : "";
     $("pubThumb").alt = d.thumbnail_url ? "Selected thumbnail frame" : "No thumbnail yet — generate the package";
     $("pubTargets").innerHTML = `Webhook: ${d.targets.webhook ? "✅" : "—"} · Buffer: ${d.targets.buffer ? "✅" : "—"} · YouTube: ${d.targets.youtube ? "✅" : "—"}<br/><span class="sub">Configure in Providers → Publishing.</span>`;
-    ["pubWebhook", "pubBuffer", "pubYoutube"].forEach((id, i) => { $(id).disabled = !Object.values(d.targets)[i]; });
+    for (const [id, t] of [["pubWebhook", "webhook"], ["pubBuffer", "buffer"], ["pubYoutube", "youtube"]]) $(id).disabled = !d.targets[t];
     const pkg = d.package || {};
     $("pubPlatforms").innerHTML = Object.entries(LIMITS).map(([p, lim]) => {
       const v = pkg.platforms?.[p] || {};
