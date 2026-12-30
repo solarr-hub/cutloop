@@ -47,7 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/solarr-hub/cutloop/main/scripts/ins
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/solarr-hub/cutloop/main/scripts/install.ps1))) -Server
 ```
 
-**Docker.** This one doesn't make a password for you, so set one before you start it. Until there is one, anybody on your network can use it.
+**Docker.** This one doesn't make a password for you, so set one before you start it. Without one, anybody who can reach it can use it.
 
 ```bash
 git clone https://github.com/solarr-hub/cutloop && cd cutloop && cp .env.example .env
@@ -133,8 +133,9 @@ If a Mac says `command not found`, run this once and open a new terminal: `echo 
 Your videos, notes and numbers do, and so does the AI unless you pick an online one. These things go out:
 
 - Getting a stream or reading a public page contacts that site.
-- If you pick an online writing AI, it's sent what it needs to answer. For clips, that's what was said in the stream, and words from clips you liked. When you ask about your channel, it's your channel names, views and video titles, parts of your notes, and things you told CutLoop before. It never gets the video itself.
+- If you pick an online writing AI, it's sent what it needs to answer. For clips, that's what was said in the stream, its title, words from clips you liked, changes you ask for, and parts of your channel's rules and notes. When you ask about your channel, it's your channel names, views and video titles, parts of your notes, and things you told CutLoop before. It never gets the video itself.
 - If you pick an online voice, it's sent the words to say.
+- If you set up another AI service yourself under `/studio`, it's sent the same things. One that looks at your clips is sent still pictures from them.
 - The AI and voice that run on your PC send nothing.
 - When you connect a posting service, it gets the clips you post.
 - A few times a day it asks GitHub if there's a new version. To turn that off, put `/studio` after CutLoop's address, then open Settings, App Updates, Automatic Update Preferences.
