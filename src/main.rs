@@ -2,8 +2,11 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use cutloop::config::{ensure_runtime_dirs, load_settings};
-use cutloop::{agents, auth, db, desktop, jobs, renderer, scheduler, server, tasks, updater};
+use cutloop::remote::Claim;
+use cutloop::{agents, auth, db, desktop, jobs, remote, renderer, scheduler, server, tasks, updater};
+use std::io::IsTerminal;
 use std::net::SocketAddr;
+use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 /// Double-clicked on a Windows that opened a black window just for us? Close it. Newer versions
@@ -52,7 +55,9 @@ MORE:
   cutloop backup                       Write a SQLite backup to data/backups/ now
   cutloop setup [--yes] [--with-remote] Auto-install FFmpeg, yt-dlp, Ollama, Whisper + AI models
   cutloop bench <links.txt> <folder> [--words] [--hours <n>]
-                                       Score the picks on real streams against YouTube's most-replayed data
+                                       Score the picks on real streams against what viewers clipped (Twitch)
+                                       or replayed (YouTube). With --words, an online AI chosen in the app is
+                                       sent what was said
   cutloop face <video> <start> <end>   Show where it sees the streamer's face
   cutloop help                         Show this help
 
@@ -74,7 +79,7 @@ fn init_tracing(usual: &str) {
     }
 }
 
-/// Resolve on Ctrl+C / SIGINT / SIGTERM.
+/// Resolve on Ctrl+C / SIGINT / SIGTERM, or when the terminal it runs in is closed on Windows.
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -88,11 +93,48 @@ async fn shutdown_signal() {
             Err(_) => std::future::pending::<()>().await,
         }
     };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    // Windows gives a few seconds for this. Without it the program ends on the spot, and what it had started runs on.
+    #[cfg(windows)]
+    let terminate = async {
+        match tokio::signal::windows::ctrl_close() {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+/// Opened while another copy is running. Show that one, unless it's older than this: then somebody has
+/// just updated, and would wonder why nothing changed.
+fn show_the_other_one(port: u16, version: &str, window: bool) {
+    if version.is_empty() || updater::is_newer(updater::CURRENT_VERSION, version) {
+        cant_open("An older CutLoop is still open", &desktop::older_one_text(version), window);
+    } else if window {
+        return desktop::run_native_window(format!("http://127.0.0.1:{port}"), None, || {});
+    } else {
+        println!("CutLoop is already open: http://127.0.0.1:{port}");
+    }
+    // This copy isn't running, and whatever started it may want to try again.
+    std::process::exit(1);
+}
+
+/// Say why there is no CutLoop to look at, in a window too if that's where the person is looking.
+fn cant_open(title: &str, text: &str, window: bool) {
+    eprintln!("{title}. {text}");
+    if !window {
+        return;
+    }
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        desktop::run_native_window(desktop::notice_page(title, text), None, || {});
+    } else if std::io::stdin().is_terminal() {
+        // Opened from the menu, the terminal it's in would be gone before anybody could read this.
+        eprintln!("Press Enter to close this.");
+        let _ = std::io::stdin().read_line(&mut String::new());
     }
 }
 
@@ -109,6 +151,11 @@ fn main() {
     // Make tools installed by the Setup Wizard (CUTLOOP_HOME/tools, winget, Homebrew) visible to
     // every subprocess — must run before any thread exists.
     cutloop::installer::prepare_tool_path();
+    // Asking for the version doesn't make a folder or a database.
+    if matches!(args.get(1).map(String::as_str), Some("version" | "--version" | "-V")) {
+        println!("CutLoop v{} ({}/{}, encoder: {}, schema v{})", updater::CURRENT_VERSION, std::env::consts::OS, std::env::consts::ARCH, renderer::encoder_name(), db::SCHEMA_VERSION);
+        return;
+    }
     // Log lines would only get in the way of a command someone typed.
     init_tracing(match command {
         Some("ui") => "off",
@@ -135,10 +182,6 @@ fn main() {
         return;
     }
     match args.get(1).map(|s| s.as_str()) {
-        Some("version") | Some("--version") | Some("-V") => {
-            println!("CutLoop v{} ({}/{}, encoder: {}, schema v{})", updater::CURRENT_VERSION, std::env::consts::OS, std::env::consts::ARCH, renderer::encoder_name(), db::schema_version());
-            return;
-        }
         Some("bench") => {
             let (Some(list), Some(dir)) = (args.get(2), args.get(3)) else {
                 eprintln!("[ERROR] Usage: cutloop bench <links.txt> <folder> [--words] [--hours <n>]");
@@ -284,7 +327,8 @@ Run `cutloop setup --yes` to install everything missing (add --with-remote for c
                 tracing::info!(node = %cutloop::config::node_id(), workers = s.max_concurrent_workers, "CutLoop headless worker node starting");
                 if s.queue_backend == "redis" {
                     cutloop::calm::watch();
-            jobs::start_workers();
+                    cutloop::calm::keep_awake();
+                    jobs::start_workers();
                 }
                 shutdown_signal().await;
                 tracing::info!("worker shutting down");
@@ -338,15 +382,19 @@ Run `cutloop setup --yes` to install everything missing (add --with-remote for c
     if use_native_window {
         close_our_own_console();
     }
-    if use_native_window {
-        // Opened twice: show the one that's already running.
-        if cutloop::remote::already_open(port) {
-            desktop::run_native_window(format!("http://127.0.0.1:{port}"), || {});
-            return;
+    if let Some(version) = remote::already_open(port) {
+        return show_the_other_one(port, &version, use_native_window);
+    }
+    let lock = match remote::claim_folder(Duration::from_secs(8)) {
+        Claim::Ours(lock) => lock,
+        Claim::Open { port, version } => return show_the_other_one(port, &version, use_native_window),
+        Claim::Busy => {
+            cant_open("Another CutLoop is using the same files", "It isn't answering. Close it, or restart the computer if you can't find it, then open CutLoop again.", use_native_window);
+            std::process::exit(1);
         }
-        if let Ok(ip) = host.parse() {
-            port = cutloop::remote::free_port(ip, port);
-        }
+    };
+    if use_native_window && let Ok(ip) = host.parse() {
+        port = remote::free_port(ip, port);
     }
     let addr: SocketAddr = format!("{host}:{port}").parse().unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], port)));
 
@@ -364,9 +412,25 @@ Run `cutloop setup --yes` to install everything missing (add --with-remote for c
 
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u16, String>>();
     let server_args = args.clone();
+    let (ended_tx, ended_rx) = std::sync::mpsc::channel::<()>();
     let server_handle = std::thread::spawn(move || {
-        rt.block_on(async move {
+        // Dropped at the very end, whichever way this goes. The window waits for that.
+        let _ended = ended_tx;
+        let served = rt.block_on(async move {
+            // Before any job is looked at: a copy that can't start mustn't touch another one's.
+            let listener = match tokio::net::TcpListener::bind(addr).await {
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("failed to bind {addr}: {e}")));
+                    return false;
+                }
+            };
+            let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(addr.port());
+            remote::set_port(bound_port);
+            remote::note_port(bound_port);
+
             cutloop::calm::watch();
+            cutloop::calm::keep_awake();
             jobs::start_workers();
             tokio::spawn(cutloop::installer::autostart_ollama_if_configured());
             updater::spawn_background_watcher();
@@ -374,58 +438,54 @@ Run `cutloop setup --yes` to install everything missing (add --with-remote for c
             tasks::spawn_backup_scheduler();
             scheduler::spawn_scheduler();
 
-            let app = server::build_router();
-            let listener = match tokio::net::TcpListener::bind(addr).await {
-                Ok(l) => l,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(format!("failed to bind {addr}: {e}")));
-                    return;
-                }
-            };
-            let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(addr.port());
-            cutloop::remote::set_port(bound_port);
             let _ = ready_tx.send(Ok(bound_port));
 
             tokio::spawn(async {
                 shutdown_signal().await;
                 tracing::info!("shutdown signal received — stopping gracefully");
-                cutloop::remote::stop_tunnel();
+                remote::stop_tunnel();
                 updater::trigger_shutdown();
             });
 
-            let notify = updater::shutdown_notifier();
-            if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-                .with_graceful_shutdown(async move { notify.notified().await })
-                .await
-            {
-                tracing::error!(error = %e, "server error");
-            }
-            let interrupted = db::mark_interrupted_jobs();
-            if interrupted > 0 {
-                tracing::warn!(interrupted, "jobs were interrupted by shutdown — retry them from the Studio");
-            }
-            // Every shutdown path (signal, API, window close, restart) ends here: never leave the
-            // `ollama serve` we started running in the background.
-            cutloop::installer::stop_managed_ollama();
-            // The next CutLoop wouldn't know about this tunnel, so nobody could turn it off.
-            cutloop::remote::stop_tunnel();
-            if updater::restart_requested() {
-                let supervised = std::env::var("CUTLOOP_SUPERVISED")
-                    .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
-                    .unwrap_or(false);
-                if !supervised {
-                    updater::start_again(server_args.get(1..).unwrap_or_default());
-                }
-            }
-            tracing::info!("CutLoop stopped");
+            let mut stop = jobs::shutdown_signal();
+            server::serve(listener, server::build_router(), async move { drop(stop.wait_for(|s| *s).await) }, Duration::from_millis(1500)).await;
+            true
         });
+        if !served {
+            return;
+        }
+        // Every way to stop (signal, page, window, restart) comes through here, and all of it together
+        // has to fit in the few seconds a closed window waits.
+        // The next CutLoop wouldn't know about this tunnel, so nobody could turn it off.
+        remote::stop_tunnel();
+        // Looked up while they still hang together: once a job is dropped, what its program had
+        // started can't be traced back to us.
+        let helpers = updater::helpers();
+        rt.shutdown_timeout(Duration::from_secs(1));
+        let interrupted = db::mark_interrupted_jobs();
+        if interrupted > 0 {
+            tracing::warn!(interrupted, "jobs were interrupted by shutdown — retry them from the Studio");
+        }
+        cutloop::installer::stop_managed_ollama();
+        updater::stop_helpers(&helpers);
+        // The next copy waits for this.
+        drop(lock);
+        tracing::info!("CutLoop stopped");
+        if updater::restart_requested() {
+            let supervised = std::env::var("CUTLOOP_SUPERVISED")
+                .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false);
+            if !supervised {
+                updater::start_again(server_args.get(1..).unwrap_or_default());
+            }
+        }
     });
 
     let bound_port = match ready_rx.recv() {
         Ok(Ok(p)) => p,
         Ok(Err(e)) => {
             tracing::error!(error = %e, "CutLoop failed to start");
-            eprintln!("[ERROR] {e}");
+            cant_open("CutLoop couldn't start", &format!("It can't use {addr} on this computer. Something else may be using it. Close that, or restart the computer, then open CutLoop again."), use_native_window);
             std::process::exit(1);
         }
         Err(_) => std::process::exit(1),
@@ -434,8 +494,8 @@ Run `cutloop setup --yes` to install everything missing (add --with-remote for c
     if use_native_window {
         let launch_url = format!("http://127.0.0.1:{bound_port}");
         // Must run on the OS main thread for Windows WebView2 & macOS AppKit!
-        desktop::run_native_window(launch_url, || {
-            cutloop::remote::stop_tunnel();
+        desktop::run_native_window(launch_url, Some(ended_rx), || {
+            remote::stop_tunnel();
             updater::trigger_shutdown();
         });
     }

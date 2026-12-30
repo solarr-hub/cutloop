@@ -2,6 +2,7 @@
 name = "cutloop"
 version = "1.9.0"
 edition = "2024"
+rust-version = "1.89"
 license = "MIT"
 description = "Blazing-fast, 100% Rust, local-first multi-channel AI Video Studio with Obsidian-compatible Taste Vault, Reference Short Cloning, and DPO/LoRA self-learning."
 readme = "README.md"

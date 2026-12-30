@@ -48,6 +48,17 @@ mod system {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
         fn QueryFullProcessImageNameW(process: isize, flags: u32, name: *mut u16, len: *mut u32) -> i32;
         fn CloseHandle(handle: isize) -> i32;
+        fn SetThreadExecutionState(state: u32) -> u32;
+    }
+
+    pub const CONTINUOUS: u32 = 0x8000_0000;
+    pub const SYSTEM_REQUIRED: u32 = 1;
+
+    /// Ask Windows not to go to sleep by itself, or let it again. The screen may still turn off. It
+    /// counts for the thread that asks, until that thread ends. Gives back what it had asked before.
+    pub fn stay_awake(yes: bool) -> u32 {
+        // SAFETY: takes a number and gives one back.
+        unsafe { SetThreadExecutionState(if yes { CONTINUOUS | SYSTEM_REQUIRED } else { CONTINUOUS }) }
     }
 
     /// The program filling the screen, if Windows says there is one.
@@ -122,6 +133,28 @@ pub fn watch() {
     WATCHING.store(true, Ordering::Relaxed);
 }
 
+/// Keep this PC from going to sleep by itself while there's work going on. Called once by the running
+/// app. Closing a laptop still sends it to sleep. Only on Windows for now.
+pub fn keep_awake() {
+    #[cfg(windows)]
+    std::thread::spawn(|| {
+        let mut awake = false;
+        loop {
+            awake = follow_work(awake, crate::jobs::busy_workers());
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    });
+}
+
+/// Ask for it or let go of it, only when that changes. Returns whether it's asked for now.
+#[cfg(windows)]
+fn follow_work(awake: bool, busy: usize) -> bool {
+    if awake != (busy > 0) {
+        system::stay_awake(busy > 0);
+    }
+    busy > 0
+}
+
 /// Act as if a game was up a moment ago. Only for tests.
 #[doc(hidden)]
 pub fn pretend(game: &str) {
@@ -179,6 +212,27 @@ pub fn routes() -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows itself is asked what this thread wants.
+    #[cfg(windows)]
+    #[test]
+    fn awake_while_working_and_not_after() {
+        use system::{CONTINUOUS, SYSTEM_REQUIRED, stay_awake};
+        // Asking changes it, so this puts it back.
+        let asked = || {
+            let now = stay_awake(false);
+            stay_awake(now & SYSTEM_REQUIRED != 0);
+            now
+        };
+        let idle = follow_work(false, 0);
+        assert!(!idle && asked() & SYSTEM_REQUIRED == 0);
+        let busy = follow_work(idle, 1);
+        assert_eq!((busy, asked()), (true, CONTINUOUS | SYSTEM_REQUIRED));
+        let busy = follow_work(busy, 3);
+        assert_eq!((busy, asked()), (true, CONTINUOUS | SYSTEM_REQUIRED));
+        let after = follow_work(busy, 0);
+        assert_eq!((after, asked()), (false, CONTINUOUS));
+    }
 
     #[test]
     fn waits_for_games_and_not_for_videos() {

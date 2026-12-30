@@ -46,6 +46,17 @@ jobs:
           cargo run --locked -- version
           printf 'cars\n1\n\n\nTest channel\n' | cargo run --locked -- start
           cargo run --locked -- status
+      # .cargo/config.toml builds Microsoft's C++ runtime in, because a new Windows doesn't have it. This
+      # machine does, so starting here proves nothing. Better to find out now than at a release.
+      - name: Does it need anything that isn't part of Windows?
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -Last 1
+          $needs = @(& $dumpbin /nologo /dependents target/debug/cutloop.exe)
+          $needs
+          if (-not ($needs -match 'KERNEL32')) { throw "dumpbin couldn't read the program." }
+          if ($needs -match 'VCRUNTIME|MSVCP') { throw 'It needs the Visual C++ runtime. Is RUSTFLAGS set? That overrides .cargo/config.toml.' }
 
   scripts:
     runs-on: ubuntu-24.04
@@ -145,3 +156,12 @@ jobs:
           Assert 'another version' (Test-CutLoopVersion $fake '1.2') $false
           Assert 'nothing left behind' "$(Test-Path $env:CUTLOOP_HOME) $(Test-Path ([IO.File]::ReadAllText("$env:RUNNER_TEMP\asked.txt").Trim()))" 'False False'
           Assert 'the setting is put back' $env:CUTLOOP_HOME "$env:RUNNER_TEMP\mine"
+
+          # Said before anything is replaced.
+          Assert 'one that starts' (Get-CutLoopProblem $fake) ''
+          [IO.File]::WriteAllText($fake, "@exit /b -1073741515`r`n")   # what Windows answers when a DLL is missing
+          Assert 'no Visual C++ runtime' ((Get-CutLoopProblem $fake) -like '*Visual C++ runtime*vc_redist.x64.exe*') $true
+          [IO.File]::WriteAllText($fake, "@exit /b 3`r`n")
+          Assert 'some other error' ((Get-CutLoopProblem $fake) -like '*error 3*') $true
+          [IO.File]::WriteAllText("$env:RUNNER_TEMP\broken.exe", 'not a program')
+          Assert 'not a program at all' ((Get-CutLoopProblem "$env:RUNNER_TEMP\broken.exe") -like "Windows wouldn't start it*") $true

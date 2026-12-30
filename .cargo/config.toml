@@ -1,0 +1,4 @@
+# Build Microsoft's C++ runtime into the Windows program. A new Windows doesn't have it, and then
+# CutLoop wouldn't start. A RUSTFLAGS variable overrides this, so the workflows check the result.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

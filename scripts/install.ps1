@@ -52,13 +52,25 @@ function Get-OpenCutLoop([int]$Port) {
     if ($h.service -eq 'cutloop-rust') { if ($h.version) { "$($h.version)" } else { 'an old one' } }
 }
 
-# CutLoop sets up a folder even when it's only asked its version. In a throwaway one, so the next
-# install doesn't find an empty CutLoop and take it for the one in use.
-function Test-CutLoopVersion([string]$Exe, [string]$Version) {
+# What this program says when it's asked its version, and how that ended. Older ones set up a folder
+# even for that. In a throwaway one, so the next install doesn't find an empty CutLoop and take it for
+# the one in use.
+function Get-CutLoopAnswer([string]$Exe) {
     $was = $env:CUTLOOP_HOME
     $temp = Join-Path ([IO.Path]::GetTempPath()) "cutloop-$([guid]::NewGuid())"
-    try { $env:CUTLOOP_HOME = $temp; "$(& $Exe version)" -like "*CutLoop v$Version (*" }
+    try { $env:CUTLOOP_HOME = $temp; $said = "$(& $Exe version)"; [pscustomobject]@{ Said = $said; Code = $LASTEXITCODE } }
     finally { $env:CUTLOOP_HOME = $was; Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+function Test-CutLoopVersion([string]$Exe, [string]$Version) { (Get-CutLoopAnswer $Exe).Said -like "*CutLoop v$Version (*" }
+
+# Why this program doesn't start on this PC, or nothing if it does.
+function Get-CutLoopProblem([string]$Exe) {
+    try { $a = Get-CutLoopAnswer $Exe } catch { return "Windows wouldn't start it: $($_.Exception.Message)" }
+    if ($a.Code -eq -1073741515) {
+        return "This PC doesn't have Microsoft's Visual C++ runtime, which CutLoop needs. Get it from https://aka.ms/vs/17/release/vc_redist.x64.exe and run this again."
+    }
+    if ($a.Code -ne 0 -or $a.Said -notlike '*CutLoop v*') { "It doesn't start on this PC (error $($a.Code))." }
 }
 
 function Install-CutLoop {
@@ -86,6 +98,11 @@ function Install-CutLoop {
     if (-not $line -or $line.Substring(0, 64) -ne (Get-FileHash $new -Algorithm SHA256).Hash) {
         Remove-Item $new
         throw "The download doesn't match its checksum, so I didn't install it. Try again."
+    }
+    # Before the one that's there now is replaced.
+    if ($why = Get-CutLoopProblem $new) {
+        Remove-Item $new -ErrorAction SilentlyContinue
+        throw "I didn't install CutLoop. $why"
     }
     if ($Server) {
         Stop-ScheduledTask -TaskName CutLoop -ErrorAction SilentlyContinue; Start-Sleep 2
