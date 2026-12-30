@@ -141,6 +141,7 @@ pub async fn run_workflow_for_clip(workflow_id: &str, clip_id: &str, dry_run: bo
                     .into_iter()
                     .filter(|a| a.enabled && a.platform != "reminder")
                     .collect();
+                let off = posting::auto_off(&accounts);
                 let now = db::now_f64();
                 let day_key = Utc::now().format("%Y-%m-%d").to_string();
                 let mut outcomes = Vec::new();
@@ -150,12 +151,11 @@ pub async fn run_workflow_for_clip(workflow_id: &str, clip_id: &str, dry_run: bo
                 } else {
                     for acc in &accounts {
                         let why = if publisher::already_there(&clip.id, acc) {
-                            Some("This clip is already lined up or posted there.")
+                            Some("This clip is already lined up or posted there.".to_string())
+                        } else if let Some(why) = posting::auto_skip(&clip, acc, &off) {
+                            Some(why)
                         } else if db::check_and_record_published_hash(&hash, &acc.id, &clip.id, &acc.platform, false) {
-                            // That post may have been cancelled or failed since, so don't say it's there.
-                            Some("CutLoop lined this same video up there before. To send it again, use Post it on the clip.")
-                        } else if posting::needs_person(acc) {
-                            Some("TikTok wants a person to choose who can watch. Use Post it on the clip.")
+                            Some("This same video is already lined up or posted there, from another clip.".into())
                         } else {
                             None
                         };
@@ -175,7 +175,10 @@ pub async fn run_workflow_for_clip(workflow_id: &str, clip_id: &str, dry_run: bo
                             Ok(p) => {
                                 queued += 1;
                                 db::check_and_record_published_hash(&hash, &acc.id, &clip.id, &acc.platform, true);
-                                db::update_rate_limit_after_post(&acc.id, &day_key, slot);
+                                // One real account can be saved on two channels, and both share its pace.
+                                for id in posting::same_accounts(std::slice::from_ref(&acc.id)) {
+                                    db::update_rate_limit_after_post(&id, &day_key, slot);
+                                }
                                 outcomes.push(json!({"account": acc.account_name, "platform": acc.platform, "scheduled_for": iso, "result": {"driver": "queue", "post_id": p.id}}));
                             }
                             Err(e) => {
