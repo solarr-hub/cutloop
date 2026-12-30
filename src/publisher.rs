@@ -13,6 +13,7 @@ use crate::captions::{self, CaptionStyle};
 use crate::config::{exports_dir, load_settings};
 use crate::db::{self, ClipRecord};
 use crate::jobs::JobCtx;
+use crate::posting::base;
 use crate::router::{chat_json, editor_endpoint};
 use crate::vault::{get_compiled_context, load_channel_profile, slugify};
 use hmac::{Hmac, Mac};
@@ -87,6 +88,18 @@ pub fn truncate_words(s: &str, max: usize) -> String {
     format!("{}…", trimmed.trim_end_matches([',', '.', ' ', '-']))
 }
 
+/// YouTube turns down any title or description with `<` or `>` in it. A typed heart stays a heart.
+pub(crate) fn no_brackets(text: &str) -> String {
+    let mut parts = text.split("<3");
+    let mut out = parts.next().unwrap_or("").to_string();
+    for after in parts {
+        // "<30 seconds" is a number, not a heart.
+        out.push(if after.starts_with(|c: char| c.is_ascii_digit()) { '3' } else { '\u{2665}' });
+        out.push_str(after);
+    }
+    out.replace(['<', '>'], "")
+}
+
 /// Enforce one platform's limits on `{title, description, hashtags}`.
 pub fn enforce_limits(platform: &str, pkg: &Value, fallback_tags: &[String]) -> Value {
     let lim = limits(platform);
@@ -128,14 +141,30 @@ fn niche_tags(profile: &Value) -> Vec<String> {
     out
 }
 
+/// A clip's title for a post. "My stream @1:02:33" and "My stream #2" only say where a clip came
+/// from, so the best line somebody said goes first. A title a person typed is left alone.
+fn post_title(clip: &ClipRecord) -> String {
+    let label = crate::titles::without_time(clip.title.trim());
+    let bare = label.rsplit_once(" #").filter(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).map_or(label, |(t, _)| t.trim());
+    if bare != clip.title.trim() || bare.is_empty() {
+        let m = crate::titles::material(clip);
+        if (m.stream.is_empty() || m.stream.starts_with(bare))
+            && let Some(t) = crate::titles::best(&m)
+        {
+            return t;
+        }
+    }
+    label.to_string()
+}
+
 /// Deterministic package when no LLM is reachable.
 pub fn fallback_package(clip: &ClipRecord, transcript: &str, profile: &Value) -> Value {
     let kws = extract_keywords(transcript, 8);
     let mut tags: Vec<String> = kws.iter().take(5).cloned().collect();
     tags.extend(niche_tags(profile));
     let hook: String = transcript.split_whitespace().take(18).collect::<Vec<_>>().join(" ");
-    let title = if clip.title.trim().is_empty() { kws.first().cloned().unwrap_or_else(|| "Must-see moment".into()) } else { crate::titles::without_time(clip.title.trim()).to_string() };
-    let desc = if hook.is_empty() { format!("{title} — watch till the end!") } else { format!("{hook}… 👀 Watch till the end!") };
+    let title = Some(post_title(clip)).filter(|t| !t.is_empty()).or_else(|| kws.first().cloned()).unwrap_or_else(|| "New clip".into());
+    let desc = if hook.is_empty() { title.clone() } else { format!("{hook}…") };
     let base = json!({"title": title, "description": desc, "hashtags": tags});
     let mut platforms = serde_json::Map::new();
     for p in PLATFORMS {
@@ -365,7 +394,39 @@ fn http(timeout: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder().timeout(Duration::from_secs(timeout)).build().map_err(|e| e.to_string())
 }
 
+/// The Studio's own send buttons go around the posting queue, so look there first.
+fn not_there_yet(clip: &ClipRecord, which: impl Fn(&db::SocialAccount) -> bool) -> Result<(), String> {
+    match db::list_social_accounts(Some(&clip.channel_slug)).into_iter().find(|a| which(a) && db::has_live_post(&clip.id, &a.id)) {
+        Some(a) => Err(format!("This clip is already lined up or posted on {}. Look in Schedule first, so it doesn't go out twice.", a.account_name)),
+        None => Ok(()),
+    }
+}
+
+/// Did this clip already go to this account, from the queue or from the Studio's own buttons?
+pub(crate) fn already_there(clip_id: &str, acc: &db::SocialAccount) -> bool {
+    if db::has_live_post(clip_id, &acc.id) {
+        return true;
+    }
+    let Some(place) = crate::posting::place(acc) else { return false };
+    db::list_publications(clip_id).iter().filter(|p| p["status"] == "ok").any(|p| match p["target"].as_str() {
+        Some("youtube") => place == "youtube",
+        Some("buffer") => p["response"]["results"].as_array().into_iter().flatten().any(|r| r["ok"] == true && r["platform"].as_str().is_some_and(|n| n.starts_with(place))),
+        _ => false,
+    })
+}
+
+/// The Studio's webhook button.
 pub async fn push_webhook(clip: &ClipRecord, pkg: &Value) -> Result<Value, String> {
+    // Accounts with their own address go somewhere else.
+    let same = |a: &db::SocialAccount| {
+        let creds: Value = crate::auth::decrypt_secret(&a.credentials_enc).ok().and_then(|c| serde_json::from_str(&c).ok()).unwrap_or(Value::Null);
+        matches!(a.platform.as_str(), "webhook" | "n8n" | "zapier") && creds["webhook_url"].as_str().unwrap_or("").trim().is_empty()
+    };
+    not_there_yet(clip, same)?;
+    send_webhook(clip, pkg).await
+}
+
+async fn send_webhook(clip: &ClipRecord, pkg: &Value) -> Result<Value, String> {
     let s = load_settings();
     if s.publish_webhook_url.is_empty() {
         return Err("Set PUBLISH_WEBHOOK_URL in Providers to use the webhook publisher".into());
@@ -402,7 +463,7 @@ async fn youtube_access_token() -> Result<String, String> {
         return Err("Set YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET and YOUTUBE_REFRESH_TOKEN to upload via the YouTube Data API".into());
     }
     let resp = http(30)?
-        .post("https://oauth2.googleapis.com/token")
+        .post(format!("{}/token", base("https://oauth2.googleapis.com")))
         .form(&[
             ("client_id", s.youtube_client_id.as_str()),
             ("client_secret", s.youtube_client_secret.as_str()),
@@ -417,6 +478,7 @@ async fn youtube_access_token() -> Result<String, String> {
 }
 
 pub async fn push_youtube(clip: &ClipRecord, pkg: &Value) -> Result<Value, String> {
+    not_there_yet(clip, |a| crate::posting::place(a) == Some("youtube"))?;
     let s = load_settings();
     let token = youtube_access_token().await?;
     let yt = &pkg["platforms"]["youtube_shorts"];
@@ -428,8 +490,8 @@ pub async fn push_youtube(clip: &ClipRecord, pkg: &Value) -> Result<Value, Strin
     };
     let meta = json!({
         "snippet": {
-            "title": yt["title"].as_str().filter(|t| !t.is_empty()).unwrap_or(&clip.title),
-            "description": yt["caption"].as_str().unwrap_or(""),
+            "title": no_brackets(yt["title"].as_str().filter(|t| !t.is_empty()).unwrap_or(&clip.title)),
+            "description": no_brackets(yt["caption"].as_str().unwrap_or("")),
             "tags": tags,
             "categoryId": profile["publishing"]["youtube_category_id"].as_str().unwrap_or("22")
         },
@@ -438,7 +500,7 @@ pub async fn push_youtube(clip: &ClipRecord, pkg: &Value) -> Result<Value, Strin
     let bytes = tokio::fs::read(&clip.export_path).await.map_err(|e| format!("Video missing: {e}"))?;
     let c = http(900)?;
     let init = c
-        .post("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status")
+        .post(format!("{}/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status", base("https://www.googleapis.com")))
         .bearer_auth(&token)
         .header("X-Upload-Content-Type", "video/mp4")
         .header("X-Upload-Content-Length", bytes.len().to_string())
@@ -699,6 +761,14 @@ fn buffer_media_url(clip: &ClipRecord, kind: &str) -> Option<String> {
     None
 }
 
+const BUFFER_LOST: &str = "Buffer didn't give a clear answer, so this may have gone out. Look there before you try again.";
+
+/// Only a clear "I don't know you" is safe to try again through Buffer's older door. After anything
+/// else the post may already be there, and a second try would post it twice.
+fn buffer_wants_old_way(code: u16, body: &Value) -> bool {
+    matches!(code, 401 | 403 | 404) || matches!(body["errors"][0]["extensions"]["code"].as_str(), Some("UNAUTHORIZED" | "UNAUTHENTICATED"))
+}
+
 /// Push or schedule a clip to a specific Buffer Channel ID via GraphQL (`api.buffer.com/graphql`)
 /// with automatic legacy REST fallback.
 pub async fn push_buffer_channel(
@@ -753,7 +823,11 @@ pub async fn push_buffer_channel(
 
     let c = http(60)?;
     // 1. Primary: Modern Buffer GraphQL API (`https://api.buffer.com/graphql`)
-    if let Ok(resp) = c.post(BUFFER_GRAPHQL_URL).bearer_auth(token).json(&gql_payload).send().await {
+    let first = c.post(BUFFER_GRAPHQL_URL).bearer_auth(token).json(&gql_payload).send().await;
+    if first.as_ref().is_err_and(|e| !e.is_connect()) {
+        return Err(BUFFER_LOST.into());
+    }
+    if let Ok(resp) = first {
         let code = resp.status().as_u16();
         let body: Value = resp.json().await.unwrap_or(json!({}));
         if code < 400 && body["data"]["createPost"]["post"]["id"].as_str().is_some() {
@@ -767,6 +841,9 @@ pub async fn push_buffer_channel(
         // If Buffer GraphQL explicitly returned a domain error (not an auth fallback case), surface it clearly
         if let Some(msg) = body["data"]["createPost"]["message"].as_str() {
             return Err(format!("Buffer GraphQL error: {msg}"));
+        }
+        if !buffer_wants_old_way(code, &body) {
+            return Err(if (400..500).contains(&code) { format!("Buffer refused it (error {code}).") } else { BUFFER_LOST.into() });
         }
     }
 
@@ -809,6 +886,10 @@ pub async fn push_buffer(clip: &ClipRecord, pkg: &Value, platforms: &[String]) -
             results.push(json!({"platform": p, "ok": false, "error": "No publishing.buffer_profile_ids entry in PROFILE.yaml (tip: use Sync Buffer Channels in Auto-Post tab!)"}));
             continue;
         };
+        if let Err(e) = not_there_yet(clip, |a| crate::posting::place(a).is_some_and(|x| p.starts_with(x))) {
+            results.push(json!({"platform": p, "ok": false, "error": e}));
+            continue;
+        }
         match push_buffer_channel(&s.buffer_access_token, pid, p, clip, pkg, None, false).await {
             Ok(res) => results.push(json!({"platform": p, "ok": true, "response": res})),
             Err(e) => results.push(json!({"platform": p, "ok": false, "error": e})),
@@ -857,7 +938,7 @@ pub async fn push_to_account(acc: &db::SocialAccount, clip: &ClipRecord, pkg: &V
         "webhook" | "n8n" | "zapier" => {
             let url = creds["webhook_url"].as_str().unwrap_or("").trim();
             if url.is_empty() {
-                return push_webhook(clip, pkg).await;
+                return send_webhook(clip, pkg).await;
             }
             let body = serde_json::to_vec(&json!({
                 "event": "cutloop.publish",
@@ -888,7 +969,8 @@ async fn push_youtube_account(clip: &ClipRecord, pkg: &Value, creds: &Value, ref
     let client_secret = creds["client_secret"].as_str().filter(|v| !v.is_empty()).unwrap_or(&s.youtube_client_secret);
     let refresh_tok = if !refresh.is_empty() { refresh } else { creds["refresh_token"].as_str().unwrap_or(&s.youtube_refresh_token) };
     let access_direct = creds["access_token"].as_str().unwrap_or("");
-    let privacy = creds["privacy"].as_str().filter(|v| !v.is_empty()).unwrap_or(&s.youtube_privacy);
+    // What the person picked for this post goes before what the account or Settings say.
+    let privacy = [&pkg["platforms"]["youtube_shorts"]["privacy"], &creds["privacy"]].into_iter().filter_map(Value::as_str).find(|v| !v.is_empty()).unwrap_or(&s.youtube_privacy);
     let c = http(300)?;
 
     let access = if !access_direct.is_empty() && refresh_tok.is_empty() {
@@ -898,7 +980,7 @@ async fn push_youtube_account(clip: &ClipRecord, pkg: &Value, creds: &Value, ref
             return Err("YouTube account requires client_id, client_secret & refresh_token (or access_token)".into());
         }
         let tok: Value = c
-            .post("https://oauth2.googleapis.com/token")
+            .post(format!("{}/token", base("https://oauth2.googleapis.com")))
             .form(&[
                 ("client_id", client_id),
                 ("client_secret", client_secret),
@@ -916,8 +998,8 @@ async fn push_youtube_account(clip: &ClipRecord, pkg: &Value, creds: &Value, ref
 
     let bytes = tokio::fs::read(&clip.export_path).await.map_err(|e| format!("Read clip: {e}"))?;
     let yt = &pkg["platforms"]["youtube_shorts"];
-    let title = yt["title"].as_str().filter(|x| !x.is_empty()).unwrap_or(&clip.title);
-    let desc = yt["caption"].as_str().unwrap_or("");
+    let title = no_brackets(yt["title"].as_str().filter(|x| !x.is_empty()).unwrap_or(&clip.title));
+    let desc = no_brackets(yt["caption"].as_str().unwrap_or(""));
     let tags: Vec<String> = yt["hashtags"].as_array().map(|a| a.iter().filter_map(|t| t.as_str()).map(|t| t.trim_start_matches('#').to_string()).collect()).unwrap_or_default();
     let mut status_obj = json!({"privacyStatus": privacy, "selfDeclaredMadeForKids": false});
     if let Some(pub_at) = creds["publish_at"].as_str().filter(|v| !v.is_empty()) {
@@ -930,7 +1012,7 @@ async fn push_youtube_account(clip: &ClipRecord, pkg: &Value, creds: &Value, ref
         "status": status_obj
     });
     let init = c
-        .post("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status")
+        .post(format!("{}/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status", base("https://www.googleapis.com")))
         .bearer_auth(&access)
         .header("X-Upload-Content-Length", bytes.len())
         .header("X-Upload-Content-Type", "video/mp4")
@@ -1111,7 +1193,7 @@ pub fn auto_schedule_clip(clip: &ClipRecord, posts_per_day: u32, jitter_min: u32
     let now = db::now_f64();
     let mut created = Vec::new();
     for (idx, acc) in accounts.into_iter().enumerate() {
-        if db::has_live_post(&clip.id, &acc.id) {
+        if already_there(&clip.id, &acc) {
             continue;
         }
         let last_for_acc = existing
@@ -1207,6 +1289,38 @@ mod tests {
             assert!(pkg["platforms"][*p]["caption"].as_str().unwrap().contains('#'), "{p} has hashtags");
         }
         assert_eq!(pkg["platforms"]["youtube_shorts"]["title"], "Drag strip launch");
+    }
+
+    #[test]
+    fn a_package_without_ai_uses_what_was_said_and_no_hype() {
+        let said = "okay so I never lost a fight this badly in my life. thank you for the follow.";
+        let clip = |title: &str| ClipRecord { id: "C".into(), title: title.into(), plan: json!({"source_vod": {"said": said}}), ..Default::default() };
+        let title = |c: &ClipRecord| fallback_package(c, "", &json!({}))["platforms"]["youtube_shorts"]["title"].as_str().unwrap().to_string();
+        for label in ["Ranked with Sam #1", "Ranked with Sam @1:02:33", ""] {
+            assert_eq!(title(&clip(label)), "I never lost a fight this badly in my life", "{label}");
+        }
+        assert_eq!(title(&clip("How Sam lost it all")), "How Sam lost it all", "a person's title stays");
+        assert_eq!(title(&ClipRecord { title: "Ranked with Sam #1".into(), ..Default::default() }), "Ranked with Sam #1", "nothing said, nothing made up");
+        for text in ["", said] {
+            let p = fallback_package(&clip("Ranked with Sam #1"), text, &json!({})).to_string().to_lowercase();
+            assert!(!p.contains("till the end") && !p.contains("must-see"), "{p}");
+        }
+    }
+
+    #[test]
+    fn youtube_text_has_no_brackets_and_keeps_its_hearts() {
+        assert_eq!(no_brackets("ty for watching <3 #valorant"), "ty for watching \u{2665} #valorant");
+        assert_eq!(no_brackets("<3<3 in <30 seconds, 2 > 1 <b>"), "\u{2665}\u{2665} in 30 seconds, 2  1 b");
+        assert_eq!(no_brackets("plain\nwords"), "plain\nwords");
+    }
+
+    #[test]
+    fn buffers_older_door_is_only_for_a_key_it_doesnt_know() {
+        assert!(buffer_wants_old_way(401, &json!({})));
+        assert!(buffer_wants_old_way(200, &json!({"errors": [{"extensions": {"code": "UNAUTHORIZED"}}]})));
+        for (code, body) in [(502, json!({})), (200, json!({})), (200, json!({"errors": [{"message": "Oops", "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]})), (429, json!({}))] {
+            assert!(!buffer_wants_old_way(code, &body), "{code} {body}");
+        }
     }
 
     #[test]
