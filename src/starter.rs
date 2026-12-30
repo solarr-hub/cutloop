@@ -141,6 +141,11 @@ fn free_slug(name: &str) -> String {
     (2..).map(|i| format!("{base}-{i}")).find(|s| !taken(s)).unwrap_or(base)
 }
 
+/// What a channel is called when nobody names it. A second one gets a number, so they can be told apart.
+fn my_clips() -> String {
+    (1..).map(|i| if i == 1 { "My clips".to_string() } else { format!("My clips {i}") }).find(|n| !vault::channel_dir(&vault::slugify(n)).exists()).unwrap_or_default()
+}
+
 /// Ideas from the chosen writing AI. They're labelled as suggestions, not facts.
 async fn written(niche: &str, language: &str, count: usize, said: &str) -> Result<Vec<String>, String> {
     let sys = "You suggest ideas for short videos. Each is a working title under 60 characters for one specific video a beginner could make. No hashtags, no emoji, no numbers or records you can't be sure of, no real people. Reply with JSON only: {\"ideas\": [strings]}.";
@@ -193,7 +198,7 @@ pub async fn begin(a: Answers) -> Result<Value, String> {
         vec![first]
     });
     let name = a.name.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(50).collect::<String>();
-    let name = if name.is_empty() && a.have { "My clips".into() } else if name.is_empty() { names(&words, db::now_f64() as u64).into_iter().next().unwrap_or("My channel".into()) } else { name };
+    let name = if name.is_empty() && a.have { my_clips() } else if name.is_empty() { names(&words, db::now_f64() as u64).into_iter().next().unwrap_or("My channel".into()) } else { name };
     let ideas = note.as_ref().map(|n| list(n, "ideas")).filter(|i| !i.is_empty()).unwrap_or_else(|| own_ideas(&niche));
     let blurb = note.as_ref().map(|n| text(n, "blurb")).filter(|b| !b.is_empty()).unwrap_or_else(|| format!("Short videos about {}", niche.to_lowercase()));
     let slug = free_slug(&name);
@@ -288,7 +293,7 @@ fn ai_offer(pc: &Value, vram: f64, shares: bool, own_ai: bool, model_mb: f64, do
 }
 
 async fn api_start() -> Response {
-    let (rep, hw) = tokio::join!(installer::component_report(), onboarding::scan_hardware_and_deps());
+    let (rep, hw) = tokio::join!(installer::component_report(), onboarding::scan_hardware());
     let shares = onboarding::shares_memory();
     let pc = computer(&rep, &hw, shares);
     let niches: Vec<Value> = library::niches().iter().map(|n| json!({"title": n.title, "blurb": text(n, "blurb"), "effort": text(n, "effort"), "names": names(&list(n, "words"), 0)})).collect();

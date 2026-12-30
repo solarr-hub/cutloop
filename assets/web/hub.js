@@ -67,7 +67,7 @@
         if (["failed", "canceled", "cancelled"].includes(j.status)) throw new Error(j.error || "The install stopped. Try again.");
         await new Promise((r) => setTimeout(r, 1200));
       }
-      if (bad.length) box.innerHTML = `<div class="err" role="alert"><p>${bad.length > 1 ? "These" : "This"} didn't install:</p>${bad.map((x) => `<p><b>${esc(x.name || x.id)}.</b> ${linked(x.error)}</p>`).join("")}</div>`;
+      if (bad.length) box.innerHTML = `<div class="err" role="alert"><p>${bad.length > 1 ? "These" : "This"} didn't install:</p>${[...new Set(bad.map((x) => x.error))].map((why) => `<p><b>${esc(bad.filter((x) => x.error === why).map((x) => x.name || x.id).join(", "))}.</b> ${linked(why)}</p>`).join("")}</div>`;
       done(!bad.length);
     } catch (e) { if (e.message !== "Locked") box.innerHTML = `<p class="err" role="alert">${linked(e.message)}</p>`; done(false); }
   }
@@ -76,19 +76,21 @@
   const wand = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"><path d="M4 20L15 9M18 3v5M15.5 5.5h5M20 12v3M18.5 13.5h3"/></svg>`;
   /** Is something still missing? An AI that isn't ticked is an extra. */
   const wants = (S) => S.tools.some((t) => t.need === "must" || (t.need === "ai" && S.ai.on));
+  /** Where to go from here: address, button, words. Without a channel the Clips page only sends people back. */
+  const onward = (S) => (S.done ? ["/", "Go to my clips", "Paste a stream link on the Clips page."] : ["/start", "Next: my channel", "Next, tell CutLoop about your channel."]);
   /** What this computer still needs. `said` is what the last try came to. */
   function kit(S, said = "") {
     const box = $("kit"), by = (need) => S.tools.filter((t) => t.need === need), must = by("must"), ai = by("ai"), extra = by("extra");
     const mb = (l) => l.reduce((n, t) => n + (t.mb || 0), 0);
     const part = (l, title, why, on, need) => (l.length ? `<label class="check1"><input type="checkbox" value="${esc(l.map((t) => t.id).join(","))}" data-mb="${mb(l)}"${on ? " checked" : ""}${need ? " disabled" : ""}><span><b>${esc(title)}</b>, ${size(mb(l))}<small>${esc(why)}</small></span></label>` : "");
     const pc = [S.pc.os, `${S.pc.ram_gb} GB of memory`, S.pc.gpu, `${S.pc.free_gb} GB free`].filter(Boolean).join(", ");
-    const needed = wants(S);
+    const needed = wants(S), [to, go, then] = onward(S);
     box.innerHTML = `<p class="fine">${esc(pc)}. ${esc(S.pc.can)}</p>
       ${S.needs_brew ? `<p>First, get <a href="https://brew.sh" target="_blank" rel="noopener">Homebrew</a>. CutLoop uses it on a Mac to install the video engine and the listener. Then come back here and press Download.</p>` : ""}
-      ${needed ? "" : "<p><b>Everything CutLoop needs is here.</b> Paste a stream link on the Clips page.</p>"}
+      ${needed ? "" : `<p><b>Everything CutLoop needs is here.</b> ${then}</p>`}
       ${S.tools.length ? `<div id="tools">${part(must, "What CutLoop needs", `${must.map((t) => t.name.split(",")[0]).join(", ")}.`, true, true)}${part(ai, "AI on this computer", S.ai.why, S.ai.on)}${part(extra, "Obsidian", "A free app for reading CutLoop's notes. You can read them here too.", false)}</div>` : ""}
       <div id="prog" aria-live="polite">${said}</div>
-      <div class="foot">${S.tools.length ? `<button class="btn${needed ? " go" : ""}" id="get" type="button"></button>` : ""}<a class="btn${needed ? "" : " go"}" id="toclips" href="/">Go to my clips</a></div>`;
+      <div class="foot">${S.tools.length ? `<button class="btn${needed ? " go" : ""}" id="get" type="button"></button>` : ""}<a class="btn${needed ? "" : " go"}" id="toclips" href="${to}">${go}</a></div>`;
     const get = $("get"); if (!get) return;
     const sum = () => { const t = [...$("tools").querySelectorAll("input:checked")]; get.textContent = t.length ? `Download ${size(t.reduce((n, i) => n + +i.dataset.mb, 0))} and install` : "Nothing picked"; get.disabled = !t.length; };
     $("tools").onchange = sum; sum();
@@ -98,7 +100,7 @@
         if (!$("prog")) return;  // they've moved on
         // What did make it leaves the list.
         const now = await api("/api/start").catch(() => null);
-        const said = !ok ? $("prog").innerHTML : now && !wants(now) ? "" : `<p><b>Ready.</b> Paste a stream link on the Clips page.</p>`;
+        const said = !ok ? $("prog").innerHTML : now && !wants(now) ? "" : `<p><b>Ready.</b> ${then}</p>`;
         if (now) kit(now, said); else { $("prog").innerHTML = said; get.hidden = $("tools").hidden = false; }
         if (ok) for (const b of [$("get"), $("toclips")]) b?.classList.toggle("go", b.id === "toclips");
       }, running);
@@ -163,9 +165,11 @@
       const s = step();
       keep.set(path && { path, at, a });
       if (!s) {
-        page.innerHTML = `<div class="ask1"><h1 tabindex="-1">Do you already have a channel?</h1>
-          <div class="opts two"><button type="button" data-path="have"><b>Yes, I want to clip my streams</b><span>Name it, get what CutLoop needs, and paste your first link.</span></button><button type="button" data-path="plan"><b>No, help me start one</b><span>Five quick questions, and you get a plan with ideas for your first videos.</span></button></div>
-          <div class="foot"><span class="fine">Nothing gets posted, and you can change it all later.</span><a class="fine" href="/start?setup=1">Only set up this computer</a></div></div>`;
+        // The same page adds another channel later on.
+        const [ask, have, why, plan] = S.done ? ["Add a channel", "One I already have", "Give it a name, and clip your streams for it.", "A new one, with some help"] : ["Do you already have a channel?", "Yes, I want to clip my streams", "Name it, get what CutLoop needs, and paste your first link.", "No, help me start one"];
+        page.innerHTML = `<div class="ask1"><h1 tabindex="-1">${ask}</h1>
+          <div class="opts two"><button type="button" data-path="have"><b>${have}</b><span>${why}</span></button><button type="button" data-path="plan"><b>${plan}</b><span>Five quick questions, and you get a plan with ideas for your first videos.</span></button></div>
+          <div class="foot"><span class="fine">Nothing gets posted, and you can change it all later.</span>${S.done ? `<a class="fine" href="/start?setup=1">Only set up this computer</a>` : ""}</div></div>`;
         return;
       }
       page.innerHTML = `<div class="ask1">${path === "have" ? "" : `<div class="reelbar" role="img" aria-label="Question ${at + 1} of ${steps.length}">${steps.map((_, i) => `<i class="${i <= at ? "on" : ""}"></i>`).join("")}</div>`}
@@ -188,14 +192,14 @@
         page.innerHTML = `<div class="ask1"><h1 class="spin" role="status">Making your channel</h1></div>`;
         try {
           const { plan } = await api("/api/start", { have: true, name: a.name, language: a.language || guess.id });
-          keep.set(null); remember(plan);
+          S.done = true; keep.set(null); remember(plan);
           if (!wants(S)) return location.assign("/");
           history.replaceState(null, "", "/start?setup=1"); title(); computer(S); focusTop();
         } catch (e) { oops(e); at = 0; draw(); }
         return;
       }
       page.innerHTML = `<div class="ask1"><h1 class="spin" role="status">Planning your channel</h1><p class="sub">${a.niche || !look ? "This takes a second." : "I'll try to look at a few kinds of videos on YouTube to see which ones give new channels a chance. Up to 40 seconds."}</p></div>`;
-      try { const { plan } = await api("/api/start", a); keep.set(null); ready(plan); } catch (e) { oops(e); at = steps.length - 1; draw(); }
+      try { const { plan } = await api("/api/start", a); S.done = true; keep.set(null); ready(plan); } catch (e) { oops(e); at = steps.length - 1; draw(); }
     }
     const remember = (p) => { try { localStorage.setItem("cl.channel", p.slug); } catch { /* private window */ } };
     function ready(p) {

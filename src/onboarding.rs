@@ -398,11 +398,24 @@ fn tier_for(total_ram_gb: f64, total_vram_gb: f64, shares_memory: bool) -> &'sta
     }
 }
 
-pub async fn scan_hardware_and_deps() -> Value {
+/// What's read off the computer, its memory, and the memory of its cards.
+async fn machine() -> (Value, f64, f64) {
     let snap = tokio::task::spawn_blocking(telemetry::snapshot).await.unwrap_or_else(|_| json!({}));
-    let total_ram_gb = snap["memory"]["total_gb"].as_f64().unwrap_or(0.0);
+    let ram = snap["memory"]["total_gb"].as_f64().unwrap_or(0.0);
+    let vram = snap["gpus"].as_array().into_iter().flatten().map(|g| g["mem_total_mb"].as_f64().unwrap_or(0.0) / 1024.0).sum();
+    (snap, ram, vram)
+}
+
+/// Only the computer itself. Looking for AI servers too takes seconds on Windows when there are none,
+/// and the start page shouldn't wait for that.
+pub async fn scan_hardware() -> Value {
+    let (snap, ram, vram) = machine().await;
+    json!({"os": std::env::consts::OS, "cpu": snap["cpu"], "memory": snap["memory"], "gpus": snap["gpus"], "total_vram_gb": (vram * 10.0).round() / 10.0, "recommended_tier": recommend_tier_id(ram, vram)})
+}
+
+pub async fn scan_hardware_and_deps() -> Value {
+    let (snap, total_ram_gb, total_vram_gb) = machine().await;
     let gpus = snap["gpus"].as_array().cloned().unwrap_or_default();
-    let total_vram_gb: f64 = gpus.iter().map(|g| g["mem_total_mb"].as_f64().unwrap_or(0.0) / 1024.0).sum();
     let gpu_names: Vec<String> = gpus.iter().filter_map(|g| g["name"].as_str().map(String::from)).collect();
     let recommended_id = recommend_tier_id(total_ram_gb, total_vram_gb);
     let legacy_pascal_gpu = gpu_names.iter().any(|g| {

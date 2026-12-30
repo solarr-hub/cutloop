@@ -117,9 +117,9 @@ async function run(reply, jobs, running) {
   };
   INSTALL
   let ok = null; await install(["yt_dlp", "whisper"], box, (x) => { ok = x; }, running);
-  return JSON.stringify([ok, seen, /didn't install/.test(box.innerHTML) && /Listener/.test(box.innerHTML)]);
+  return JSON.stringify([ok, seen, /didn't install/.test(box.innerHTML) && /Video engine, Listener/.test(box.innerHTML)]);
 }
-const busy = { status: "running", progress_pct: 5 }, done = { status: "done", result: {} }, part = { status: "done", result: { failed: [{ id: "whisper", name: "Listener", error: "no room" }] } };
+const busy = { status: "running", progress_pct: 5 }, done = { status: "done", result: {} }, part = { status: "done", result: { failed: [{ id: "ffmpeg", name: "Video engine", error: "no room" }, { id: "whisper", name: "Listener", error: "no room" }] } };
 const say = async (...a) => console.log(await run(...a));
 (async () => {
   await say({ job: { id: "a" } }, { a: [busy, done] });
@@ -156,6 +156,21 @@ console.log(JSON.stringify([ask([], true), ask(["extra"], true), ask(["ai", "ext
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[false,false,false,true,true]", "{}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// Before there's a channel, the Clips page sends people to /start. The set-up page must not point them
+/// there and back.
+#[test]
+fn setting_up_first_leads_on_to_the_channel() {
+    let js = std::fs::read_to_string("assets/web/hub.js").unwrap();
+    let onward = js.lines().find(|l| l.trim_start().starts_with("const onward = ")).unwrap();
+    let test = onward.to_string() + "console.log(onward({ done: false })[0], onward({ done: true })[0]);";
+    let Ok(out) = std::process::Command::new("node").args(["-e", &test]).output() else {
+        eprintln!("skipped: no Node");
+        return;
+    };
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "/start /", "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(js.contains(r#"id="toclips" href="${to}""#));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_whole_trip() {
     let bin = std::env::temp_dir().join(format!("cutloop-hub-{}", std::process::id()));
@@ -187,7 +202,7 @@ async fn the_whole_trip() {
     let names = async || { let (_, w) = ask(&app, "GET", "/api/wall", json!({})).await; (w["first_time"].clone(), w["channels"].clone()) };
     assert_eq!(names().await, (json!(true), json!([])));
     assert_eq!(send(&app, get("/start?setup=1")).await.status(), StatusCode::OK);
-    ask(&app, "GET", "/api/start", json!({})).await;
+    assert_eq!(ask(&app, "GET", "/api/start", json!({})).await.1["done"], false);
     assert_eq!(names().await, (json!(true), json!([])));
     let (st, p) = ask(&app, "POST", "/api/start", json!({"have": true, "name": " "})).await;
     assert_eq!((st, &p["plan"]["name"], &p["plan"]["niche"]), (StatusCode::OK, &json!("My clips"), &json!("Stream clips")), "{p}");
@@ -195,6 +210,9 @@ async fn the_whole_trip() {
     assert!(!cutloop::vault::channel_dir("my-clips").join("Your plan.md").exists());
     let prof = cutloop::vault::load_channel_profile("my-clips");
     assert_eq!((&prof["pipeline"], prof["plan"].is_null()), (&json!("vod_clip"), true), "{prof}");
+    // Another one without a name can be told apart from the first.
+    let (_, p) = ask(&app, "POST", "/api/start", json!({"have": true})).await;
+    assert_eq!((&p["plan"]["name"], &p["plan"]["slug"]), (&json!("My clips 2"), &json!("my-clips-2")), "{p}");
     // What's still missing is offered afterwards too.
     let (_, s) = ask(&app, "GET", "/api/start", json!({})).await;
     assert!(s["done"] == true && s["tools"].is_array() && s["ai"]["why"].is_string());

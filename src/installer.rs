@@ -494,7 +494,8 @@ async fn look_up(req: reqwest::RequestBuilder, pause: Duration) -> Result<reqwes
 }
 
 pub async fn ollama_alive() -> bool {
-    match Client::builder().timeout(Duration::from_millis(1500)).build() {
+    // Windows takes two seconds to say nobody's there. Somebody who is answers at once.
+    match Client::builder().connect_timeout(Duration::from_millis(300)).timeout(Duration::from_millis(1500)).build() {
         Ok(c) => c.get(format!("{OLLAMA_URL}/api/tags")).send().await.map(|r| r.status().is_success()).unwrap_or(false),
         Err(_) => false,
     }
@@ -799,7 +800,7 @@ const NO_LISTENER: &str = "There's no ready-made listener for this kind of compu
 
 /// Status of every component (fast; no network except Ollama on localhost).
 pub async fn component_report() -> Value {
-    let hw = crate::onboarding::scan_hardware_and_deps().await;
+    let hw = crate::onboarding::scan_hardware().await;
     let tier = hw["recommended_tier"].as_str().unwrap_or("cpu_16gb").to_string();
     let (editor, vision) = recommended_models(&tier);
     let alive = ollama_alive().await;
@@ -900,11 +901,11 @@ async fn install_ffmpeg(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Trou
 async fn install_ytdlp(ctx: &JobCtx, from: f64, to: f64) -> Result<String, Trouble> {
     let mid = from + (to - from) * 0.3;
     let said = fetch_ytdlp(ctx, from, mid).await?;
-    // Twitch and the rest work without it, so a hiccup here doesn't undo the downloader.
-    if let Err(e) = install_deno(ctx, mid, to).await {
-        tracing::warn!("couldn't install the YouTube helper: {}", e.plain());
+    // The downloader stays, but it counts as missing until the helper is here, so say why.
+    match install_deno(ctx, mid, to).await {
+        Ok(()) => Ok(said),
+        Err(e) => Err(Trouble::Say(format!("The downloader is here, but YouTube links need a small helper that didn't arrive. {}", e.plain()))),
     }
-    Ok(said)
 }
 
 /// The official build of Deno for this computer.
@@ -1318,7 +1319,7 @@ async fn get_models(ctx: &JobCtx, ollama: &str, editor: &str, vision: &str, from
 
 async fn install_models(ctx: &JobCtx, editor: &str, vision: &str, from: f64, to: f64) -> Result<(String, String), Trouble> {
     if let Err(e) = ensure_ollama_running().await {
-        let say = if find_tool("ollama").is_none() { "They need the AI engine, and that isn't here yet. Install it first." } else { "The AI engine didn't start. Restart this computer, then try again." };
+        let say = if find_tool("ollama").is_none() { "They need the AI engine, and that isn't here yet." } else { "The AI engine didn't start. Restart this computer, then try again." };
         return Err(told(e, say));
     }
     let have = ollama_models().await;
@@ -1598,14 +1599,26 @@ pub async fn install(ctx: &JobCtx, requested: &[String], editor: Option<&str>, v
     Ok(json!({"installed": installed, "failed": failed, "summary": summary, "engine": "installer"}))
 }
 
+/// Each reason once, after the parts it's about. Without internet it's the same one for all of them.
+fn why_failed(failed: &[Value]) -> String {
+    let mut whys: Vec<(&str, Vec<&str>)> = Vec::new();
+    for f in failed {
+        let (name, why) = (f["name"].as_str().unwrap_or(""), f["error"].as_str().unwrap_or(""));
+        match whys.iter_mut().find(|w| w.0 == why) {
+            Some(w) => w.1.push(name),
+            None => whys.push((why, vec![name])),
+        }
+    }
+    whys.iter().map(|(why, names)| format!("{}: {why}", names.join(", "))).collect::<Vec<_>>().join(" ")
+}
+
 /// Job handler for `install_deps`.
 pub async fn job_install(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
     let requested: Vec<String> = payload["components"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
     let res = install(ctx, &requested, payload["editor_model"].as_str().filter(|s| !s.is_empty()), payload["vision_model"].as_str().filter(|s| !s.is_empty())).await?;
     if res["failed"].as_array().is_some_and(|f| !f.is_empty()) && res["installed"].as_array().is_some_and(|i| i.is_empty()) {
         // Nothing worked, so say why, not only which ones.
-        let why: Vec<String> = res["failed"].as_array().into_iter().flatten().map(|f| format!("{}: {}", f["name"].as_str().unwrap_or(""), f["error"].as_str().unwrap_or(""))).collect();
-        return Err(why.join(" "));
+        return Err(why_failed(res["failed"].as_array().map_or(&[], Vec::as_slice)));
     }
     Ok(res)
 }
@@ -1951,6 +1964,12 @@ mod tests {
         for c in COMPONENTS {
             assert_ne!(part_name(c), part_name("?"), "{c} has a name for the page");
         }
+    }
+
+    #[test]
+    fn one_reason_is_said_once() {
+        let f = |id: &str, why: &str| json!({"id": id, "name": part_name(id), "error": why});
+        assert_eq!(why_failed(&[f("ffmpeg", OFFLINE), f("ollama", "Too old."), f("whisper", OFFLINE)]), format!("Video engine, Listener: {OFFLINE} AI engine: Too old."));
     }
 
     #[test]
