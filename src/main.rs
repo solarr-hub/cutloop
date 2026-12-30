@@ -4,7 +4,6 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use cutloop::config::{ensure_runtime_dirs, load_settings};
 use cutloop::{agents, auth, db, desktop, jobs, renderer, scheduler, server, tasks, updater};
 use std::net::SocketAddr;
-use std::process::Command;
 use tracing_subscriber::EnvFilter;
 
 /// Double-clicked on a Windows that opened a black window just for us? Close it. Newer versions
@@ -31,7 +30,8 @@ const HELP: &str = "\
 CutLoop
 
   cutloop                    Open CutLoop
-  cutloop ui                 Use it right here in the terminal
+  cutloop --server           Start it without a window. Use it from a browser
+  cutloop ui                 Your numbers, notes and questions, in the terminal
   cutloop start              Plan a new channel in five questions
   cutloop status             Your views, what stands out, and what to do next
   cutloop track <link>       Follow a YouTube or TikTok channel (--watch if it isn't yours)
@@ -40,8 +40,10 @@ CutLoop
   cutloop notes [words]      Read what it knows
   cutloop address <address>  Put your dashboard on your own domain, through Cloudflare
 
+  To make clips, open CutLoop, or its page in a browser.
+
 MORE:
-  cutloop [--host <ip>] [--port <n>] [--desktop]   Start Web Studio (--desktop opens native app window)
+  cutloop [--server] [--host <ip>] [--port <n>]    Pick the address and port (0.0.0.0 lets your network in)
   cutloop worker [--hub <url>] [--token <key>]     Headless worker node (Redis queue + optional HTTP hub heartbeat)
   cutloop version                      Print version + hardware encoder
   cutloop check-update                 Check GitHub Releases
@@ -95,7 +97,14 @@ async fn shutdown_signal() {
 }
 
 fn main() {
+    // Before anything can move the file.
+    updater::exe();
     let args: Vec<String> = std::env::args().collect();
+    // Asking about a command never runs it.
+    if cutloop::terminal::wants_help(args.get(1..).unwrap_or_default()) {
+        print!("{HELP}");
+        return;
+    }
     let command = args.get(1).map(String::as_str).filter(|c| cutloop::terminal::COMMANDS.contains(c));
     // Make tools installed by the Setup Wizard (CUTLOOP_HOME/tools, winget, Homebrew) visible to
     // every subprocess — must run before any thread exists.
@@ -126,10 +135,6 @@ fn main() {
         return;
     }
     match args.get(1).map(|s| s.as_str()) {
-        Some("help") | Some("--help") | Some("-h") => {
-            print!("{HELP}");
-            return;
-        }
         Some("version") | Some("--version") | Some("-V") => {
             println!("CutLoop v{} ({}/{}, encoder: {}, schema v{})", updater::CURRENT_VERSION, std::env::consts::OS, std::env::consts::ARCH, renderer::encoder_name(), db::schema_version());
             return;
@@ -176,8 +181,8 @@ fn main() {
             let force = args.iter().any(|a| a == "--force");
             println!("[*] Checking GitHub Releases for CutLoop updates...");
             rt.block_on(async {
-                match updater::apply_update(force).await {
-                    Ok(st) => println!("[OK] {}", st.message),
+                match updater::apply_update(force).await.and_then(|st| updater::outcome(&st)) {
+                    Ok(said) => println!("[OK] {said}"),
                     Err(e) => {
                         eprintln!("[ERROR] {e}");
                         std::process::exit(1);
@@ -325,6 +330,7 @@ Run `cutloop setup --yes` to install everything missing (add --with-remote for c
             headless = true;
             i += 1;
         } else {
+            eprintln!("I don't know {}, so I'm leaving it out. See what there is with: cutloop help", args[i]);
             i += 1;
         }
     }
@@ -401,13 +407,14 @@ Run `cutloop setup --yes` to install everything missing (add --with-remote for c
             // Every shutdown path (signal, API, window close, restart) ends here: never leave the
             // `ollama serve` we started running in the background.
             cutloop::installer::stop_managed_ollama();
+            // The next CutLoop wouldn't know about this tunnel, so nobody could turn it off.
+            cutloop::remote::stop_tunnel();
             if updater::restart_requested() {
                 let supervised = std::env::var("CUTLOOP_SUPERVISED")
                     .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
                     .unwrap_or(false);
-                if !supervised && let Ok(exe) = std::env::current_exe() {
-                    let pass_args: Vec<String> = server_args.into_iter().skip(1).collect();
-                    let _ = Command::new(&exe).args(&pass_args).spawn();
+                if !supervised {
+                    updater::start_again(server_args.get(1..).unwrap_or_default());
                 }
             }
             tracing::info!("CutLoop stopped");

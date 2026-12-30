@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -37,6 +37,7 @@ static UPDATE_STATE: LazyLock<Mutex<UpdateStatus>> = LazyLock::new(|| {
     })
 });
 
+static EXE: OnceLock<PathBuf> = OnceLock::new();
 static RESTART_FLAG: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_NOTIFY: LazyLock<Arc<Notify>> = LazyLock::new(|| Arc::new(Notify::new()));
 
@@ -90,7 +91,38 @@ pub fn trigger_shutdown() {
 
 pub fn trigger_restart() {
     RESTART_FLAG.store(true, Ordering::SeqCst);
+    update_state(|st| st.message = format!("{} Restarting CutLoop...", st.message));
     trigger_shutdown();
+}
+
+/// Where this program is saved. `main` asks first thing, because after an update has swapped the
+/// file, Linux answers with the old copy's new name.
+pub fn exe() -> Option<PathBuf> {
+    if EXE.get().is_none()
+        && let Ok(p) = std::env::current_exe()
+    {
+        let _ = EXE.set(p);
+    }
+    EXE.get().cloned()
+}
+
+/// Start the copy that's saved now, with the words this one was started with.
+pub fn start_again(args: &[String]) {
+    let Some(exe) = exe() else { return };
+    let mut next = std::process::Command::new(exe);
+    next.args(args);
+    // Become it, instead of starting a second one: the terminal closes when this one ends, and
+    // would take the new one with it.
+    #[cfg(target_os = "linux")]
+    let failed = {
+        use std::os::unix::process::CommandExt;
+        Some(next.exec())
+    };
+    #[cfg(not(target_os = "linux"))]
+    let failed = next.spawn().err();
+    if let Some(e) = failed {
+        tracing::error!(error = %e, "couldn't start CutLoop again. Open it yourself");
+    }
 }
 
 pub fn target_asset_name() -> Option<&'static str> {
@@ -137,7 +169,7 @@ pub fn parse_sha256sums(text: &str, asset: &str) -> Option<String> {
 }
 
 pub fn cleanup_old_binary() {
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = exe() {
         for suffix in ["old", "new"] {
             let p = PathBuf::from(format!("{}.{suffix}", exe.display()));
             if p.exists() {
@@ -322,7 +354,7 @@ pub async fn apply_update(force: bool) -> Result<UpdateStatus, String> {
     }
 
     // Atomic binary swap (works on Windows and Linux/macOS) with rollback.
-    let current_exe = std::env::current_exe().map_err(|e| format!("Cannot locate current executable: {e}"))?;
+    let current_exe = exe().ok_or("I can't tell where CutLoop is saved, so I can't replace it.")?;
     let new_path = PathBuf::from(format!("{}.new", current_exe.display()));
     let backup_path = PathBuf::from(format!("{}.old", current_exe.display()));
     fs::write(&new_path, &bytes).map_err(|e| format!("Failed writing staged binary (check folder permissions): {e}"))?;
@@ -344,8 +376,19 @@ pub async fn apply_update(force: bool) -> Result<UpdateStatus, String> {
         st.status = "updated_pending_restart".into();
         st.update_available = false;
         st.progress_pct = Some(100.0);
-        st.message = format!("Updated cleanly to v{latest_ver} (SHA-256: {}...). Restarting CutLoop...", &actual_sha[..12]);
+        st.message = format!("CutLoop v{latest_ver} is installed.");
     }))
+}
+
+/// What `cutloop update` says at the end, and whether it went well. Nothing restarts by itself there.
+pub fn outcome(st: &UpdateStatus) -> Result<String, String> {
+    match st.status.as_str() {
+        "error" => Err(st.message.clone()),
+        // As a Linux service there's no window to close.
+        "updated_pending_restart" if std::path::Path::new("/etc/systemd/system/cutloop.service").exists() => Ok(format!("{} To start using it: sudo systemctl restart cutloop", st.message)),
+        "updated_pending_restart" => Ok(format!("{} If CutLoop is open, close it and open it again.", st.message)),
+        _ => Ok(st.message.clone()),
+    }
 }
 
 pub fn spawn_background_watcher() {
@@ -363,7 +406,7 @@ pub fn spawn_background_watcher() {
                         tracing::info!(version = ?st.latest_version, "auto-updater installing new release");
                         match apply_update(false).await {
                             Ok(done) if done.status == "updated_pending_restart" => {
-                                tracing::info!("{} Triggering clean restart.", done.message);
+                                tracing::info!("{} Restarting CutLoop.", done.message);
                                 tokio::time::sleep(Duration::from_millis(500)).await;
                                 trigger_restart();
                                 return;
@@ -426,6 +469,42 @@ mod tests {
         macho[..4].copy_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]);
         assert!(verify_binary_magic_for("macos", &macho).is_ok());
         assert!(verify_binary_magic_for("windows", b"MZ").unwrap_err().contains("too small"));
+    }
+
+    /// An update moves the running program aside. Run by `the_saved_path_survives_an_update` in a
+    /// copy of this test program, so the real one stays where it is.
+    #[test]
+    fn swapped_while_running() {
+        if std::env::var_os("CUTLOOP_SWAP_ME").is_none() {
+            return;
+        }
+        let real = exe().unwrap();
+        let old = PathBuf::from(format!("{}.old", real.display()));
+        fs::rename(&real, &old).unwrap();
+        fs::copy(&old, &real).unwrap();
+        assert_eq!(exe().unwrap(), real);
+        cleanup_old_binary();
+        assert!(real.is_file(), "the new one stays");
+        println!("swapped");
+    }
+
+    #[test]
+    fn the_saved_path_survives_an_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join(if cfg!(windows) { "cutloop.exe" } else { "cutloop" });
+        fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        let out = std::process::Command::new(&copy).args(["--exact", "updater::tests::swapped_while_running", "--nocapture"]).env("CUTLOOP_SWAP_ME", "1").output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("swapped"), "{said}");
+    }
+
+    #[test]
+    fn the_update_command_tells_the_truth() {
+        let st = |status: &str, message: &str| UpdateStatus { status: status.into(), message: message.into(), ..UPDATE_STATE.lock().unwrap().clone() };
+        assert_eq!(outcome(&st("error", "I couldn't look.")), Err("I couldn't look.".into()));
+        assert_eq!(outcome(&st("up_to_date", "You are up to date.")), Ok("You are up to date.".into()));
+        let done = outcome(&st("updated_pending_restart", "CutLoop v9 is installed.")).unwrap();
+        assert!((done.contains("open it again") || done.contains("systemctl restart")) && !done.contains("Restarting"), "{done}");
     }
 
     #[test]
