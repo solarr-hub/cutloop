@@ -4,6 +4,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use cutloop::config::{ensure_runtime_dirs, load_settings};
 use cutloop::remote::Claim;
 use cutloop::{agents, auth, db, desktop, jobs, remote, renderer, scheduler, server, tasks, updater};
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
@@ -78,7 +79,7 @@ fn init_tracing(usual: &str) {
     }
 }
 
-/// Resolve on Ctrl+C / SIGINT / SIGTERM.
+/// Resolve on Ctrl+C / SIGINT / SIGTERM, or when the terminal it runs in is closed on Windows.
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -92,8 +93,16 @@ async fn shutdown_signal() {
             Err(_) => std::future::pending::<()>().await,
         }
     };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    // Windows gives a few seconds for this. Without it the program ends on the spot, and what it had started runs on.
+    #[cfg(windows)]
+    let terminate = async {
+        match tokio::signal::windows::ctrl_close() {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
@@ -117,8 +126,15 @@ fn show_the_other_one(port: u16, version: &str, window: bool) {
 /// Say why there is no CutLoop to look at, in a window too if that's where the person is looking.
 fn cant_open(title: &str, text: &str, window: bool) {
     eprintln!("{title}. {text}");
-    if window && cfg!(any(target_os = "windows", target_os = "macos")) {
+    if !window {
+        return;
+    }
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
         desktop::run_native_window(desktop::notice_page(title, text), None, || {});
+    } else if std::io::stdin().is_terminal() {
+        // Opened from the menu, the terminal it's in would be gone before anybody could read this.
+        eprintln!("Press Enter to close this.");
+        let _ = std::io::stdin().read_line(&mut String::new());
     }
 }
 
@@ -469,7 +485,7 @@ Run `cutloop setup --yes` to install everything missing (add --with-remote for c
         Ok(Ok(p)) => p,
         Ok(Err(e)) => {
             tracing::error!(error = %e, "CutLoop failed to start");
-            eprintln!("[ERROR] {e}");
+            cant_open("CutLoop couldn't start", &format!("It can't use {addr} on this computer. Something else may be using it. Close that, or restart the computer, then open CutLoop again."), use_native_window);
             std::process::exit(1);
         }
         Err(_) => std::process::exit(1),

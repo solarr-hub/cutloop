@@ -255,6 +255,7 @@ fn a_second_copy_leaves_running_jobs_alone() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let p = taken.local_addr().unwrap().port().to_string();
     let out = ends(cutloop_in(&home, &["--server", "--port", &p]));
-    assert!(!out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains(&format!("CutLoop couldn't start. It can't use 127.0.0.1:{p} ")), "{out:?}");
     assert_eq!((still("running").as_str(), still("queued").as_str()), ("running", "queued"));
 }
