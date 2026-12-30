@@ -32,18 +32,22 @@
     if (r?.ok) { $("lockPass").value = ""; $("lockErr").textContent = ""; begin(); } else $("lockErr").textContent = (r && (await r.json().catch(() => ({}))).error) || "Wrong password.";
   });
 
-  /** Install parts and show how far along it is. */
+  /** Install parts and show how far along it is. An install that was already running can cover some of
+   *  them, so there can be more than one job, and it's only ready when all of them are. */
   async function install(components, box, done) {
     try {
       const d = await api("/api/setup/install", { components });
-      const id = d.job.id;
-      for (;;) {
-        const { job: j } = await api(`/api/jobs/${id}`).then((x) => (x.job ? x : { job: x }));
-        box.innerHTML = `<p>${esc(j.progress_text || "Starting…")}</p><div class="meter"><i style="width:${Math.max(3, Math.min(100, j.progress_pct || 0))}%"></i></div>`;
-        if (j.status === "done") { const bad = j.result?.failed || []; if (bad.length) box.innerHTML = `<p class="err">These didn't install: ${esc(bad.map((x) => `${x.id} (${x.error})`).join(", "))}</p>`; return done(!bad.length); }
-        if (["failed", "canceled", "interrupted"].includes(j.status)) throw new Error(j.error || "The install stopped. Try again.");
+      const left = [...new Set([...(d.jobs || []), d.job].map((j) => j?.id || j).filter((id) => typeof id === "string"))], bad = [];
+      if (!left.length) return done(true);
+      for (let nth = 1, all = left.length; left.length;) {
+        const { job: j } = await api(`/api/jobs/${left[0]}`).then((x) => (x.job ? x : { job: x }));
+        box.innerHTML = `<p>${all > 1 ? `${nth} of ${all}. ` : ""}${esc(j.progress_text || "Starting…")}</p><div class="meter"><i style="width:${Math.max(3, Math.min(100, j.progress_pct || 0))}%"></i></div>`;
+        if (j.status === "done") { bad.push(...(j.result?.failed || [])); left.shift(); nth++; continue; }
+        if (["failed", "canceled", "cancelled", "interrupted"].includes(j.status)) throw new Error(j.error || "The install stopped. Try again.");
         await new Promise((r) => setTimeout(r, 1200));
       }
+      if (bad.length) box.innerHTML = `<p class="err">These didn't install: ${esc(bad.map((x) => `${x.id} (${x.error})`).join(", "))}</p>`;
+      done(!bad.length);
     } catch (e) { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; done(false); }
   }
 
@@ -51,12 +55,14 @@
   const wand = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"><path d="M4 20L15 9M18 3v5M15.5 5.5h5M20 12v3M18.5 13.5h3"/></svg>`;
   async function start() {
     const S = await api("/api/start");
+    // Without the downloader nothing can look at YouTube yet, so don't say it will.
+    const look = !S.tools.some((t) => t.id === "yt_dlp");
     const a = { niche: "", platforms: [], language: "", time: "", name: "" };
     const mine = (navigator.language || "en").slice(0, 2);
     const guess = S.languages.find((l) => l.id === mine) || S.languages[0];
     let at = 0, seed = Math.floor(Math.random() * 1000);
     const steps = [
-      { q: "What do you want to make?", auto: ["Pick for me", "I'll look at a few on YouTube and choose one that gives new channels a chance."], skip: () => { a.niche = ""; },
+      { q: "What do you want to make?", auto: ["Pick for me", look ? "I'll try to look at a few on YouTube and choose one that gives new channels a chance." : "Stream clips. CutLoop finds and cuts them for you, so it's the quickest way to a first video."], skip: () => { a.niche = ""; },
         body: () => `<div class="opts">${S.niches.map((n) => `<button type="button" data-v="${esc(n.title)}" aria-pressed="${a.niche === n.title}"><b>${esc(n.title)}</b><span>${esc(n.blurb)}</span></button>`).join("")}</div><form class="own"><input type="text" maxlength="60" aria-label="Your own idea" placeholder="Something else? Type it here"><button class="btn">Use this</button></form>`,
         pick: (v) => { a.niche = v; next(); }, own: (v) => { if (v.trim()) { a.niche = v.trim(); next(); } } },
       { q: "Where do you want to post?", auto: ["Pick for me", "YouTube and TikTok. You can add more any time."], skip: () => { a.platforms = []; }, many: true,
@@ -94,7 +100,7 @@
     page.onsubmit = (e) => { e.preventDefault(); if (at < steps.length) { steps[at].own?.(e.target.querySelector("input").value); focusTop(); } };
     function focusTop() { scrollTo(0, 0); page.querySelector("h1")?.focus({ preventScroll: true }); }
     async function build() {
-      page.innerHTML = `<div class="ask1"><h1 class="spin" role="status">Planning your channel</h1><p class="sub">${a.niche ? "This takes a second." : "I'm looking at a few kinds of videos on YouTube to see which ones give new channels a chance. Up to 40 seconds."}</p></div>`;
+      page.innerHTML = `<div class="ask1"><h1 class="spin" role="status">Planning your channel</h1><p class="sub">${a.niche || !look ? "This takes a second." : "I'll try to look at a few kinds of videos on YouTube to see which ones give new channels a chance. Up to 40 seconds."}</p></div>`;
       try { ready((await api("/api/start", a)).plan); } catch (e) { oops(e); at = steps.length - 1; draw(); }
     }
     function ready(p) {
@@ -131,9 +137,10 @@
     const T = N.total, none = !N.channels.length, own = T.channels > 0, most = N.channels.some((c) => c.mine && c.newest_only);
     const add = `<form id="add" class="own"><input id="link" type="text" inputmode="url" autocomplete="off" spellcheck="false" aria-label="Channel link" placeholder="Paste your YouTube or TikTok channel link"><button class="btn go">Add channel</button><label class="check1" style="flex-basis:100%"><input type="checkbox" id="mine" checked><span>This is my channel<small>Untick it for a channel you only want to learn from. It stays out of your totals.</small></span></label></form>`;
     const talk = `<section class="panel"><h2>Tell it what you think</h2><p class="fine">What worked, what felt off, what to try. It's saved to your notes and used from then on.</p><div class="talk" id="talk">${N.talk.map((t) => `<p class="${t.who === "you" ? "you" : ""}">${esc(t.words)}</p>`).join("")}</div><form id="tell" class="tell"><label class="sr" for="words">Your message</label><textarea id="words" rows="3" maxlength="1000" placeholder="I think the short ones are boring. What should I try next?"></textarea><div class="foot"><button class="btn go">Send</button><span class="fine">${N.writer === "local" ? "Answered on this computer" : `Answered by ${esc({ openrouter: "OpenRouter", claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" }[N.writer])}`}</span></div></form></section>`;
+    const old = own && T.old ? `<p class="sub" style="margin-bottom:18px">${T.channels > 1 ? "Some of these" : "These"} numbers are from ${ago(T.read)}. Press Read again under a channel to get today's.</p>` : "";
     page.innerHTML = `<div class="numhead"><h1>${none ? "See how you're doing" : own ? "Your numbers" : "Channels you're watching"}</h1>${N.mine.length > 1 ? `<label class="who">Showing <select id="scope"><option value="">Everything</option>${N.mine.map((m) => `<option value="${esc(m.slug)}"${m.slug === scope ? " selected" : ""}>${esc(m.name)}</option>`).join("")}</select></label>` : ""}</div>` + (none
       ? `<p class="sub">Paste a link to your channel. CutLoop reads the public page, so there's no login and no key. It works for any channel, even one you only want to learn from.</p><div style="margin:22px 0 30px;max-width:820px">${add}</div><div style="max-width:620px">${talk}</div>`
-      : `${own ? `<div class="big"><div><b>${say(T.views)}</b><span>${most ? "views on the videos below" : "views, all together"}</span></div><div><b>${T.videos}</b><span>${most ? "newest videos" : T.videos === 1 ? "video" : "videos"}</span></div><div><b>${T.month}</b><span>posted in the last 30 days</span></div><div><b>${T.channels}</b><span>${T.channels === 1 ? "channel" : "channels"}</span></div></div>` : `<p class="sub" style="margin-bottom:24px">Add your own channel too, and this page will tell you what to do next.</p>`}
+      : `${old}${own ? `<div class="big"><div><b>${say(T.views)}</b><span>${most ? "views on the videos below" : "views, all together"}</span></div><div><b>${T.videos}</b><span>${most ? "newest videos" : T.videos === 1 ? "video" : "videos"}</span></div><div><b>${T.month}</b><span>${T.old ? "posted in the 30 days before that" : "posted in the last 30 days"}</span></div><div><b>${T.channels}</b><span>${T.channels === 1 ? "channel" : "channels"}</span></div></div>` : `<p class="sub" style="margin-bottom:24px">Add your own channel too, and this page will tell you what to do next.</p>`}
       <div class="cols"><div>
         ${own ? `<section class="panel"><h2>What to do next</h2><ul class="todo">${N.todo.map((t) => `<li><b>${esc(t.what)}</b><span>${esc(t.why)}</span></li>`).join("")}</ul></section>` : ""}
         <section class="panel"><h2>How each video did against ${own ? "your" : "its"} usual</h2><div class="chart" id="dots"></div><p class="fine">Each dot is a video. Above the dashed line beat that channel's usual. Hollow ones are under two days old and still climbing.</p>
@@ -150,11 +157,11 @@
   function account(c) {
     const left = c.enough - c.settled;
     return `<section class="panel acct"><header><h3><a href="${safe(c.url)}" target="_blank" rel="noopener">${esc(c.name)}</a></h3><span class="fine">${c.platform === "tiktok" ? "TikTok" : "YouTube"}${c.mine ? "" : ", watching"}</span></header>
-      <div class="row"><span>Usual <b>${c.usual == null ? "not known yet" : `${say(c.usual)} views`}</b></span><span><b>${say(c.views)}</b> ${c.newest_only ? `on the newest ${c.videos}` : "in total"}</span>${c.week_gain == null ? "" : `<span><b>+${say(c.week_gain)}</b> this week</span>`}</div>
-      ${c.error ? `<p class="err">${esc(c.error)}</p>` : ""}
+      <div class="row"><span>Usual <b>${c.usual == null ? "not known yet" : `${say(c.usual)} views`}</b></span><span><b>${say(c.views)}</b> ${c.newest_only ? `on the newest ${c.videos}` : "in total"}</span>${c.week_gain == null ? "" : `<span><b>+${say(c.week_gain)}</b> ${c.old ? "in the week before that" : "this week"}</span>`}</div>
+      ${c.error ? `<p class="err">I couldn't read it again. ${esc(c.error)}</p>` : ""}
       ${c.patterns.map((p) => `<div class="pat${p.times < 1 ? " less" : ""}"><b>${esc(p.what)}</b><p>${p.times >= 1 ? `${p.times.toFixed(1)} times the views of ${esc(p.than)}` : `About ${Math.round(p.times * 100)}% of the views of ${esc(p.than)}`}</p><p class="fine">${p.with} videos against ${p.without}. Luck would do this about ${p.luck < 0.01 ? "1 time in 100 or less" : `${Math.round(p.luck * 100)} times in 100`}.</p></div>`).join("")}
       ${c.patterns.length ? "" : left > 0 ? `<p>${left} more ${left === 1 ? "video" : "videos"} until I can look for patterns.</p><div class="meter"><i style="width:${Math.round((c.settled / c.enough) * 100)}%"></i></div>` : `<p>I checked length, titles, words, days and times. No pattern strong enough to trust.</p>`}
-      <div class="foot"><span class="fine">Read ${ago(c.checked)}</span><button class="quiet" type="button" data-read="${esc(c.id)}">Read again</button><button class="quiet" type="button" data-drop="${esc(c.id)}">Remove</button></div></section>`;
+      <div class="foot"><span class="fine">Read ${ago(c.read)}</span><button class="quiet" type="button" data-read="${esc(c.id)}">Read again</button><button class="quiet" type="button" data-drop="${esc(c.id)}">Remove</button></div></section>`;
   }
 
   /** A tooltip that stays inside its chart. */
@@ -191,7 +198,7 @@
     numbers() {
       page.onsubmit = (e) => {
         e.preventDefault(); const b = e.target.querySelector("button");
-        if (e.target.id === "add") { const link = e.target.querySelector("input").value; if (link.trim()) busy(b, "Reading the channel", async () => { await api("/api/stats", { link, mine: $("mine").checked, channel: scope || (N.mine.length === 1 ? N.mine[0].slug : "") }); await numbers(); }); }
+        if (e.target.id === "add") { const link = e.target.querySelector("input").value; if (link.trim()) busy(b, "Reading the channel", async () => { const d = await api("/api/stats", { link, mine: $("mine").checked, channel: scope || (N.mine.length === 1 ? N.mine[0].slug : "") }); await numbers(); if (d.already) toast(`${d.channel.name} was already here, so I read it again.`); }); }
         if (e.target.id === "tell") { const text = $("words").value.trim(); if (!text) return; $("words").value = ""; $("talk").insertAdjacentHTML("beforeend", `<p class="you">${esc(text)}</p>`); $("talk").scrollTop = 1e6;
           busy(b, "Thinking", async () => { try { const d = await api("/api/stats/tell", { text, channel: scope }); $("talk").insertAdjacentHTML("beforeend", `<p>${esc(d.answer)}</p>${d.notes.length ? `<div class="fine">From your notes: ${d.notes.map((n) => `<a href="/notes?open=${encodeURIComponent(n.path)}">${esc(n.title)}</a>`).join(", ")}</div>` : ""}`); $("talk").scrollTop = 1e6; } catch (x) { $("talk").lastElementChild.remove(); $("words").value = text; throw x; } }); }
       };
@@ -232,7 +239,8 @@
       page.onclick = (e) => {
         const b = e.target.closest("button"); if (!b) return;
         if (b.id === "getcf") { b.hidden = true; install(["cloudflared"], $("cfbox"), (ok) => { if (ok) address().catch(oops); else b.hidden = false; }); }
-        if (b.id === "login") { const w = window.open("", "_blank"); busy(b, "Asking Cloudflare", async () => { try { const d = await api("/api/domain/login", {}); if (w) w.location = d.link; else toast("Your browser blocked the new tab. Use the link instead."); $("loglink").innerHTML = `Log in on the page that opened, pick your domain and press Authorize. This page notices by itself. <a href="${safe(d.link)}" target="_blank" rel="noopener">Open it again</a>`; poll(); } catch (x) { w?.close(); throw x; } }); }
+        // CutLoop's own window can't open an empty tab and fill it in later, so there it's a button.
+        if (b.id === "login") { const w = window.ipc ? null : window.open("", "_blank"); busy(b, "Asking Cloudflare", async () => { try { const d = await api("/api/domain/login", {}); if (w) w.location = d.link; else if (!window.ipc) toast("Your browser blocked the new tab. Use the link instead."); $("loglink").innerHTML = window.ipc ? `Cloudflare's page may have opened in your browser already. If not, open it here. Log in, pick your domain and press Authorize. This page notices by itself.<br><a class="btn go" style="margin-top:10px" href="${safe(d.link)}" target="_blank" rel="noopener">Open the login page</a>` : `Log in on the page that opened, pick your domain and press Authorize. This page notices by itself. <a href="${safe(d.link)}" target="_blank" rel="noopener">Open it again</a>`; poll(); } catch (x) { w?.close(); throw x; } }); }
         if (b.id === "quick") busy(b, "Getting an address", async () => { await api("/api/domain/quick", {}); poll(); await address(); });
         if (b.id === "off") busy(b, "Turning off", async () => { await api("/api/domain/off", {}); await address(); });
       };

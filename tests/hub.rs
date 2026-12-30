@@ -98,6 +98,44 @@ fn the_windows_installer_can_be_pasted() {
     assert!(text.starts_with(b"# Install CutLoop") && text.is_ascii());
 }
 
+/// An install that was already running can cover part of what's asked for, and a second one does the
+/// rest. The page isn't ready until both are. Needs Node, which the test machines have.
+#[test]
+fn the_page_follows_every_install() {
+    let js = include_str!("../assets/web/hub.js").replace("\r\n", "\n");
+    let from = js.find("  async function install(").unwrap();
+    let install = &js[from..from + js[from..].find("\n  }\n").unwrap() + 4];
+    let test = r#"
+const esc = String, setTimeout = (f) => queueMicrotask(f);
+async function run(reply, jobs) {
+  const seen = [], left = structuredClone(jobs), box = {};
+  const api = async (path) => {
+    if (path === "/api/setup/install") return reply;
+    const id = path.split("/").pop(); seen.push(id);
+    return { job: left[id].length > 1 ? left[id].shift() : left[id][0] };
+  };
+  INSTALL
+  let ok = null; await install(["yt_dlp", "whisper"], box, (x) => { ok = x; });
+  return JSON.stringify([ok, seen, /didn't install/.test(box.innerHTML)]);
+}
+const busy = { status: "running", progress_pct: 5 }, done = { status: "done", result: {} }, part = { status: "done", result: { failed: [{ id: "whisper", error: "no room" }] } };
+const say = async (...a) => console.log(await run(...a));
+(async () => {
+  await say({ job: { id: "a" } }, { a: [busy, done] });
+  await say({ job: { id: "b" }, jobs: ["a", "b"] }, { a: [done], b: [busy, done] });
+  await say({ job: { id: "b" }, jobs: ["a", "b"] }, { a: [done], b: [part] });
+  await say({ job: { id: "b" }, jobs: ["a", "b"] }, { a: [done], b: [{ status: "failed", error: "x" }] });
+})();
+"#;
+    let Ok(out) = std::process::Command::new("node").args(["-e", &test.replace("INSTALL", install)]).output() else {
+        eprintln!("skipped: there's no Node here");
+        return;
+    };
+    let said = String::from_utf8_lossy(&out.stdout);
+    let want = [r#"[true,["a","a"],false]"#, r#"[true,["a","b","b"],false]"#, r#"[false,["a","b"],true]"#, r#"[false,["a","b"],false]"#];
+    assert_eq!(said.lines().collect::<Vec<_>>(), want, "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_whole_trip() {
     let bin = std::env::temp_dir().join(format!("cutloop-hub-{}", std::process::id()));
@@ -164,6 +202,26 @@ async fn the_whole_trip() {
     assert_eq!(v["channels"].as_array().unwrap().len(), 2);
     let todo = v["todo"].to_string();
     assert!(todo.contains("Car 4") && !todo.contains("Them"), "{todo}");
+
+    // Counts from three weeks ago say so, and don't tell somebody who posts every day to post.
+    let day = 86400.0;
+    cutloop::db::save_tracked(&cutloop::stats::Tracked { read: now - 21.0 * day, checked: now - 60.0, error: "I couldn't get online.".into(), ..t("Old", true) }).unwrap();
+    let rows: Vec<_> = (0..12).map(|i| cutloop::stats::Row { id: format!("o{i}"), title: format!("Old {i}"), seconds: 30.0, posted: now - (22.0 + i as f64) * day, exact: true, views: 500, ..Default::default() }).collect();
+    cutloop::db::save_tracked_rows("Old", &rows, now - 21.0 * day).unwrap();
+    let (_, v) = ask(&app, "GET", &format!("/api/stats?channel={slug}"), json!({})).await;
+    let c = v["channels"].as_array().unwrap().iter().find(|c| c["id"] == "Old").unwrap();
+    assert_eq!((c["old"].as_bool(), c["when"].as_str(), c["month"].as_i64()), (Some(true), Some("21 days ago"), Some(12)), "{c}");
+    assert_eq!(v["total"]["old"], true);
+    assert!(!v["todo"].to_string().contains("Post something"), "{}", v["todo"]);
+    let words = cutloop::terminal::status(&v);
+    assert!(words.contains("Last read 21 days ago") && words.contains("I couldn't get online."), "{words}");
+    assert!(cutloop::stats::due().iter().any(|t| t.id == "Old"), "a failed read gets another go");
+    cutloop::db::drop_tracked("Old");
+
+    // The terminal and the web page look a niche up the same way.
+    let cars = cutloop::study::search_for("cars");
+    assert!(cars.0 == "Cars" && cars.1.contains("engineering"), "{cars:?}");
+    assert_eq!(cutloop::study::search_for("chess traps"), ("chess traps".into(), "chess traps".into()));
 
     // Saying something is kept, even with no AI to answer.
     let (st, a) = ask(&app, "POST", "/api/stats/tell", json!({"text": "the turbo\nvideos feel slow", "channel": slug})).await;
