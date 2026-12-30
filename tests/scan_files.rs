@@ -391,7 +391,7 @@ async fn automatic_clips_only_claim_what_is_lined_up() {
     account("hook", "webhook", true);
     let r = run().await;
     assert_eq!((&r["uploaded"], &r["queued"]), (&json!(0), &json!(0)));
-    assert!(said(&r).starts_with("Made 2 clips. None are lined up to be posted. Swearing couldn't be bleeped"), "{}", said(&r));
+    assert!(said(&r).starts_with("Made 2 clips. None are lined up to be posted. Swearing may still be heard in this clip"), "{}", said(&r));
     assert!(db::list_scheduled_posts(Some(ch), 50).is_empty());
     assert_eq!(r["clips"][1]["title"], "Ranked with Sam @0:40");
 

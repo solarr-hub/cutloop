@@ -270,7 +270,7 @@ Run `cutloop setup --yes` to install everything missing (add --with-remote for c
                         println!("
 [OK] {}", r["summary"].as_str().unwrap_or("done"));
                         for f in r["failed"].as_array().cloned().unwrap_or_default() {
-                            eprintln!("  [FAILED] {}: {}", f["id"].as_str().unwrap_or(""), f["error"].as_str().unwrap_or(""));
+                            eprintln!("  [FAILED] {}: {}", f["name"].as_str().or(f["id"].as_str()).unwrap_or(""), f["error"].as_str().unwrap_or(""));
                         }
                     }
                     Err(e) => {

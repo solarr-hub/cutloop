@@ -1231,7 +1231,7 @@ pub fn mark_interrupted_jobs_on(conn: &Connection) -> usize {
         tracing::warn!("couldn't tidy up unfinished streams: {e}");
     }
     conn.execute(
-        "UPDATE agent_jobs SET status='interrupted', error='Interrupted by shutdown/restart — click Retry', finished_at=?1, updated_at=?1 WHERE status='running'",
+        "UPDATE agent_jobs SET status='interrupted', error='CutLoop was closed before this finished. Press Retry.', finished_at=?1, updated_at=?1 WHERE status='running'",
         params![now],
     )
     .unwrap_or(0)
@@ -2407,13 +2407,6 @@ pub fn update_rate_limit_after_post(account_id: &str, day_key: &str, next_allowe
     let _ = c.execute(
         "UPDATE account_rate_limits SET posts_today = CASE WHEN day_key=?2 THEN posts_today + 1 ELSE 1 END, day_key=?2, next_allowed_at=?3, consecutive_cdp_failures=0, paused_reason='' WHERE account_id=?1",
         params![account_id, day_key, next_allowed_at],
-    );
-}
-
-pub fn unpause_account_cdp(account_id: &str) {
-    let _ = conn().execute(
-        "UPDATE account_rate_limits SET consecutive_cdp_failures=0, paused_reason='' WHERE account_id=?1",
-        params![account_id],
     );
 }
 

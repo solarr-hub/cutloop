@@ -303,6 +303,12 @@ async fn api_save_social_account(Json(b): Json<AddSocialAccountReq>) -> Response
 }
 
 async fn api_delete_social_account(AxPath(id): AxPath<String>) -> Response {
+    // One of two leaving doesn't choose the other one.
+    if let Some(a) = db::get_social_account(&id)
+        && let Err(e) = crate::posting::keep_unchosen(&db::list_social_accounts(Some(&a.channel_slug)))
+    {
+        return bad(e);
+    }
     ok(json!({"ok": db::delete_social_account(&id)}))
 }
 
@@ -348,7 +354,9 @@ async fn api_auto_schedule_clip(AxPath(clip_id): AxPath<String>, body: Option<Js
     let s = config::load_settings();
     let req = body.map(|b| b.0).unwrap_or_default();
     let items = publisher::auto_schedule_clip(&clip, req.posts_per_day.unwrap_or(s.posts_per_day_default), req.jitter_min.unwrap_or(20));
-    ok(json!({"ok": true, "scheduled": items}))
+    // Nothing in line without a word about it looks like it worked.
+    let why = items.is_empty().then(|| crate::posting::hold_reason(&clip).unwrap_or_else(|| "Nothing was lined up. Either no account may post by itself, or this clip is already in line for all of them.".into()));
+    ok(json!({"ok": true, "scheduled": items, "why": why}))
 }
 
 async fn api_delete_publish_schedule(AxPath(id): AxPath<String>) -> Response {
@@ -928,6 +936,7 @@ async fn api_clip_voice_critique(AxPath(clip_id): AxPath<String>, mp: Multipart)
     let _ = tokio::fs::remove_file(&tmp).await;
     match res {
         Ok(v) => ok(v),
+        Err(e) if e == db::CLIP_BUSY => (StatusCode::CONFLICT, Json(json!({"detail": e, "error": e}))).into_response(),
         Err(e) => bad(e),
     }
 }

@@ -497,7 +497,7 @@ fn def_pipe() -> String {
     "vod_clip".into()
 }
 fn def_layout() -> String {
-    "full_action".into()
+    "auto".into()
 }
 
 fn apply_channel_meta(prof: &mut Value, body: &CreateChannelReq) {
@@ -832,7 +832,7 @@ async fn api_import_clip(headers: HeaderMap, mp: Multipart) -> ApiResult {
         "channel_slug": cslug,
         "title": get("title", "Imported Short"),
         "pipeline": get("pipeline", "vod_clip"),
-        "layout_mode": get("layout_mode", "full_action"),
+        "layout_mode": get("layout_mode", "auto"),
         "source_path": src.to_string_lossy()
     });
     let job = jobs::enqueue("import_render", &cslug, &clip_id, payload).await.map_err(bad)?;
@@ -1563,17 +1563,21 @@ fn harvest_payload(vod_id: &str, min: Option<f64>, max: Option<f64>, top_k: Opti
 
 async fn api_vod_url(Json(b): Json<VodUrlReq>) -> ApiResult {
     let url = crate::util::validate_remote_media_url(&b.url).map_err(|e| bad(format!("{e} (full http(s) VOD / stream URL)")))?;
-    ensure_channel_vault(&b.channel_slug, &b.channel_slug, "General", "vod_clip", &[], "full_action");
+    ensure_channel_vault(&b.channel_slug, &b.channel_slug, "General", "vod_clip", &[], "auto");
     let vod = harvester::create_vod(&b.channel_slug, &url, "", &b.title).map_err(bad)?;
     let job = jobs::enqueue("vod_harvest", &vod.channel_slug, "", harvest_payload(&vod.id, b.min_sec, b.max_sec, b.top_k, b.use_transcript)).await.map_err(bad)?;
     accepted(json!({"ok": true, "vod": vod, "job": job}))
 }
 
 async fn api_vod_upload(headers: HeaderMap, mp: Multipart) -> ApiResult {
+    // Said before gigabytes are copied, not after.
+    if crate::wall::missing_part(false).await.is_some() {
+        return Err(err(StatusCode::CONFLICT, "This needs the video engine. Install it on your clips page, then try again."));
+    }
     let (f, file) = read_upload(&headers, mp).await?;
     let (tmp, fname) = file.ok_or_else(|| bad("Attach a long-form video file"))?;
     let ch = slugify(f.get("channel_slug").map(String::as_str).unwrap_or("starter"));
-    ensure_channel_vault(&ch, &ch, "General", "vod_clip", &[], "full_action");
+    ensure_channel_vault(&ch, &ch, "General", "vod_clip", &[], "auto");
     let vod = harvester::create_vod(&ch, "", "", f.get("title").map(String::as_str).filter(|t| !t.is_empty()).unwrap_or(&fname)).map_err(bad)?;
     let dest = move_into(tmp, &harvester::vod_dir(&ch), &format!("{}_{fname}", vod.id)).await?;
     let mut v = vod.clone();
@@ -1592,8 +1596,17 @@ async fn api_vod_upload(headers: HeaderMap, mp: Multipart) -> ApiResult {
 }
 
 #[derive(Deserialize)]
+struct Moment {
+    start: f64,
+    end: f64,
+}
+
+#[derive(Deserialize)]
 struct VodRenderReq {
     indices: Vec<usize>,
+    /// The same moments by their times, which stay right when the list is sorted again.
+    #[serde(default)]
+    moments: Vec<Moment>,
     #[serde(default = "def_layout")]
     layout_mode: String,
     #[serde(default)]
@@ -1603,12 +1616,20 @@ struct VodRenderReq {
 async fn api_vod_render(AxPath(id): AxPath<String>, Json(b): Json<VodRenderReq>) -> ApiResult {
     let vod = db::get_vod(&id).ok_or_else(|| not_found("VOD not found"))?;
     let cands = vod.candidates.as_array().cloned().unwrap_or_default();
-    if b.indices.is_empty() {
+    let near = |v: &Value, t: f64| v.as_f64().is_some_and(|x| (x - t).abs() < 0.01);
+    let picked: Vec<&Value> = if b.moments.is_empty() {
+        b.indices.iter().filter_map(|i| cands.iter().find(|c| c["index"].as_u64() == Some(*i as u64))).collect()
+    } else {
+        b.moments.iter().filter_map(|m| cands.iter().find(|c| near(&c["start"], m.start) && near(&c["end"], m.end))).collect()
+    };
+    if b.indices.is_empty() && b.moments.is_empty() {
         return Err(bad("Select at least one candidate window"));
     }
+    if picked.is_empty() {
+        return Err(err(StatusCode::CONFLICT, "The list of moments just changed. Check your ticks and try again."));
+    }
     let mut out = Vec::new();
-    for idx in b.indices.iter().take(20) {
-        let Some(c) = cands.iter().find(|c| c["index"].as_u64() == Some(*idx as u64)) else { continue };
+    for c in picked.into_iter().take(20) {
         let clip_id = learning::new_clip_id(&vod.channel_slug);
         let title = format!(
             "{}{} @{}",
@@ -1624,7 +1645,7 @@ async fn api_vod_render(AxPath(id): AxPath<String>, Json(b): Json<VodRenderReq>)
             "layout_mode": b.layout_mode,
             "source_path": vod.source_path,
             "cuts": [{"start": c["start"], "end": c["end"], "speed": 1.0}],
-            "vod": {"vod_id": vod.id, "candidate": idx, "start": c["start"], "end": c["end"], "reasons": c["reasons"]}
+            "vod": {"vod_id": vod.id, "candidate": c["index"], "start": c["start"], "end": c["end"], "reasons": c["reasons"]}
         });
         let job = jobs::enqueue("import_render", &vod.channel_slug, &clip_id, payload).await.map_err(bad)?;
         out.push(json!({"clip_id": clip_id, "job_id": job.id}));

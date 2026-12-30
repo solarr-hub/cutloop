@@ -312,7 +312,7 @@ async fn api_add(Json(b): Json<AddReq>) -> Response {
     if let Some(m) = missing_part(true).await {
         return fail(StatusCode::CONFLICT, m);
     }
-    vault::ensure_channel_vault(&ch, &ch, "General", "vod_clip", &[], "full_action");
+    vault::ensure_channel_vault(&ch, &ch, "General", "vod_clip", &[], "auto");
     let vod = match harvester::create_vod(&ch, &url, "", "") {
         Ok(v) => v,
         Err(e) => return fail(StatusCode::BAD_REQUEST, e),
@@ -569,7 +569,7 @@ async fn api_make(Json(b): Json<MakeReq>) -> Response {
     }
     let layout = match b.layout.as_str() {
         l if crate::facecam::SHAPES.contains(&l) => l.to_string(),
-        _ => "full_action".to_string(),
+        _ => "auto".to_string(),
     };
     let (s0, e0) = b.from.unwrap_or((b.start, b.end));
     // Making a clip is the strongest yes there is, and a hand-made trim shows exactly what was off.
@@ -641,11 +641,11 @@ struct WatchReq {
 /// Edit the watchlist without touching the other Auto-Clipper settings.
 async fn api_watch(Json(b): Json<WatchReq>) -> Response {
     let ch = pick_channel(&b.channel);
-    vault::ensure_channel_vault(&ch, &ch, "General", "vod_clip", &[], "full_action");
+    vault::ensure_channel_vault(&ch, &ch, "General", "vod_clip", &[], "auto");
     let mut prof = vault::load_channel_profile(&ch);
     if !prof["autopilot"].is_object() {
         // From here, new streams land on the wall. Nothing is rendered or uploaded by itself.
-        prof["autopilot"] = json!({"enabled": true, "auto_download": true, "auto_clip": false, "auto_upload": false, "clip_count": 3, "min_sec": 15, "max_sec": 60, "layout_mode": "full_action", "check_every_hours": 6});
+        prof["autopilot"] = json!({"enabled": true, "auto_download": true, "auto_clip": false, "auto_upload": false, "clip_count": 3, "min_sec": 15, "max_sec": 60, "layout_mode": "auto", "check_every_hours": 6});
     }
     let mut urls: Vec<String> = prof["autopilot"]["watch_urls"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
     if !b.remove.is_empty() {

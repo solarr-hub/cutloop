@@ -50,6 +50,10 @@ async fn a_post_cut_off_by_a_crash_is_never_sent_twice() {
         assert!(p.last_error.contains("may have gone out"), "{platform}: {}", p.last_error);
         assert!(db::has_live_post(&clip.id, acc), "{platform} counts as maybe out there");
     }
+    // Two accounts for one place wait until somebody chooses. Here somebody did.
+    for (_, acc, _) in &posts {
+        db::set_auto_post(acc, true).unwrap();
+    }
     assert!(publisher::auto_schedule_clip(&clip, 2, 1).is_empty(), "Auto-schedule leaves them all alone");
 
     // The same accounts do send a clip that wasn't cut off, so the silence above means something.

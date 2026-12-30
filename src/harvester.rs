@@ -871,7 +871,7 @@ pub async fn ytdlp_info(url: &str) -> Result<Value, String> {
 /// A public list (a search, a channel's uploads) without opening each video. No login, no cookies.
 pub async fn ytdlp_list(what: &str, most: usize) -> Result<Value, String> {
     let what = if what.starts_with("ytsearch") { what.to_string() } else { crate::util::validate_remote_media_url(what)? };
-    let bin = crate::installer::find_tool("yt-dlp").ok_or("This needs the free link downloader (yt-dlp). Install it on the setup page first.")?;
+    let bin = crate::installer::find_tool("yt-dlp").ok_or("This needs the free link downloader (yt-dlp). Install it on your clips page, then try again.")?;
     let run = crate::util::tokio_cmd(bin)
         .args(["-J", "--flat-playlist", "--no-warnings", "--ignore-config", "--extractor-args", "youtubetab:approximate_date", "--playlist-end", &most.to_string(), "--", &what])
         .stdin(Stdio::null())
@@ -1296,6 +1296,9 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
         }
     }
     let twitch = if sig.crowd.is_empty() { names.first().cloned() } else { clips_note["from"].as_str().map(String::from) }.or(vod.signals["twitch"].as_str().map(String::from));
+    // A name changed or forgotten while this was scanning is newer than the one it started with.
+    let now = db::get_vod(&vod.id).map(|v| v.signals["twitch"].clone()).unwrap_or_default();
+    let twitch = if now == vod.signals["twitch"] { json!(twitch) } else { now };
     // Clips found under a name that was put right since came from the wrong streamer.
     let same = old_note["from"].as_str().is_some_and(|f| names.iter().any(|n| n == f));
     if sig.crowd.is_empty() && !before.crowd.is_empty() && (couldnt.is_some() || names.is_empty() || same) {
@@ -1678,8 +1681,8 @@ async fn line_up(ctx: &JobCtx, clip_id: &str) -> (u64, Vec<Value>) {
     let Some(clip) = db::get_clip(clip_id) else { return left_out("The clip is gone.") };
     // Ready for posting by hand, whatever happens next.
     let _ = crate::publisher::job_package(ctx, &json!({"clip_id": clip_id})).await;
-    if let Some(why) = may_swear(&clip) {
-        return left_out(&format!("Swearing couldn't be bleeped, because {why}. Listen to it before you post it."));
+    if let Some(why) = crate::posting::hold_reason(&clip) {
+        return left_out(&why);
     }
     let (on, paused): (Vec<_>, Vec<_>) = db::list_social_accounts(Some(&clip.channel_slug)).into_iter().filter(|a| a.platform != "reminder").partition(|a| a.enabled);
     if on.is_empty() && paused.is_empty() {
@@ -1696,13 +1699,6 @@ async fn line_up(ctx: &JobCtx, clip_id: &str) -> (u64, Vec<Value>) {
         }
         Err(e) => left_out(&e),
     }
-}
-
-/// Bleeping was wanted, and this is why the words couldn't be heard to do it.
-fn may_swear(clip: &db::ClipRecord) -> Option<&'static str> {
-    let c = &clip.vl_report["render"]["captions"];
-    let why = if c["error"].is_string() { "the listener didn't work" } else { "there was no listener when it was made" };
-    (c["bleep_wanted"] == true && (c["skipped"].is_string() || c["error"].is_string())).then_some(why)
 }
 
 #[cfg(test)]

@@ -737,6 +737,10 @@ pub async fn job_import_render(ctx: &JobCtx, payload: &Value) -> Result<Value, S
     let prof = load_channel_profile(&cslug);
     let mut plan = default_plan(&pipeline, &prof, &src, &title, &layout);
     let from_stream = payload["vod"]["vod_id"].as_str().and_then(db::get_vod);
+    if pipeline == "vod_clip" {
+        // A name belongs to the streamer it was typed for, never to everybody's clips.
+        plan["extras"] = json!(crate::extras::Extras::for_new_clip(&prof, from_stream.as_ref()));
+    }
 
     ctx.progress(3.0, "Probing source media...");
     let s2 = src.clone();

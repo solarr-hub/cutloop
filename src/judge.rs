@@ -185,12 +185,12 @@ pub fn save_liked(ch: &str, l: &[Liked]) -> Result<(), String> {
 pub async fn job_like(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
     let (ch, url) = (payload["channel_slug"].as_str().unwrap_or(""), crate::util::validate_remote_media_url(payload["url"].as_str().unwrap_or(""))?);
     if !crate::captions::stt_configured() {
-        return Err("CutLoop needs the listener for this. Install it on the setup page first.".into());
+        return Err("CutLoop needs the listener for this. Install it on your clips page, then try again.".into());
     }
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     crate::installer::ready_for_link(ctx, &url).await;
     ctx.progress(5.0, "Getting the clip...");
-    let bin = crate::installer::find_tool("yt-dlp").ok_or("This needs the free link downloader (yt-dlp). Install it on the setup page first.")?;
+    let bin = crate::installer::find_tool("yt-dlp").ok_or("This needs the free link downloader (yt-dlp). Install it on your clips page, then try again.")?;
     let run = crate::util::tokio_cmd(bin)
         .args(["--no-playlist", "--no-warnings", "--ignore-config", "--no-simulate", "--print", "%(duration)s\t%(title)s", "--match-filter", &format!("duration<={LONGEST}"), "-f", "worst[acodec!=none]/ba/b", "-o"])
         .arg(dir.path().join("clip.%(ext)s"))

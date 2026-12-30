@@ -490,7 +490,7 @@
       });
       renderInstallList(statusById);
       if (failed.length) {
-        $("wizInstallStatus").textContent += ` — ${failed.map((f) => `${f.id}: ${f.error}`).join(" · ")}`;
+        $("wizInstallStatus").textContent += ` — ${failed.map((f) => `${f.name || f.id}: ${f.error}`).join(" · ")}`;
       }
       try {
         hwCache = await api("/api/onboarding/hardware");
@@ -954,7 +954,7 @@
       body: JSON.stringify({ posts_per_day: Number($("asPerDay").value) || 2, jitter_min: 20 }),
     });
     const n = (r.scheduled || []).length;
-    showToast(n ? `Auto-scheduled across ${n} connected account(s)!` : "Nothing new to schedule. Your accounts already have this clip, or none are connected.");
+    showToast(n ? `Auto-scheduled across ${n} connected account(s)!` : r.why || "Nothing new to schedule. Your accounts already have this clip, or none are connected.");
     loadSocialTab();
   });
 

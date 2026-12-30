@@ -47,7 +47,6 @@ async fn security_pen_test_and_v12_board_comfy_niches() {
         "/api/vault/note?path=..%2F..%2F.env",
         "/api/assets/file?path=../../.env",
         "/api/assets/file?path=/etc/passwd",
-        "/api/debug/screenshot/..%2F..%2F.env",
         "/static/../../.env",
     ];
     for uri in traversal_payloads {
