@@ -792,7 +792,7 @@ async fn prepare_captions(plan: &Value, media: &Path, segments: &[Segment], out_
         _ => "swearing isn't bleeped",
     };
     if !captions::stt_configured() {
-        return (None, Vec::new(), Vec::new(), json!({"enabled": wants, "bleep_wanted": bleep, "skipped": format!("The listener wasn't installed when this clip was made, so {missing}.")}));
+        return (None, Vec::new(), Vec::new(), json!({"enabled": wants, "bleep_wanted": bleep, "skipped": format!("There was no listener when this clip was made, so {missing}.")}));
     }
     ctx.step("Transcribing speech (word-level timestamps)...");
     let from = segments.iter().map(|s| s.src_start).fold(f64::MAX, f64::min);
@@ -831,12 +831,12 @@ async fn prepare_captions(plan: &Value, media: &Path, segments: &[Segment], out_
 }
 
 /// Put the opening words on screen, over the captions if there are any.
-fn add_opener(plan: &Value, src: &Path, ass: Option<PathBuf>, out_mp4: &Path) -> Option<PathBuf> {
+fn add_opener(plan: &Value, language: String, ass: Option<PathBuf>, out_mp4: &Path) -> Option<PathBuf> {
     let text = plan["opener"]["text"].as_str().map(str::trim).unwrap_or("");
     if text.is_empty() {
         return ass;
     }
-    let style = CaptionStyle { language: captions::language_of(src).unwrap_or_default(), ..CaptionStyle::from_value(&plan["captions"]) };
+    let style = CaptionStyle { language, ..CaptionStyle::from_value(&plan["captions"]) };
     let base = ass.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| crate::looks::with_own_font(captions::build_ass(&[], &style), &style.font));
     let path = ass.clone().unwrap_or_else(|| out_mp4.with_extension("ass"));
     match std::fs::write(&path, captions::with_opener(&base, text, num(&plan["opener"]["sec"], crate::titles::OPENER_SEC).clamp(0.5, 10.0), &style)) {
@@ -938,7 +938,8 @@ async fn render_vod_clip(plan: &Value, out_mp4: &Path, ctx: &JobCtx) -> Result<R
         // Nobody can swear in a video without sound, so nothing is missing.
         (None, Vec::new(), Vec::new(), json!({"enabled": plan["captions"]["enabled"].as_bool().unwrap_or(false), "bleep_wanted": false, "words": 0}))
     };
-    let ass = add_opener(plan, &src, ass, out_mp4);
+    let language = cap_info["language"].as_str().and_then(captions::language_code).map(String::from).or_else(|| captions::language_of(&src));
+    let ass = add_opener(plan, language.unwrap_or_default(), ass, out_mp4);
     let extras = crate::extras::Extras::of(&plan["extras"]);
     let ass = if extras.name.is_empty() { ass } else { add_name(plan, &extras.name, total, ass, out_mp4) };
     let zooms = if extras.zoom && has_audio { crate::extras::big_moments(&src, &segments).await } else { Vec::new() };

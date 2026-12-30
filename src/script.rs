@@ -56,6 +56,12 @@ impl Edits {
         out
     }
 
+    /// Does this word get a bleep? Somebody saying "don't" about what was heard settles it, however
+    /// the caption spells it.
+    fn bleeped(&self, heard: &str, shown: &str, style: &CaptionStyle) -> bool {
+        style.censor && !self.no_bleep.iter().any(|w| bleep_key(w) == bleep_key(heard)) && (is_profane(heard, style) || is_profane(shown, style))
+    }
+
     /// Swearing as somebody chose it for this clip.
     pub fn allow(&self, style: &mut CaptionStyle) {
         style.profanity_allow.extend(self.no_bleep.iter().map(|w| bleep_key(w)));
@@ -67,7 +73,9 @@ impl Edits {
         let bad: Vec<Word> = heard
             .iter()
             .zip(self.texts(heard))
-            .filter_map(|(w, shown)| [w.text.clone(), shown].into_iter().find(|t| is_profane(t, style)).map(|text| Word { text, ..w.clone() }))
+            .filter(|(w, shown)| self.bleeped(&w.text, shown, style))
+            // The listener can give a word no time at all, and nobody swears faster than this.
+            .map(|(w, shown)| Word { end: w.end.max(w.start + 0.2), text: if is_profane(&w.text, style) { w.text.clone() } else { shown }, ..w.clone() })
             .collect();
         captions::censor_intervals(&captions::audible_on_timeline(&bad, segments), style)
     }
@@ -138,7 +146,8 @@ fn span(plan: &Value) -> Option<(f64, f64)> {
     (b > a).then_some((a, b))
 }
 
-async fn heard(clip: &db::ClipRecord) -> Result<Vec<Word>, String> {
+/// The words of a clip on the stream's clock, and the language they're in.
+async fn heard(clip: &db::ClipRecord) -> Result<(Vec<Word>, String), String> {
     let (a, b) = span(&clip.plan).ok_or("This clip has no words to edit.")?;
     if !Path::new(&clip.source_path).is_file() {
         return Err("The stream's video was deleted, so this clip can't be changed.".into());
@@ -150,28 +159,30 @@ async fn heard(clip: &db::ClipRecord) -> Result<Vec<Word>, String> {
         tracing::warn!(clip = %clip.id, error = %e, "could not listen to a clip");
         "Couldn't hear the words just now. Is the listener running?".to_string()
     })?;
-    // The same rule the captions use, so what's listed is what's on screen.
+    // The same rule the captions use, so what's listed is what's on screen. The pause after a word
+    // still belongs to it, so crossing it out takes both.
     let whole = [Segment { src_start: a, src_end: b, speed: 1.0 }];
-    Ok(captions::map_words_to_timeline(&t.words, &whole).into_iter().map(|w| Word { start: w.start + a, end: w.end + a, text: w.text }).collect())
+    let shown = |w: &Word| !captions::map_words_to_timeline(&captions::without_tails(vec![w.clone()]), &whole).is_empty();
+    let words = t.words.into_iter().filter(shown).map(|w| Word { start: w.start.max(a), end: w.end.min(b), text: w.text }).collect();
+    Ok((words, captions::language_code(&t.language).unwrap_or_default().into()))
 }
 
 async fn api_words(AxPath(id): AxPath<String>) -> Response {
     let Some(clip) = db::get_clip(&id) else { return fail(StatusCode::NOT_FOUND, "That clip is gone.") };
-    let words = match heard(&clip).await {
+    let (words, language) = match heard(&clip).await {
         Ok(w) => w,
         Err(e) => return fail(StatusCode::CONFLICT, e),
     };
     let edits = Edits::of(&clip.plan);
     let mut style = CaptionStyle::from_value(&clip.plan["captions"]);
-    style.language = captions::language_of(Path::new(&clip.source_path)).unwrap_or_default();
+    style.language = language;
     edits.allow(&mut style);
-    let bleeped = |heard: &str, now: &str| style.censor && (is_profane(heard, &style) || is_profane(now, &style));
     let list: Vec<Value> = words
         .iter()
         .zip(edits.texts(&words))
         .map(|(w, now)| {
             let mid = (w.start + w.end) / 2.0;
-            let bleep = bleeped(&w.text, &now);
+            let bleep = edits.bleeped(&w.text, &now, &style);
             json!({"bleep": bleep, "at": w.start, "end": w.end, "heard": w.text, "text": now, "cut": edits.cut.iter().any(|(a, b)| mid >= *a && mid < *b), "um": is_hesitation(&w.text)})
         })
         .collect();
@@ -194,7 +205,7 @@ struct WordsReq {
 
 async fn api_edit(AxPath(id): AxPath<String>, Json(b): Json<WordsReq>) -> Response {
     let Some(clip) = db::get_clip(&id) else { return fail(StatusCode::NOT_FOUND, "That clip is gone.") };
-    let words = match heard(&clip).await {
+    let (words, _) = match heard(&clip).await {
         Ok(w) => w,
         Err(e) => return fail(StatusCode::CONFLICT, e),
     };
@@ -423,6 +434,9 @@ mod tests {
             assert_eq!(bleeps(&fixed(0.5, text)), 1, "{text:?} on screen doesn't take the bleep away");
         }
         assert_eq!(bleeps(&Edits { no_bleep: vec!["Shit!".into()], ..fixed(0.5, "ship") }), 0, "misheard, and somebody said so");
+        assert_eq!(bleeps(&Edits { no_bleep: vec!["shit".into()], ..fixed(0.5, "sh*t") }), 0, "starred on screen, and still said on purpose");
+        let quick = [Word { start: 1.0, end: 1.0, text: "shit".into() }];
+        assert_eq!(Edits::default().bleeps(&quick, &whole, &CaptionStyle::default()).len(), 1, "written down with no length");
         assert_eq!(bleeps(&fixed(2.5, "shit")), 2, "heard as something harmless, put right");
         assert_eq!(bleeps(&Edits { spell: [("shit".to_string(), "heck".to_string())].into(), ..Default::default() }), 1);
         assert_eq!(Edits::of(&json!({"words": {"fix": [], "cut": [], "spell": {}}})), Edits::default(), "older clips never had the list");

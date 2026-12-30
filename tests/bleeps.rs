@@ -135,6 +135,13 @@ async fn the_language_is_worked_out_once() {
     assert_eq!(captions::transcribe_part(&old, 0.0, 30.0).await.unwrap().text, "we won");
     assert!(asked(&ear).is_empty());
 
+    // A Spanish stream from those days: asking for the language to be worked out listens again, once.
+    std::fs::write(ear.join("heard.auto.json"), answer("es", "hola")).unwrap();
+    captions::set_language(&old, None).unwrap();
+    assert!(captions::transcribe(&old).await.unwrap().text.starts_with("hola0"));
+    assert!(captions::transcribe(&old).await.unwrap().text.starts_with("hola0"));
+    assert_eq!(asked(&ear), ["auto", "auto", "es"]);
+
     // Half a letter in the answer costs that letter, not the whole listen.
     let mut raw = br#"{"result": {"language": "ja"}, "transcription": [{"offsets": {"from": 0, "to": 900}, "text": " ok"#.to_vec();
     raw.extend([0xE3, 0x81]);
@@ -262,7 +269,10 @@ async fn the_word_editor_can_clear_a_bleep_and_titles_use_the_fixes() {
     ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=320x180:r=15:d=12", "-f", "lavfi", "-i", "sine=f=200:d=12", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", video.to_str().unwrap()]);
     let said = "How did jinxy ever win that round? I never lost a shit in my whole life here.";
     let words: Vec<(f64, f64, &str)> = said.split(' ').enumerate().map(|(i, w)| (i as f64 * 0.6, i as f64 * 0.6 + 0.5, w)).collect();
-    let src = heard(&home, &video, "stream.mp4", "en", &words);
+    // The last word is written down as lasting long past the end of the clip.
+    let mut kept = words.clone();
+    kept.last_mut().unwrap().1 = 40.0;
+    let src = heard(&home, &video, "stream.mp4", "english", &kept);
     let vod = harvester::create_vod(CH, "", src.to_str().unwrap(), "Ranked").unwrap();
     let dir = harvester::vod_dir(CH);
     std::fs::create_dir_all(&dir).unwrap();
@@ -289,6 +299,8 @@ async fn the_word_editor_can_clear_a_bleep_and_titles_use_the_fixes() {
     let now = open().await;
     let bleeped = |v: &Value| v["words"].as_array().unwrap().iter().filter(|w| w["bleep"] == true).map(|w| w["heard"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!((bleeped(&now), &now["no_bleep"]), (vec!["shit".to_string()], &json!([])));
+    let last = now["words"].as_array().unwrap().last().unwrap();
+    assert_eq!((&last["heard"], &last["end"]), (&json!("here."), &json!(12.0)), "every word on screen is listed");
     let texts: Vec<Value> = now["words"].as_array().unwrap().iter().map(|w| w["text"].clone()).collect();
     // Only words from this clip, however they're written.
     let (_, saved) = save(json!({"words": texts, "crossed": [], "no_bleep": ["Shit!", "fuck", ""]})).await;
@@ -343,6 +355,39 @@ async fn a_gap_in_the_sound_moves_nothing() {
         assert!(bleep_at(&out, a, b) > -30.0 && level(&out, 200, a, b) < bleep_at(&out, a, b) - 20.0, "{name}: {} {} {r}", bleep_at(&out, a, b), level(&out, 200, a, b));
         assert!(level(&out, 200, 5.0, 11.9 - moved) < -60.0 && level(&out, 200, 12.6 - moved, 14.8) < -60.0, "{name}: it's heard nowhere else");
     }
+}
+
+/// A server that answers in English to the first question, which is music, and in Spanish after that.
+/// It writes down which language it was asked for.
+async fn hears_music_first(asked: std::sync::Arc<Mutex<Vec<String>>>) -> u16 {
+    let hear = async move |body: axum::body::Bytes| {
+        let form = String::from_utf8_lossy(&body).to_string();
+        let lang = form.split("name=\"language\"\r\n\r\n").nth(1).map_or("none", |l| l.split("\r\n").next().unwrap()).to_string();
+        let mut asked = asked.lock().unwrap();
+        asked.push(lang);
+        let (language, word) = if asked.len() == 1 { ("english", "la") } else { ("spanish", "hola") };
+        let words: Vec<Value> = (0..14).map(|i| json!({"word": word, "start": 10 + i, "end": 10.5 + i as f64})).collect();
+        axum::Json(json!({"text": word, "language": language, "words": words}))
+    };
+    let app = axum::Router::new().route("/v1/audio/transcriptions", axum::routing::post(hear)).layer(axum::extract::DefaultBodyLimit::disable());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, app).await });
+    port
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_song_at_the_start_does_not_decide_the_language() {
+    let Some((home, _turn)) = start() else { return };
+    let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let port = hears_music_first(asked.clone()).await;
+    set(&[("STT_PROVIDER", "openai"), ("STT_BASE_URL", &format!("http://127.0.0.1:{port}/v1"))]);
+    let long = home.join("intro.wav");
+    quiet(&long, 2400);
+    let t = captions::transcribe(&long).await.unwrap();
+    assert_eq!(*asked.lock().unwrap(), ["none", "none", "none", "es"]);
+    assert_eq!((t.language.as_str(), captions::language_of(&long).as_deref()), ("es", Some("es")));
 }
 
 /// Draw captions on black and return, for one moment, the columns with a pixel that `is` right.

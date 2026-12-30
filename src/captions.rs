@@ -254,9 +254,12 @@ static PROFANITY_STANDARD: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 static PROFANITY_STRICT_EXTRA: LazyLock<Vec<Regex>> =
     LazyLock::new(|| [r"^damn(it|ed)?$", r"^hell$", r"^crap(py|s)?$", r"^piss(ed|ing)?$", r"^bloody$"].iter().map(|p| Regex::new(p).unwrap()).collect());
 
-/// Slurs an English speaker's clip can be taken down for. English only: the third one is ordinary French.
+/// These mean the same wherever they're said.
+static SLURS_ANYWHERE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(n+i+g{2,}(a+h?|a+s+|a+z+|e+r+s*|u+h*)|faggots?)$").unwrap());
+
+/// Slurs an English speaker's clip can be taken down for. English only: the second one is ordinary French.
 static SLURS_EN: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    [r"^n+i+g{2,}(a+h?|a+s+|a+z+|e+r+s*|u+h*)$", r"^fag(s|gy|got|gots|gotry)?$", r"^(lib|fuck)?retard(s|ed)?$", r"^trann(y|ies)$", r"^kikes?$", r"^spics?$", r"^wetbacks?$", r"^(rag|towel)heads?$", r"^pakis?$", r"^gooks?$"]
+    [r"^fag(s|gy|got|gots|gotry)?$", r"^(lib|fuck)?retard(s|ed)?$", r"^trann(y|ies)$", r"^kikes?$", r"^spics?$", r"^wetbacks?$", r"^(rag|towel)heads?$", r"^pakis?$", r"^gooks?$"]
         .iter()
         .map(|p| Regex::new(p).unwrap())
         .collect()
@@ -277,14 +280,14 @@ const SWEARS: &[(&str, &[&str])] = &[
 
 /// Slurs of other languages. One list for everybody can't work: "negro" is simply Spanish for black.
 const SLURS: &[(&str, &[&str])] = &[
-    ("es", &["maricón", "maricon", "maricones", "sudaca", "sudacas", "nigga", "niggas", "nigger"]),
-    ("pt", &["viado", "viados", "traveco", "travecos", "nigga", "niggas", "nigger"]),
-    ("fr", &["pédé", "pédés", "bougnoule", "bougnoules", "négro", "négros", "youpin", "youpins", "nigga", "niggas", "nigger"]),
-    ("de", &["neger", "schwuchtel", "schwuchteln", "kanake", "kanaken", "nigga", "niggas", "nigger"]),
-    ("it", &["frocio", "froci", "negro", "negri", "nigga", "niggas", "nigger"]),
-    ("nl", &["neger", "negers", "flikker", "flikkers", "nigga", "niggas", "nigger"]),
-    ("pl", &["pedał", "pedały", "czarnuch", "czarnuchy", "nigga", "niggas", "nigger"]),
-    ("tr", &["ibne", "ibneler", "nigga", "niggas", "nigger"]),
+    ("es", &["maricón", "maricon", "maricones", "sudaca", "sudacas"]),
+    ("pt", &["viado", "viados", "traveco", "travecos"]),
+    ("fr", &["pédé", "pédés", "bougnoule", "bougnoules", "négro", "négros", "youpin", "youpins"]),
+    ("de", &["neger", "schwuchtel", "schwuchteln", "kanake", "kanaken"]),
+    ("it", &["frocio", "froci", "negro", "negri"]),
+    ("nl", &["neger", "negers", "flikker", "flikkers"]),
+    ("pl", &["pedał", "pedały", "czarnuch", "czarnuchy"]),
+    ("tr", &["ibne", "ibneler"]),
     ("ru", &["пидор", "пидоры", "пидорас", "пидорасы", "хач", "хачи", "нигер", "нигеры"]),
 ];
 
@@ -295,15 +298,15 @@ pub fn normalize_token(word: &str) -> String {
     word.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase()
 }
 
-/// Everything in a word that could be swearing by itself: "big-ass" is "bigass", "big" and "ass".
+/// The short end of "who're" and "he'll". Glued on, those would read as "whore" and "hell".
+static SHORT_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)['\u{2019}](s|re|ll|ve|d|m)\b").unwrap());
+
+/// Everything in a word that could be swearing by itself: "big-ass" is "bigass", "big" and "ass",
+/// and "l'enculé" is also "enculé".
 fn parts(word: &str) -> Vec<String> {
-    let mut out = vec![normalize_token(word)];
-    for p in word.split(|c: char| !(c.is_alphanumeric() || matches!(c, '\'' | '\u{2019}'))) {
-        out.push(normalize_token(p));
-        if let Some(whose) = p.strip_suffix("'s").or_else(|| p.strip_suffix("\u{2019}s")) {
-            out.push(normalize_token(whose));
-        }
-    }
+    let word = SHORT_END.replace_all(word, "");
+    let mut out = vec![normalize_token(&word)];
+    out.extend(word.split(|c: char| !c.is_alphanumeric()).map(normalize_token));
     out.retain(|t| !t.is_empty());
     out
 }
@@ -313,7 +316,7 @@ fn listed(lists: &[(&str, &[&str])], lang: &str, tok: &str) -> bool {
 }
 
 fn slur_token(tok: &str, lang: &str) -> bool {
-    if matches!(lang, "" | "en") { SLURS_EN.iter().any(|r| r.is_match(tok)) } else { listed(SLURS, lang, tok) }
+    SLURS_ANYWHERE.is_match(tok) || if matches!(lang, "" | "en") { SLURS_EN.iter().any(|r| r.is_match(tok)) } else { listed(SLURS, lang, tok) }
 }
 
 /// A word that must never be a title or a post, whatever the bleep settings say. `lang` is a code, empty for English.
@@ -433,7 +436,8 @@ pub fn audible_on_timeline(words: &[Word], segments: &[Segment]) -> Vec<Word> {
 /// A word before a pause is written down as lasting until the next one starts. Nobody says "shit" for
 /// two seconds, so on screen it ends about when it was said. Bleeps keep the full length, to be safe.
 pub fn without_tails(words: Vec<Word>) -> Vec<Word> {
-    words.into_iter().map(|w| Word { end: w.end.min(w.start + 0.35 + 0.09 * w.text.chars().count() as f64), ..w }).collect()
+    // The listener can also give a word no time at all. It was still said.
+    words.into_iter().map(|w| Word { end: w.end.max(w.start + 0.1).min(w.start + 0.35 + 0.09 * w.text.chars().count() as f64), ..w }).collect()
 }
 
 fn on_timeline(words: &[Word], segments: &[Segment], least: f64) -> Vec<Word> {
@@ -853,7 +857,7 @@ pub fn parse_openai_transcription(v: &Value) -> Transcript {
             }
         }
     let heard = words.len();
-    let words = without_sound_notes(words);
+    let words = without_sound_notes(words, v["language"].as_str().unwrap_or(""));
     let text = if words.len() == heard { v["text"].as_str().unwrap_or("").trim().to_string() } else { join_words(words.iter().map(|w| w.text.as_str())) };
     Transcript {
         text,
@@ -864,10 +868,10 @@ pub fn parse_openai_transcription(v: &Value) -> Transcript {
 }
 
 /// Take out what a listener writes about sounds: `[MUSIC PLAYING]`, `(crowd cheering)`, `*laughs*`, `♪`.
-fn without_sound_notes(words: Vec<Word>) -> Vec<Word> {
+fn without_sound_notes(words: Vec<Word>, language: &str) -> Vec<Word> {
     // Longer than this and it was somebody talking.
     const LONGEST: usize = 6;
-    let sayable = CaptionStyle::default();
+    let sayable = CaptionStyle { language: language_code(language).unwrap_or_default().into(), ..CaptionStyle::default() };
     let mut out = Vec::with_capacity(words.len());
     let mut i = 0;
     while i < words.len() {
@@ -932,7 +936,7 @@ pub fn parse_whisper_cpp_json(v: &Value) -> Transcript {
             words.push(Word { start: s, end: e, text: txt });
         }
     }
-    let words = without_sound_notes(words);
+    let words = without_sound_notes(words, v["result"]["language"].as_str().unwrap_or(""));
     let text = join_words(words.iter().map(|w| w.text.as_str()));
     Transcript {
         text,
@@ -984,18 +988,28 @@ pub fn language_of(media: &Path) -> Option<String> {
 
 /// Say what's spoken in this file, or `None` to have it worked out again. The next listen uses it;
 /// what was heard in another language stays, so switching back is instant.
+/// `None` is written down too: words heard as English before CutLoop could tell would win otherwise.
 pub fn set_language(media: &Path, language: Option<&str>) -> Result<(), String> {
     let path = language_path(media);
     match language.map(str::trim).filter(|l| !l.is_empty()) {
-        None => match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("Couldn't forget the language: {e}")),
-            _ => Ok(()),
-        },
+        None => std::fs::write(&path, json!({"language": ""}).to_string()).map_err(|e| format!("Couldn't forget the language: {e}")),
         Some(l) => {
             let code = language_code(l).ok_or("CutLoop doesn't know that language.")?;
             std::fs::write(&path, json!({"language": code}).to_string()).map_err(|e| format!("Couldn't save the language: {e}"))
         }
     }
+}
+
+/// The language to listen in. When somebody asked for it to be worked out again, that happens here,
+/// before anything heard earlier is used.
+async fn language_now(media: &Path, near: Option<(f64, f64)>) -> Option<String> {
+    let known = language_of(media);
+    let path = language_path(media);
+    if known.is_some() || !path.exists() {
+        return known;
+    }
+    let _ = std::fs::remove_file(&path);
+    work_out_language(media, near).await
 }
 
 /// Where words are kept. English keeps the plain name, so everything heard before there was a choice still counts.
@@ -1100,20 +1114,19 @@ async fn transcribe_whisper_cpp(wav: &Path, language: Option<&str>) -> Result<Tr
 /// Up to 1.8.0, saving the settings page also saved this address, server or not.
 const OLD_STT_URL: &str = "http://127.0.0.1:8080/v1";
 
+/// Has somebody set up a server? The old address only counts if something answers there.
+fn has_server(url: &str) -> bool {
+    !url.is_empty() && (url.trim_end_matches('/') != OLD_STT_URL || std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], 8080)), Duration::from_millis(200)).is_ok())
+}
+
 /// Is there something to listen with: the installed listener, or a server somebody set up?
 pub fn stt_configured() -> bool {
     let s = load_settings();
-    let server = !s.stt_base_url.is_empty();
-    // The old address only counts if something answers there.
-    let answers = || {
-        s.stt_base_url.trim_end_matches('/') != OLD_STT_URL
-            || std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], 8080)), Duration::from_millis(200)).is_ok()
-    };
     match s.stt_provider.as_str() {
         "none" | "off" | "disabled" => false,
         "whisper_cpp" => crate::installer::whisper_ready(),
-        "openai" => server,
-        _ => crate::installer::whisper_ready() || (server && answers()),
+        "openai" => !s.stt_base_url.is_empty(),
+        _ => crate::installer::whisper_ready() || has_server(&s.stt_base_url),
     }
 }
 
@@ -1136,7 +1149,7 @@ const SAMPLE_WORDS: usize = 12;
 /// A server works it out by itself, and so does the listener for something short.
 async fn work_out_language(media: &Path, near: Option<(f64, f64)>) -> Option<String> {
     let s = load_settings();
-    let own = s.stt_provider == "whisper_cpp" || (s.stt_provider != "openai" && s.stt_base_url.is_empty());
+    let own = s.stt_provider == "whisper_cpp" || (s.stt_provider != "openai" && !has_server(&s.stt_base_url));
     if !own || s.whisper_cpp_model.ends_with(".en.bin") {
         return None;
     }
@@ -1193,7 +1206,7 @@ pub async fn transcribe(media: &Path) -> Result<Transcript, String> {
 
 /// Like [`transcribe`], telling `heard` what share is done (0..1) after every piece.
 pub async fn transcribe_with(media: &Path, heard: impl Fn(f64)) -> Result<Transcript, String> {
-    let mut lang = language_of(media);
+    let mut lang = language_now(media, None).await;
     if let Some(t) = heard_before(media, lang.as_deref(), None).await {
         return Ok(t);
     }
@@ -1210,6 +1223,7 @@ pub async fn transcribe_with(media: &Path, heard: impl Fn(f64)) -> Result<Transc
         let pieces = (dur / PIECE_SEC).round().max(1.0) as usize;
         let mut all = Transcript::default();
         let mut parts = Vec::new();
+        let mut before = None;
         for i in 0..pieces {
             crate::calm::wait().await;
             let (from, to) = (i as f64 * PIECE_SEC, if i + 1 == pieces { dur } else { (i + 1) as f64 * PIECE_SEC });
@@ -1223,7 +1237,14 @@ pub async fn transcribe_with(media: &Path, heard: impl Fn(f64)) -> Result<Transc
                     t
                 }
             };
-            lang = learn_language(media, lang, &t);
+            // Two pieces have to agree: a stream often starts with music, which is no language to go by.
+            if t.words.len() >= SAMPLE_WORDS {
+                let now = language_code(&t.language);
+                if now.is_some() && now == before {
+                    lang = learn_language(media, lang, &t);
+                }
+                before = now;
+            }
             parts.push(cache_path(media, lang.as_deref(), Some((from, to))));
             if all.language.is_empty() && !t.words.is_empty() {
                 all.language = t.language;
@@ -1265,7 +1286,7 @@ pub async fn transcribe_part(media: &Path, start: f64, end: f64) -> Result<Trans
     };
  
     let (from, to) = ((start - 2.0).max(0.0).floor(), (end + 2.0).ceil());
-    let mut lang = language_of(media);
+    let mut lang = language_now(media, Some((from, to))).await;
     for part in [None, Some((from, to))] {
         if let Some(t) = heard_before(media, lang.as_deref(), part).await {
             return Ok(within(t));
@@ -1363,7 +1384,10 @@ mod tests {
             assert!(!is_profane(ok, &st), "{ok} should be allowed");
         }
         let strict = CaptionStyle { censor_level: "strict".into(), ..CaptionStyle::default() };
-        assert!(is_profane("damn", &strict));
+        assert!(is_profane("damn", &strict) && is_profane("hell", &strict));
+        for ok in ["Who're", "who\u{2019}re", "he'll", "He\u{2019}ll,"] {
+            assert!(!is_profane(ok, &strict), "{ok} is two ordinary words");
+        }
         let custom = CaptionStyle { profanity_extra: vec!["frick".into()], profanity_allow: vec!["ass".into()], ..CaptionStyle::default() };
         assert!(is_profane("Frick!", &custom));
         assert!(!is_profane("ass", &custom));
@@ -1375,7 +1399,7 @@ mod tests {
     #[test]
     fn slurs_and_disguised_swearing_are_caught() {
         let st = CaptionStyle::default();
-        for bad in ["nigga", "Niggers!", "faggot", "retarded", "f*cking", "f**k", "sh*t", "f***ing", "f***", "****", "big-ass", "bitch-ass", "fuck-up", "holy-shit", "asses", "dumbasses", "fuckboy", "clusterfuck", "bitch's"] {
+        for bad in ["nigga", "Niggers!", "faggot", "retarded", "f*cking", "f**k", "sh*t", "f***ing", "f***", "****", "big-ass", "bitch-ass", "fuck-up", "holy-shit", "asses", "dumbasses", "fuckboy", "clusterfuck", "bitch's", "shit'll", "fuckin\u{2019}"] {
             assert!(is_profane(bad, &st), "{bad} should be censored");
         }
         for ok in ["Scunthorpe", "class", "snigger", "raccoon", "Niger", "Nigeria", "assassin", "5*3", "*laughs*", "*sighs", "well-known", "what's", "*", "..."] {
@@ -1392,7 +1416,7 @@ mod tests {
         assert!(is_profane("retard", &of("en")) && is_profane("retard", &of("")) && !is_profane("retard", &of("fr")));
         assert!(is_profane("negro", &of("it")) && !is_profane("negro", &of("es")) && !is_profane("negro", &of("pt")));
         assert!(is_profane("dick", &of("en")) && !is_profane("dick", &of("de")) && !is_profane("hell", &of("de")));
-        for (l, bad) in [("es", "¡Mierda!"), ("es", "maricón"), ("fr", "putain,"), ("fr", "pédé"), ("pt", "caralho"), ("de", "Scheiße"), ("ru", "блядь"), ("es", "fucking"), ("fr", "nigga")] {
+        for (l, bad) in [("es", "¡Mierda!"), ("es", "maricón"), ("fr", "putain,"), ("fr", "pédé"), ("pt", "caralho"), ("de", "Scheiße"), ("ru", "блядь"), ("es", "fucking"), ("fr", "nigga"), ("ja", "nigga"), ("sv", "faggot"), ("fr", "l'enculé"), ("fr", "d\u{2019}enculés")] {
             assert!(is_profane(bad, &of(l)), "{bad} in {l}");
         }
         assert!(is_slur("PÉDÉ", "fr") && !is_slur("merde", "fr") && !is_slur("fuck", "en"));
@@ -1407,13 +1431,15 @@ mod tests {
     fn sound_notes_are_not_speech() {
         let left = |t: &str| {
             let words = t.split(' ').enumerate().map(|(i, x)| w(i as f64, i as f64 + 0.5, x)).collect();
-            join_words(without_sound_notes(words).iter().map(|w| w.text.as_str()))
+            join_words(without_sound_notes(words, "en").iter().map(|w| w.text.as_str()))
         };
         assert_eq!(left("he [MUSIC PLAYING] won (crowd cheering) *laughs* ♪ now"), "he won now");
         assert_eq!(left("(unclosed remark about the whole long round we lost)"), "(unclosed remark about the whole long round we lost)");
         assert_eq!(left("(so that was"), "(so that was");
         // Anything that has to be bleeped stays.
         assert_eq!(left("oh **** that f*** (holy shit) [fuck] f***ing 5*3"), "oh **** that f*** (holy shit) [fuck] f***ing 5*3");
+        let es = parse_openai_transcription(&json!({"language": "spanish", "words": [{"word": "(mierda)", "start": 0.0, "end": 0.3}, {"word": "(risas)", "start": 0.3, "end": 0.7}]}));
+        assert_eq!(es.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["(mierda)"]);
         let oa = parse_openai_transcription(&json!({"text": "(gunshots firing) go", "words": [{"word": "(gunshots", "start": 0.0, "end": 0.3}, {"word": "firing)", "start": 0.3, "end": 0.7}, {"word": "go", "start": 1.0, "end": 1.2}]}));
         assert_eq!((oa.text.as_str(), oa.words.len()), ("go", 1));
     }
@@ -1462,6 +1488,8 @@ mod tests {
         let bad = censor_intervals(&audible_on_timeline(&words, &cut), &CaptionStyle::default());
         assert_eq!(bad.len(), 1);
         assert!(bad[0].0 <= 0.8 && bad[0].1 >= 1.28, "{bad:?}");
+        // Written down with no length at all, it's still on screen.
+        assert_eq!(map_words_to_timeline(&without_tails(vec![w(0.5, 0.5, "gg")]), &cut).len(), 1);
     }
 
     #[test]
