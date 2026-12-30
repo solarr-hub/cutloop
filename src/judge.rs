@@ -18,8 +18,9 @@ pub const MOST: usize = 24;
 const ENOUGH_WORDS: usize = 8;
 /// Fewer marks than this can't put anything in order.
 const ENOUGH_MARKS: usize = 3;
-/// How long the reading may hold up a finished scan, not counting time spent waiting for a game. On streams it had never seen the AI didn't pick
-/// better than the measurements, so it isn't worth a longer wait.
+/// How long the reading may hold up a finished scan, not counting time spent waiting for a game. On
+/// streams it had never seen the AI didn't pick better than the measurements, so it isn't worth a
+/// longer wait.
 const PATIENCE: Duration = Duration::from_secs(180);
 const TOO_SLOW: &str = "it took too long";
 /// The longest clip that can be pointed at, in seconds.

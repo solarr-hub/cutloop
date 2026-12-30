@@ -605,10 +605,9 @@ pub fn build_candidates_with(s: &Signals, words: &[Word], opts: WindowOpts, tast
     let scores = score_timeline(s);
     // A learned length wins over the default range: "too long" must be able to go below it.
     let (min_len, max_len) = match taste.target_len {
-        Some(t) if taste.length_votes >= SURE_LENGTH => ((t * 0.8).max(5.0), t * 1.2),
-        // One or two taps were about those cards, so the rest keeps a bit more room. Not much more: a
-        // card that was too long has to come out shorter, or it counts as rated and is gone.
-        Some(t) => ((t * 0.75).max(5.0), t * 1.25),
+        // No wider after a single tap: one "too short" sets this to 1.25 times that card, so with more
+        // room below, the same card could come back as short as it was.
+        Some(t) => ((t * 0.8).max(5.0), t * 1.2),
         // Leave room for snapping to pauses, so clips still land inside the asked-for range.
         None if opts.max_len - opts.min_len > 20.0 => (opts.min_len + 2.5, opts.max_len - 9.0),
         None => (opts.min_len, opts.max_len),
@@ -905,11 +904,13 @@ struct Unfinished {
     dir: PathBuf,
     own: String,
     done: bool,
+    /// Trying again can go on from these, so closing CutLoop leaves them.
+    resumes: bool,
 }
 
 impl Unfinished {
-    fn new(dir: &Path, own: String) -> Self {
-        Unfinished { dir: dir.to_path_buf(), own, done: false }
+    fn new(dir: &Path, own: String, resumes: bool) -> Self {
+        Unfinished { dir: dir.to_path_buf(), own, done: false, resumes }
     }
 
     /// True when nothing is left except `keep` and the saved scan.
@@ -922,6 +923,9 @@ impl Unfinished {
 
 impl Drop for Unfinished {
     fn drop(&mut self) {
+        if self.resumes && *crate::jobs::shutdown_signal().borrow() {
+            return;
+        }
         // Windows holds on to a file for a moment after the program that wrote it is gone.
         for _ in 0..20 {
             if self.done || self.clear(None) {
@@ -932,11 +936,11 @@ impl Drop for Unfinished {
     }
 }
 
-/// Download a stream. What a failed one leaves behind stays, so trying again goes on from there.
-/// Stopping it takes everything away.
+/// Download a stream. What's left behind when it fails, or when CutLoop is closed, stays, so trying
+/// again goes on from there. Stopping it takes everything away.
 async fn ytdlp_download_vod(ctx: &JobCtx, url: &str, dest: &Path) -> Result<(), String> {
     let own = format!("{}.", dest.file_stem().unwrap_or_default().to_string_lossy());
-    let mut parts = Unfinished::new(dest.parent().unwrap_or(dest), own);
+    let mut parts = Unfinished::new(dest.parent().unwrap_or(dest), own, true);
     let hear = |p: f64| ctx.progress(5.0 + 40.0 * p / 100.0, &format!("Downloading the stream, {p:.0}%"));
     let mut got = ytdlp_fetch(url, formats(true), dest, hear).await;
     if got.is_err() {
@@ -1119,7 +1123,7 @@ async fn give_it_a_length(ctx: &JobCtx, vod: &mut VodRecord) -> Result<Media, St
         return Err(format!("This recording was cut short, and fixing it needs {:.0} GB of free space.", (need + 1.0).ceil()));
     }
     ctx.progress(45.0, "This recording was cut short. Fixing it...");
-    let mut parts = Unfinished::new(&dir, format!("{}.part.", vod.id));
+    let mut parts = Unfinished::new(&dir, format!("{}.part.", vod.id), false);
     // Not every kind of sound and picture fits in an mp4.
     for ext in ["mp4", "mkv"] {
         let part = dir.join(format!("{}.part.{ext}", vod.id));
@@ -1219,7 +1223,7 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
     if !media.picture {
         return Err(if media.sound { ONLY_SOUND } else { NOT_A_VIDEO }.into());
     }
-    let mut note = vod.signals["note"].as_str().filter(|n| *n == CUT_SHORT).unwrap_or("").to_string();
+    let mut note = vod.signals["note"].as_str().filter(|n| n.starts_with(CUT_SHORT)).map_or("", |_| CUT_SHORT).to_string();
     if media.dur <= 0.0 {
         media = give_it_a_length(ctx, &mut vod).await?;
         src = PathBuf::from(&vod.source_path);
@@ -1661,8 +1665,8 @@ async fn line_up(ctx: &JobCtx, clip_id: &str) -> (u64, Vec<Value>) {
     let Some(clip) = db::get_clip(clip_id) else { return left_out("The clip is gone.") };
     // Ready for posting by hand, whatever happens next.
     let _ = crate::publisher::job_package(ctx, &json!({"clip_id": clip_id})).await;
-    if may_swear(&clip) {
-        return left_out("Swearing couldn't be bleeped, because the listener didn't work. Listen to it before you post it.");
+    if let Some(why) = may_swear(&clip) {
+        return left_out(&format!("Swearing couldn't be bleeped, because {why}. Listen to it before you post it."));
     }
     let (on, paused): (Vec<_>, Vec<_>) = db::list_social_accounts(Some(&clip.channel_slug)).into_iter().filter(|a| a.platform != "reminder").partition(|a| a.enabled);
     if on.is_empty() && paused.is_empty() {
@@ -1681,10 +1685,11 @@ async fn line_up(ctx: &JobCtx, clip_id: &str) -> (u64, Vec<Value>) {
     }
 }
 
-/// Bleeping was wanted, and the words couldn't be heard to do it.
-fn may_swear(clip: &db::ClipRecord) -> bool {
+/// Bleeping was wanted, and this is why the words couldn't be heard to do it.
+fn may_swear(clip: &db::ClipRecord) -> Option<&'static str> {
     let c = &clip.vl_report["render"]["captions"];
-    c["bleep_wanted"] == true && (c["skipped"].is_string() || c["error"].is_string())
+    let why = if c["error"].is_string() { "the listener didn't work" } else { "there was no listener when it was made" };
+    (c["bleep_wanted"] == true && (c["skipped"].is_string() || c["error"].is_string())).then_some(why)
 }
 
 #[cfg(test)]
@@ -1721,6 +1726,36 @@ mod tests {
         let odd = WindowOpts { min_len: 120.0, max_len: 90.0, top_k: 10 };
         assert!(replays(&s, odd).iter().all(|r| r.best.1 - r.best.0 == 120.0));
         assert!(!build_candidates(&s, &[], odd).0.is_empty());
+    }
+
+    /// A trim complaint keeps the moment, so its next cut has to be the one that was asked for.
+    #[test]
+    fn one_too_short_never_brings_back_a_shorter_cut() {
+        let mut seed: u64 = 9;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let opts = WindowOpts { min_len: 30.0, max_len: 75.0, top_k: 8 };
+        let mut asked = 0;
+        for _ in 0..12 {
+            let mut loud: Vec<f64> = (0..3000).map(|_| -34.0 + 4.0 * rnd()).collect();
+            for _ in 0..25 {
+                let (at, long, up) = ((rnd() * 2900.0) as usize, 2 + (rnd() * 40.0) as usize, 6.0 + 16.0 * rnd());
+                loud.iter_mut().skip(at).take(long).for_each(|l| *l += up * (0.5 + 0.5 * rnd()));
+            }
+            let mut s = Signals::new(3000.0);
+            s.add_rms(&loud.iter().enumerate().map(|(i, l)| (i as f64, *l)).collect::<Vec<_>>());
+            for old in build_candidates(&s, &[], opts).0.iter().take(4) {
+                let tap = crate::taste::Judgement { vod_id: "V".into(), start: old.start, end: old.end, reasons: vec!["too_short".into()], features: old.features.clone(), ..Default::default() };
+                let (new, _) = build_candidates_with(&s, &[], opts, &crate::taste::fit(&[tap], &[]), &[]);
+                for n in new.iter().filter(|n| crate::taste::same_moment((old.start, old.end), (n.start, n.end))) {
+                    assert!(n.duration > old.duration - 0.5, "{} came back as {}", old.duration, n.duration);
+                    asked += 1;
+                }
+            }
+        }
+        assert!(asked > 30, "{asked}");
     }
 
     #[test]

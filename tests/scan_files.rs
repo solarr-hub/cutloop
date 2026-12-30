@@ -142,6 +142,9 @@ async fn files_that_are_no_video_say_so() {
     ffmpeg(&["-i", &at("whole.mp4"), "-an", "-c", "copy", &at("silent.mp4")]);
     let r = scan(&harvester::create_vod("odd-files", "", &at("silent.mp4"), "").unwrap()).await.unwrap();
     assert!(r["summary"].as_str().unwrap().contains("no sound"), "{}", r["summary"]);
+    let cut = json!({"channel_slug": "odd-files", "source_path": at("silent.mp4"), "cuts": [{"start": 1.0, "end": 4.0}], "vod": {"vod_id": r["vod"]["id"]}});
+    let clip = cutloop::learning::job_import_render(&JobCtx::detached(), &cut).await.unwrap();
+    assert!(Path::new(clip["clip"]["export_path"].as_str().unwrap()).is_file(), "and it can still be made into a clip");
 }
 
 #[tokio::test]
@@ -176,6 +179,17 @@ async fn a_recording_that_broke_off_is_fixed_in_a_copy() {
     assert!(!own.exists());
     harvester::delete_vod(&vod.id).unwrap();
     assert!(left_in(ch).iter().all(|f| !f.contains(&vod.id)), "{:?}", left_in(ch));
+
+    // Without sound too, both are said, and a second scan of the fixed copy still says both.
+    let silent = home.join("silent.mkv");
+    let out = std::process::Command::new("ffmpeg").args(["-loglevel", "error", "-i", mp4.to_str().unwrap(), "-an", "-c", "copy", "-f", "matroska", "pipe:1"]).output().unwrap().stdout;
+    std::fs::write(&silent, &out[..out.len() * 7 / 10]).unwrap();
+    let vod = harvester::create_vod(ch, "", silent.to_str().unwrap(), "Quiet").unwrap();
+    for _ in 0..2 {
+        scan(&vod).await.unwrap();
+        let note = db::get_vod(&vod.id).unwrap().signals["note"].to_string();
+        assert!(note.contains("cut short") && note.contains("no sound"), "{note}");
+    }
 }
 
 /// Nothing is downloaded: the real yt-dlp picks from lists written here, when it's installed.
@@ -252,6 +266,23 @@ async fn stopping_a_download_leaves_nothing_behind() {
     let mut left = left_in(ch);
     left.sort();
     assert_eq!(left, [format!("{}.mp4", vod.id), format!("{}.scan.json", vod.id)]);
+
+    // Closing CutLoop isn't stopping: what's there of a long download stays, for trying again.
+    std::fs::write(STAGE.join("stuck"), "").unwrap();
+    let _ = std::fs::remove_file(STAGE.join("alive"));
+    let vod = harvester::create_vod(ch, "https://example.com/v/3", "", "").unwrap();
+    let v = vod.clone();
+    let work = tokio::spawn(async move { scan(&v).await });
+    for _ in 0..600 {
+        if alive() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    jobs::request_shutdown();
+    work.abort();
+    assert!(work.await.unwrap_err().is_cancelled());
+    assert_eq!(left_in(ch).iter().filter(|f| f.starts_with(&vod.id) && f.ends_with(".part")).count(), 2, "{:?}", left_in(ch));
 }
 
 /// The clips of one Twitch name: `(file on the stage, title)`, all from about now.
