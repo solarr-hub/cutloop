@@ -51,6 +51,17 @@ jobs:
           export CUTLOOP_HOME="$RUNNER_TEMP/home"
           "dist/${{ matrix.asset }}" version
           "dist/${{ matrix.asset }}" notes loops
+      # .cargo/config.toml builds Microsoft's C++ runtime in, because a new Windows doesn't have it. This
+      # machine does, so starting here proves nothing.
+      - name: Does it need anything that isn't part of Windows?
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -Last 1
+          $needs = @(& $dumpbin /nologo /dependents "dist/${{ matrix.asset }}")
+          $needs
+          if (-not ($needs -match 'KERNEL32')) { throw "dumpbin couldn't read the program." }
+          if ($needs -match 'VCRUNTIME|MSVCP') { throw 'It needs the Visual C++ runtime. Is RUSTFLAGS set? That overrides .cargo/config.toml.' }
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
