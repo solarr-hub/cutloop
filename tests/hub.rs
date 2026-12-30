@@ -106,25 +106,29 @@ fn the_page_follows_every_install() {
     let from = js.find("  async function install(").unwrap();
     let install = &js[from..from + js[from..].find("\n  }\n").unwrap() + 4];
     let test = r#"
-const esc = String, setTimeout = (f) => queueMicrotask(f);
-async function run(reply, jobs) {
+const esc = String, linked = String, gone = "gone", setTimeout = (f) => queueMicrotask(f);
+async function run(reply, jobs, running) {
   const seen = [], left = structuredClone(jobs), box = {};
   const api = async (path) => {
     if (path === "/api/setup/install") return reply;
     const id = path.split("/").pop(); seen.push(id);
+    if (left[id][0] === gone) { left[id].shift(); throw new Error(gone); }
     return { job: left[id].length > 1 ? left[id].shift() : left[id][0] };
   };
   INSTALL
-  let ok = null; await install(["yt_dlp", "whisper"], box, (x) => { ok = x; });
-  return JSON.stringify([ok, seen, /didn't install/.test(box.innerHTML)]);
+  let ok = null; await install(["yt_dlp", "whisper"], box, (x) => { ok = x; }, running);
+  return JSON.stringify([ok, seen, /didn't install/.test(box.innerHTML) && /Listener/.test(box.innerHTML)]);
 }
-const busy = { status: "running", progress_pct: 5 }, done = { status: "done", result: {} }, part = { status: "done", result: { failed: [{ id: "whisper", error: "no room" }] } };
+const busy = { status: "running", progress_pct: 5 }, done = { status: "done", result: {} }, part = { status: "done", result: { failed: [{ id: "whisper", name: "Listener", error: "no room" }] } };
 const say = async (...a) => console.log(await run(...a));
 (async () => {
   await say({ job: { id: "a" } }, { a: [busy, done] });
   await say({ job: { id: "b" }, jobs: ["a", "b"] }, { a: [done], b: [busy, done] });
   await say({ job: { id: "b" }, jobs: ["a", "b"] }, { a: [done], b: [part] });
   await say({ job: { id: "b" }, jobs: ["a", "b"] }, { a: [done], b: [{ status: "failed", error: "x" }] });
+  // CutLoop was away for a moment, and an install that was running before the page was opened.
+  await say({ job: { id: "a" } }, { a: [busy, gone, busy, done] });
+  await say(null, { a: [busy, done] }, ["a"]);
 })();
 "#;
     let Ok(out) = std::process::Command::new("node").args(["-e", &test.replace("INSTALL", install)]).output() else {
@@ -132,7 +136,7 @@ const say = async (...a) => console.log(await run(...a));
         return;
     };
     let said = String::from_utf8_lossy(&out.stdout);
-    let want = [r#"[true,["a","a"],false]"#, r#"[true,["a","b","b"],false]"#, r#"[false,["a","b"],true]"#, r#"[false,["a","b"],false]"#];
+    let want = [r#"[true,["a","a"],false]"#, r#"[true,["a","b","b"],false]"#, r#"[false,["a","b"],true]"#, r#"[false,["a","b"],false]"#, r#"[true,["a","a","a","a"],false]"#, r#"[true,["a","a"],false]"#];
     assert_eq!(said.lines().collect::<Vec<_>>(), want, "{}", String::from_utf8_lossy(&out.stderr));
 }
 
@@ -155,12 +159,29 @@ async fn the_whole_trip() {
     // ---- setup
     let (_, s) = ask(&app, "GET", "/api/start", json!({})).await;
     assert!(s["niches"].as_array().unwrap().len() >= 20 && s["languages"].as_array().unwrap().len() > 5);
-    // Somebody with their own AI isn't offered another one that would replace it.
+    // Somebody with their own AI can add this one, but it isn't ticked for them.
     let provider = |p: &str| cutloop::config::save_env_updates(&std::collections::HashMap::from([("EDITOR_PROVIDER".to_string(), p.to_string())])).unwrap();
     provider("anthropic");
     let (_, s) = ask(&app, "GET", "/api/start", json!({})).await;
-    assert!(s["tools"].as_array().unwrap().iter().all(|t| t["need"] != "ai"), "{}", s["tools"]);
+    assert!(s["ai"]["on"] == false && s["ai"]["why"].as_str().unwrap().contains("stays in charge"), "{}", s["ai"]);
     provider("ollama");
+
+    // Somebody who already has a channel gets one with a name, and nothing made up around it. The
+    // set-up page asks for the same list as before, and makes no channel.
+    let names = async || { let (_, w) = ask(&app, "GET", "/api/wall", json!({})).await; (w["first_time"].clone(), w["channels"].clone()) };
+    assert_eq!(names().await, (json!(true), json!([])));
+    assert_eq!(send(&app, get("/start?setup=1")).await.status(), StatusCode::OK);
+    ask(&app, "GET", "/api/start", json!({})).await;
+    assert_eq!(names().await, (json!(true), json!([])));
+    let (st, p) = ask(&app, "POST", "/api/start", json!({"have": true, "name": " "})).await;
+    assert_eq!((st, &p["plan"]["name"], &p["plan"]["niche"]), (StatusCode::OK, &json!("My clips"), &json!("Stream clips")), "{p}");
+    assert_eq!(names().await, (json!(false), json!([{"slug": "my-clips", "name": "My clips"}])));
+    assert!(!cutloop::vault::channel_dir("my-clips").join("Your plan.md").exists());
+    let prof = cutloop::vault::load_channel_profile("my-clips");
+    assert_eq!((&prof["pipeline"], prof["plan"].is_null()), (&json!("vod_clip"), true), "{prof}");
+    // What's still missing is offered afterwards too.
+    let (_, s) = ask(&app, "GET", "/api/start", json!({})).await;
+    assert!(s["done"] == true && s["tools"].is_array() && s["ai"]["why"].is_string());
     let (st, p) = ask(&app, "POST", "/api/start", json!({"niche": "Cars", "platforms": [], "language": "en", "time": "little", "name": "Loud Garage"})).await;
     assert_eq!(st, StatusCode::OK, "{p}");
     let slug = p["plan"]["slug"].as_str().unwrap().to_string();

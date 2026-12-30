@@ -11,12 +11,14 @@
 
   let toastT;
   function toast(m, ms = 6000) { $("toast").textContent = m; $("toast").hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { $("toast").hidden = true; }, ms); }
+  const gone = "CutLoop isn't answering. Is it still running?";
   async function api(path, body, method) {
     let r;
-    try { r = await fetch(path, { method: method || (body ? "POST" : "GET"), credentials: "same-origin", headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined }); } catch { throw new Error("CutLoop isn't answering. Is it still running?"); }
+    try { r = await fetch(path, { method: method || (body ? "POST" : "GET"), credentials: "same-origin", headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined }); } catch { throw new Error(gone); }
     if (r.status === 401) { lock(); throw new Error("Locked"); }
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(d.error || `Something went wrong (${r.status})`);
+    // An address on the internet answers with its own error page when the PC behind it doesn't.
+    if (!r.ok) throw new Error(d.error || (r.status >= 500 ? gone : "That didn't work. Try again."));
     return d;
   }
   const oops = (e) => { if (e.message !== "Locked") toast(e.message, 9000); };
@@ -25,42 +27,103 @@
     const was = b.innerHTML; b.disabled = true; b.innerHTML = `<span class="spin">${esc(words)}</span>`;
     try { return await fn(); } catch (e) { oops(e); } finally { if (b.isConnected) { b.disabled = false; b.innerHTML = was; } }
   }
-  function lock() { $("app").hidden = true; $("lock").hidden = false; $("lockPass").focus(); }
+  /** A yes or no question. The Mac window answers no to confirm() without showing it. */
+  function ask(text, yes) {
+    const d = document.createElement("dialog"); d.className = "ask";
+    d.innerHTML = `<p>${esc(text)}</p><form method="dialog" class="foot"><button class="btn" value="" autofocus>Cancel</button><button class="btn go" value="yes">${esc(yes)}</button></form>`;
+    document.body.append(d); d.showModal();
+    return new Promise((done) => { d.onclose = () => { d.remove(); done(d.returnValue === "yes"); }; });
+  }
+  /** Escaped words, with their web addresses made into links. */
+  const linked = (s) => esc(s).replace(/https:\/\/[^\s,)]*[^\s,.)]/g, (u) => `<a href="${u}" target="_blank" rel="noopener">${u.replace("https://", "")}</a>`);
+  function lock() { $("app").hidden = $("down").hidden = true; $("lock").hidden = false; $("lockPass").focus(); }
   $("lock").addEventListener("submit", async (e) => {
     e.preventDefault();
     const r = await fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: $("lockPass").value }) }).catch(() => null);
-    if (r?.ok) { $("lockPass").value = ""; $("lockErr").textContent = ""; begin(); } else $("lockErr").textContent = (r && (await r.json().catch(() => ({}))).error) || "Wrong password.";
+    const d = r && r.status < 500 ? await r.json().catch(() => ({})) : { error: gone };
+    if (r?.ok) { $("lockPass").value = $("lockErr").textContent = ""; begin(); } else $("lockErr").textContent = d.error || "Wrong password.";
   });
 
   /** Install parts and show how far along it is. An install that was already running can cover some of
-   *  them, so there can be more than one job, and it's only ready when all of them are. */
-  async function install(components, box, done) {
+   *  them, so there can be more than one job, and it's only ready when all of them are.
+   *  `running` follows installs that were started before this page was opened. */
+  async function install(components, box, done, running) {
     try {
-      const d = await api("/api/setup/install", { components });
+      const d = running ? { jobs: running } : await api("/api/setup/install", { components });
       const left = [...new Set([...(d.jobs || []), d.job].map((j) => j?.id || j).filter((id) => typeof id === "string"))], bad = [];
       if (!left.length) return done(true);
       for (let nth = 1, all = left.length; left.length;) {
-        const { job: j } = await api(`/api/jobs/${left[0]}`).then((x) => (x.job ? x : { job: x }));
-        box.innerHTML = `<p>${all > 1 ? `${nth} of ${all}. ` : ""}${esc(j.progress_text || "Starting…")}</p><div class="meter"><i style="width:${Math.max(3, Math.min(100, j.progress_pct || 0))}%"></i></div>`;
+        let j;
+        try { ({ job: j } = await api(`/api/jobs/${left[0]}`)); } catch (e) {
+          // It may only be starting again, and the install is remembered.
+          if (e.message !== gone) throw e;
+          box.innerHTML = `<p>CutLoop isn't answering. This page keeps checking.</p>`;
+          await new Promise((r) => setTimeout(r, 3000)); continue;
+        }
+        const pct = Math.max(3, Math.min(100, j.progress_pct || 0));
+        box.innerHTML = `<p>${all > 1 ? `${nth} of ${all}. ` : ""}${esc(j.progress_text || "Starting…")}</p><div class="meter" role="progressbar" aria-label="Installing" aria-valuenow="${Math.round(pct)}"><i style="width:${pct}%"></i></div>`;
         if (j.status === "done") { bad.push(...(j.result?.failed || [])); left.shift(); nth++; continue; }
-        if (["failed", "canceled", "cancelled", "interrupted"].includes(j.status)) throw new Error(j.error || "The install stopped. Try again.");
+        if (j.status === "interrupted") throw new Error("CutLoop was closed before this finished. Press the button to carry on with the rest.");
+        if (["failed", "canceled", "cancelled"].includes(j.status)) throw new Error(j.error || "The install stopped. Try again.");
         await new Promise((r) => setTimeout(r, 1200));
       }
-      if (bad.length) box.innerHTML = `<p class="err">These didn't install: ${esc(bad.map((x) => `${x.id} (${x.error})`).join(", "))}</p>`;
+      if (bad.length) box.innerHTML = `<div class="err" role="alert"><p>${bad.length > 1 ? "These" : "This"} didn't install:</p>${bad.map((x) => `<p><b>${esc(x.name || x.id)}.</b> ${linked(x.error)}</p>`).join("")}</div>`;
       done(!bad.length);
-    } catch (e) { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; done(false); }
+    } catch (e) { if (e.message !== "Locked") box.innerHTML = `<p class="err" role="alert">${linked(e.message)}</p>`; done(false); }
   }
 
   // ------------------------------------------------------------------ setup
   const wand = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"><path d="M4 20L15 9M18 3v5M15.5 5.5h5M20 12v3M18.5 13.5h3"/></svg>`;
+  /** What this computer still needs. `said` is what the last try came to. */
+  function kit(S, said = "") {
+    const box = $("kit"), by = (need) => S.tools.filter((t) => t.need === need), must = by("must"), ai = by("ai"), extra = by("extra");
+    const mb = (l) => l.reduce((n, t) => n + (t.mb || 0), 0);
+    const part = (l, title, why, on, need) => (l.length ? `<label class="check1"><input type="checkbox" value="${esc(l.map((t) => t.id).join(","))}" data-mb="${mb(l)}"${on ? " checked" : ""}${need ? " disabled" : ""}><span><b>${esc(title)}</b>, ${size(mb(l))}<small>${esc(why)}</small></span></label>` : "");
+    const pc = [S.pc.os, `${S.pc.ram_gb} GB of memory`, S.pc.gpu, `${S.pc.free_gb} GB free`].filter(Boolean).join(", ");
+    const needed = must.length + ai.length;
+    box.innerHTML = `<p class="fine">${esc(pc)}. ${esc(S.pc.can)}</p>
+      ${S.needs_brew ? `<p>First, get <a href="https://brew.sh" target="_blank" rel="noopener">Homebrew</a>. CutLoop uses it on a Mac to install the video engine and the listener. Then come back here and press Download.</p>` : ""}
+      ${needed ? "" : "<p><b>Everything CutLoop needs is here.</b> Paste a stream link on the Clips page.</p>"}
+      ${S.tools.length ? `<div id="tools">${part(must, "What CutLoop needs", `${must.map((t) => t.name.split(",")[0]).join(", ")}.`, true, true)}${part(ai, "AI on this computer", S.ai.why, S.ai.on)}${part(extra, "Obsidian", "A free app for reading CutLoop's notes. You can read them here too.", false)}</div>` : ""}
+      <div id="prog" aria-live="polite">${said}</div>
+      <div class="foot">${S.tools.length ? `<button class="btn${needed ? " go" : ""}" id="get" type="button"></button>` : ""}<a class="btn${needed ? "" : " go"}" id="toclips" href="/">Go to my clips</a></div>`;
+    const get = $("get"); if (!get) return;
+    const sum = () => { const t = [...$("tools").querySelectorAll("input:checked")]; get.textContent = t.length ? `Download ${size(t.reduce((n, i) => n + +i.dataset.mb, 0))} and install` : "Nothing picked"; get.disabled = !t.length; };
+    $("tools").onchange = sum; sum();
+    const follow = (parts, running) => {
+      get.hidden = $("tools").hidden = true;
+      install(parts, $("prog"), async (ok) => {
+        if (!$("prog")) return;  // they've moved on
+        // What did make it leaves the list.
+        const now = await api("/api/start").catch(() => null);
+        const said = !ok ? $("prog").innerHTML : now && !now.tools.some((t) => t.need !== "extra") ? "" : `<p><b>Ready.</b> Paste a stream link on the Clips page.</p>`;
+        if (now) kit(now, said); else { $("prog").innerHTML = said; get.hidden = $("tools").hidden = false; }
+        if (ok) for (const b of [$("get"), $("toclips")]) b?.classList.toggle("go", b.id === "toclips");
+      }, running);
+    };
+    get.onclick = () => follow([...$("tools").querySelectorAll("input:checked")].flatMap((i) => i.value.split(",")));
+    // Somebody who closed this page in the middle comes back to how far it is.
+    if (!said) api("/api/jobs?limit=30").then((d) => {
+      const busy = d.jobs.filter((j) => j.kind === "install_deps" && ["queued", "running"].includes(j.status)).map((j) => j.id).reverse();
+      if (busy.length && get.isConnected && !get.hidden) follow([], busy);
+    }).catch(() => {});
+  }
+  /** Only what this computer needs. Nothing is planned and no channel is made. */
+  function computer(S) {
+    page.onclick = page.onsubmit = null;
+    page.innerHTML = `<div class="ask1"><div><h1 tabindex="-1">Get this computer ready</h1><p class="sub">CutLoop works on your own computer, so it needs a few free programs here. You only do this once.</p></div><section class="panel" id="kit"></section></div>`;
+    kit(S);
+  }
+
   async function start() {
     const S = await api("/api/start");
+    if (setupOnly()) return computer(S);
     // Without the downloader nothing can look at YouTube yet, so don't say it will.
     const look = !S.tools.some((t) => t.id === "yt_dlp");
     const a = { niche: "", platforms: [], language: "", time: "", name: "" };
     const mine = (navigator.language || "en").slice(0, 2);
     const guess = S.languages.find((l) => l.id === mine) || S.languages[0];
-    let at = 0, seed = Math.floor(Math.random() * 1000);
+    let seed = Math.floor(Math.random() * 1000);
     const steps = [
       { q: "What do you want to make?", auto: ["Pick for me", look ? "I'll try to look at a few on YouTube and choose one that gives new channels a chance." : "Stream clips. CutLoop finds and cuts them for you, so it's the quickest way to a first video."], skip: () => { a.niche = ""; },
         body: () => `<div class="opts">${S.niches.map((n) => `<button type="button" data-v="${esc(n.title)}" aria-pressed="${a.niche === n.title}"><b>${esc(n.title)}</b><span>${esc(n.blurb)}</span></button>`).join("")}</div><form class="own"><input type="text" maxlength="60" aria-label="Your own idea" placeholder="Something else? Type it here"><button class="btn">Use this</button></form>`,
@@ -78,54 +141,74 @@
         body: () => `<div class="opts small" id="names"><p class="spin">Thinking of names</p></div><button class="quiet left" type="button" data-more>Show me others</button><form class="own"><input type="text" maxlength="50" aria-label="Channel name" placeholder="Or type your own"><button class="btn">Use this</button></form><p class="fine">I can't check if a name is taken. Search it on the apps before you commit.</p>`,
         after: names, pick: (v) => { a.name = v; next(); }, own: (v) => { if (v.trim()) { a.name = v.trim(); next(); } } },
     ];
+    // Somebody with a channel only has to name it.
+    const short = [{ q: "What's your channel called?", auto: ["Call it My clips", "It's only a name for you to see here."], skip: () => { a.name = ""; },
+      body: () => `<form class="own"><input type="text" maxlength="50" aria-label="Channel name" placeholder="Or type its name" value="${esc(a.name)}"><button class="btn">Use this</button></form>`,
+      own: (v) => { if (v.trim()) { a.name = v.trim(); next(); } } }];
+    const paths = { have: short, plan: steps };
+    // Leaving halfway and coming back picks up where they were.
+    const keep = { get() { try { return JSON.parse(sessionStorage.getItem("cl.start")); } catch { return null; } }, set(v) { try { v ? sessionStorage.setItem("cl.start", JSON.stringify(v)) : sessionStorage.removeItem("cl.start"); } catch { /* private window */ } } };
+    let path = "", at = 0;
+    const was = keep.get();
+    if (paths[was?.path]?.[was.at]) { ({ path, at } = was); Object.assign(a, was.a); }
+    const step = () => paths[path]?.[at];
     async function names() {
       const d = await api(`/api/start/names?seed=${seed}&niche=${encodeURIComponent(a.niche)}`).catch(() => ({ names: [] }));
       if ($("names")) $("names").innerHTML = d.names.map((n) => `<button type="button" data-v="${esc(n)}"><b>${esc(n)}</b></button>`).join("");
     }
-    function next() { at++; at < steps.length ? draw() : build(); }
+    function next() { at++; step() ? draw() : build(); }
     function draw() {
-      const s = steps[at];
-      page.innerHTML = `<div class="ask1"><div class="reelbar" role="img" aria-label="Question ${at + 1} of ${steps.length}">${steps.map((_, i) => `<i class="${i <= at ? "on" : ""}"></i>`).join("")}</div>
+      const s = step();
+      keep.set(path && { path, at, a });
+      if (!s) {
+        page.innerHTML = `<div class="ask1"><h1 tabindex="-1">Do you already have a channel?</h1>
+          <div class="opts two"><button type="button" data-path="have"><b>Yes, I want to clip my streams</b><span>Name it, get what CutLoop needs, and paste your first link.</span></button><button type="button" data-path="plan"><b>No, help me start one</b><span>Five quick questions, and you get a plan with ideas for your first videos.</span></button></div>
+          <div class="foot"><span class="fine">Nothing gets posted, and you can change it all later.</span><a class="fine" href="/start?setup=1">Only set up this computer</a></div></div>`;
+        return;
+      }
+      page.innerHTML = `<div class="ask1">${path === "have" ? "" : `<div class="reelbar" role="img" aria-label="Question ${at + 1} of ${steps.length}">${steps.map((_, i) => `<i class="${i <= at ? "on" : ""}"></i>`).join("")}</div>`}
         <h1 tabindex="-1">${esc(s.q)}</h1>
         <button class="auto" type="button" data-auto><b>${esc(s.auto[0])}</b><span>${esc(s.auto[1])}</span>${wand}</button>
         ${s.body()}
-        <div class="foot">${s.many ? `<button class="btn go" type="button" data-next${a.platforms.length ? "" : " disabled"}>Next</button>` : ""}${at ? `<button class="quiet" type="button" data-back>Back</button>` : `<span class="fine">Five quick questions. Nothing gets posted, and you can change it all later.</span>`}</div></div>`;
+        <div class="foot">${s.many ? `<button class="btn go" type="button" data-next${a.platforms.length ? "" : " disabled"}>Next</button>` : ""}<button class="quiet" type="button" data-back>Back</button></div></div>`;
       s.after?.();
     }
     page.onclick = (e) => {
-      const b = e.target.closest("button"); if (!b || at >= steps.length) return;
-      const s = steps[at];
-      if ("auto" in b.dataset) { s.skip(); next(); focusTop(); } else if ("next" in b.dataset) { next(); focusTop(); } else if ("back" in b.dataset) { at--; draw(); focusTop(); } else if ("more" in b.dataset) { seed += 7; names(); } else if (b.dataset.v !== undefined) { const was = at; s.pick(b.dataset.v); if (at !== was) focusTop(); else page.querySelector(`[data-v="${CSS.escape(b.dataset.v)}"]`)?.focus(); }
+      const b = e.target.closest("button"), s = step(); if (!b) return;
+      if (b.dataset.path) { path = b.dataset.path; at = 0; draw(); return focusTop(); }
+      if (!s) return;
+      if ("auto" in b.dataset) { s.skip(); next(); focusTop(); } else if ("next" in b.dataset) { next(); focusTop(); } else if ("back" in b.dataset) { at ? at-- : (path = ""); draw(); focusTop(); } else if ("more" in b.dataset) { seed += 7; names(); } else if (b.dataset.v !== undefined) { const was = at; s.pick(b.dataset.v); if (at !== was) focusTop(); else page.querySelector(`[data-v="${CSS.escape(b.dataset.v)}"]`)?.focus(); }
     };
-    page.onsubmit = (e) => { e.preventDefault(); if (at < steps.length) { steps[at].own?.(e.target.querySelector("input").value); focusTop(); } };
+    page.onsubmit = (e) => { e.preventDefault(); const s = step(), n = at; if (s) { s.own?.(e.target.querySelector("input").value); if (at !== n) focusTop(); } };
     function focusTop() { scrollTo(0, 0); page.querySelector("h1")?.focus({ preventScroll: true }); }
     async function build() {
+      if (path === "have") {
+        page.innerHTML = `<div class="ask1"><h1 class="spin" role="status">Making your channel</h1></div>`;
+        try {
+          const { plan } = await api("/api/start", { have: true, name: a.name, language: a.language || guess.id });
+          keep.set(null); remember(plan);
+          if (!S.tools.some((t) => t.need === "must" || (t.need === "ai" && S.ai.on))) return location.assign("/");
+          history.replaceState(null, "", "/start?setup=1"); title(); computer(S); focusTop();
+        } catch (e) { oops(e); at = 0; draw(); }
+        return;
+      }
       page.innerHTML = `<div class="ask1"><h1 class="spin" role="status">Planning your channel</h1><p class="sub">${a.niche || !look ? "This takes a second." : "I'll try to look at a few kinds of videos on YouTube to see which ones give new channels a chance. Up to 40 seconds."}</p></div>`;
-      try { ready((await api("/api/start", a)).plan); } catch (e) { oops(e); at = steps.length - 1; draw(); }
+      try { const { plan } = await api("/api/start", a); keep.set(null); ready(plan); } catch (e) { oops(e); at = steps.length - 1; draw(); }
     }
+    const remember = (p) => { try { localStorage.setItem("cl.channel", p.slug); } catch { /* private window */ } };
     function ready(p) {
-      const must = S.tools.filter((t) => t.need === "must"), ai = S.tools.filter((t) => t.need === "ai"), extra = S.tools.filter((t) => t.need === "extra");
-      const mb = (l) => l.reduce((n, t) => n + (t.mb || 0), 0);
-      const room = S.pc.free_gb * 1000 > mb(ai) * 1.3 + 5000;
-      const box = (l, id, title, why, on) => (l.length ? `<label class="check1"><input type="checkbox" value="${esc(l.map((t) => t.id).join(","))}" data-mb="${mb(l)}"${on ? " checked" : ""}${id === "must" ? " disabled" : ""}><span><b>${esc(title)}</b>, ${size(mb(l))}<small>${esc(why)}</small></span></label>` : "");
       page.onclick = page.onsubmit = null;
       page.innerHTML = `<h1>${esc(p.name)}</h1><p class="sub">${esc(p.niche)}, ${plural(p.per_week, "video")} a week, in ${esc(p.language_name)}. ${esc(p.why)}</p>
       <div class="plan" style="margin-top:24px">
         <section class="panel"><h2>First videos to make</h2><ol class="ideas" id="ideas"></ol><div class="foot"><button class="btn" id="fresh" type="button">Write me new ones</button><a href="/notes">Read how to make them</a></div></section>
         <div style="display:grid;gap:20px">
-          <section class="panel"><h2>Get this computer ready</h2><p class="fine">${esc(S.pc.os)}, ${S.pc.ram_gb} GB of memory, ${esc(S.pc.gpu || "no graphics card found")}, ${S.pc.free_gb} GB free. ${esc(S.pc.can)}</p>
-          ${S.needs_brew ? `<p>First, get <a href="https://brew.sh" target="_blank" rel="noopener">Homebrew</a>. CutLoop uses it on a Mac to install the video engine and the listener. Then come back here and press Download.</p>` : ""}${S.tools.length ? `<div id="tools">${box(must, "must", "What CutLoop needs", must.map((t) => t.name).join(", "), true)}${box(ai, "ai", "AI on this computer", "Free and private. Writes titles and answers your questions.", !S.pc.small && room)}${box(extra, "extra", "Obsidian", "A free app for reading CutLoop's notes. You can read them here too.", false)}</div><button class="btn go" id="get" type="button"></button><div id="prog" aria-live="polite"></div>` : `<p>Everything's already installed.</p>`}
-          <a class="btn${S.tools.length ? "" : " go"}" href="/">Go to my clips</a></section>
+          <section class="panel"><h2>Get this computer ready</h2><div id="kit"></div></section>
           <section class="panel"><h2>For your channel page</h2><dl class="facts"><div><dt>About text</dt><dd>${esc(p.bio)}</dd></div><div><dt>Picture idea</dt><dd>${esc(p.picture)}</dd></div><div><dt>Posting days</dt><dd>${esc(p.days.join(", "))}</dd></div><div><dt>Posting on</dt><dd>${esc(p.platform_names.join(", "))}</dd></div></dl><p class="fine">All of this is saved in Notes, under ${esc(p.name)}. You make the accounts yourself, on each app.</p></section>
         </div></div>`;
       const ideas = (l) => { $("ideas").innerHTML = l.map((i) => `<li>${esc(i)}</li>`).join(""); };
       ideas(p.ideas); scrollTo(0, 0);
-      try { localStorage.setItem("cl.channel", p.slug); } catch { /* private window */ }
+      remember(p); kit(S);
       $("fresh").onclick = () => busy($("fresh"), "Writing", async () => ideas((await api("/api/start/ideas", { slug: p.slug })).plan.ideas));
-      const get = $("get"); if (!get) return;
-      const sum = () => { const t = [...$("tools").querySelectorAll("input:checked")]; get.textContent = t.length ? `Download ${size(t.reduce((n, i) => n + +i.dataset.mb, 0))} and install` : "Nothing picked"; get.disabled = !t.length; };
-      $("tools").onchange = sum; sum();
-      get.onclick = () => { const l = [...$("tools").querySelectorAll("input:checked")].flatMap((i) => i.value.split(",")); get.hidden = true; $("tools").hidden = true; install(l, $("prog"), (ok) => { if (ok) $("prog").innerHTML = "<p><b>Ready.</b> Paste a stream link on the Clips page.</p>"; else get.hidden = $("tools").hidden = false; }); };
     }
     draw();
   }
@@ -136,7 +219,7 @@
     N = await api(`/api/stats${scope ? `?channel=${encodeURIComponent(scope)}` : ""}`);
     const T = N.total, none = !N.channels.length, own = T.channels > 0, most = N.channels.some((c) => c.mine && c.newest_only);
     const add = `<form id="add" class="own"><input id="link" type="text" inputmode="url" autocomplete="off" spellcheck="false" aria-label="Channel link" placeholder="Paste your YouTube or TikTok channel link"><button class="btn go">Add channel</button><label class="check1" style="flex-basis:100%"><input type="checkbox" id="mine" checked><span>This is my channel<small>Untick it for a channel you only want to learn from. It stays out of your totals.</small></span></label></form>`;
-    const talk = `<section class="panel"><h2>Tell it what you think</h2><p class="fine">What worked, what felt off, what to try. It's saved to your notes and used from then on.</p><div class="talk" id="talk">${N.talk.map((t) => `<p class="${t.who === "you" ? "you" : ""}">${esc(t.words)}</p>`).join("")}</div><form id="tell" class="tell"><label class="sr" for="words">Your message</label><textarea id="words" rows="3" maxlength="1000" placeholder="I think the short ones are boring. What should I try next?"></textarea><div class="foot"><button class="btn go">Send</button><span class="fine">${N.writer === "local" ? "Answered on this computer" : `Answered by ${esc({ openrouter: "OpenRouter", claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" }[N.writer])}`}</span></div></form></section>`;
+    const talk = `<section class="panel"><h2>Tell it what you think</h2><p class="fine">What worked, what felt off, what to try. It's saved to your notes and used from then on.</p><div class="talk" id="talk">${N.talk.map((t) => `<p class="${t.who === "you" ? "you" : ""}">${esc(t.words)}</p>`).join("")}</div><form id="tell" class="tell"><label class="sr" for="words">Your message</label><textarea id="words" rows="3" maxlength="1000" placeholder="I think the short ones are boring. What should I try next?"></textarea><div class="foot"><button class="btn go">Send</button><span class="fine">${N.writer === "local" ? "Answered on this computer" : `Answered by ${esc({ openrouter: "OpenRouter", claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" }[N.writer] || "the AI you set up in Studio")}`}</span></div></form></section>`;
     const old = own && T.old ? `<p class="sub" style="margin-bottom:18px">${T.channels > 1 ? "Some of these" : "These"} numbers are from ${ago(T.read)}. Press Read again under a channel to get today's.</p>` : "";
     page.innerHTML = `<div class="numhead"><h1>${none ? "See how you're doing" : own ? "Your numbers" : "Channels you're watching"}</h1>${N.mine.length > 1 ? `<label class="who">Showing <select id="scope"><option value="">Everything</option>${N.mine.map((m) => `<option value="${esc(m.slug)}"${m.slug === scope ? " selected" : ""}>${esc(m.name)}</option>`).join("")}</select></label>` : ""}</div>` + (none
       ? `<p class="sub">Paste a link to your channel. CutLoop reads the public page, so there's no login and no key. It works for any channel, even one you only want to learn from.</p><div style="margin:22px 0 30px;max-width:820px">${add}</div><div style="max-width:620px">${talk}</div>`
@@ -206,7 +289,7 @@
       page.onclick = (e) => {
         const b = e.target.closest("button"); if (!b) return;
         if (b.dataset.read) busy(b, "Reading", async () => { await api(`/api/stats/${b.dataset.read}/read`, {}); await numbers(); });
-        if (b.dataset.drop && confirm("Stop following this channel? The history CutLoop kept for it goes too. The channel itself isn't touched.")) busy(b, "Removing", async () => { await api(`/api/stats/${b.dataset.drop}`, null, "DELETE"); await numbers(); });
+        if (b.dataset.drop) ask("Stop following this channel? The history CutLoop kept for it goes too. The channel itself isn't touched.", "Stop following").then((yes) => yes && busy(b, "Removing", async () => { await api(`/api/stats/${b.dataset.drop}`, null, "DELETE"); await numbers(); }));
       };
       let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { if (N?.channels.length) draw2(); }, 150); });
     },
@@ -316,18 +399,41 @@
 
   // ------------------------------------------------------------------
   const pages = { "/start": ["New channel", start], "/numbers": ["Numbers", numbers, "numbers"], "/notes": ["Notes", notes, "notes"], "/address": ["Web address", address, "address"] };
-  async function begin() {
-    const st = await fetch("/api/auth/status").then((r) => r.json()).catch(() => null);
-    if (!st) { toast("CutLoop isn't answering. Is it still running?", 20000); return; }
-    if (!st.authenticated) return lock();
-    $("lock").hidden = true; $("app").hidden = false;
-    const [title, run, ev] = pages[here] || pages["/start"];
-    document.title = `${title} · CutLoop`;
-    for (const l of document.querySelectorAll(".pages a")) if (l.getAttribute("href") === here) l.setAttribute("aria-current", "page");
-    page.innerHTML = `<p class="spin" role="status">Loading</p>`;
-    if (ev) events[ev]();
-    try { await run(); } catch (e) { oops(e); if (e.message !== "Locked") page.innerHTML = `<h1>That didn't load</h1><p class="sub">${esc(e.message)}</p>`; }
+  const setupOnly = () => here === "/start" && new URLSearchParams(location.search).has("setup");
+  function title() {
+    document.title = `${setupOnly() ? "Set up this computer" : (pages[here] || pages["/start"])[0]} · CutLoop`;
+    for (const l of document.querySelectorAll(".pages a")) if (l.getAttribute("href") === here && !setupOnly()) l.setAttribute("aria-current", "page"); else l.removeAttribute("aria-current");
   }
+  const home = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+  function waiting(head, text) { $("app").hidden = $("lock").hidden = true; $("down").hidden = false; $("downT").textContent = head; $("downS").textContent = text; }
+  let opening = false, tries = 0, againT, wired = false;
+  async function begin() {
+    if (opening) return;
+    opening = true; clearTimeout(againT);
+    const slow = setTimeout(() => waiting("Opening CutLoop", "One moment."), 1500);
+    let trouble = "";
+    try {
+      const st = await fetch("/api/auth/status").then((r) => r.json()).catch(() => null);
+      if (typeof st?.authenticated !== "boolean") trouble = st?.error || gone;
+      else if (!st.authenticated) return lock();
+      else {
+        clearTimeout(slow);
+        $("lock").hidden = $("down").hidden = true; $("app").hidden = false;
+        const [, run, ev] = pages[here] || pages["/start"];
+        title();
+        page.innerHTML = `<p class="spin" role="status">Loading</p>`;
+        if (ev && !wired) { wired = true; events[ev](); }
+        await run();
+      }
+    } catch (e) { if (e.message === "Locked") return; trouble = e.message; } finally { clearTimeout(slow); opening = false; }
+    if (!trouble) { tries = 0; return; }
+    if (trouble !== gone) waiting("That didn't load", trouble);
+    else if (home) waiting("CutLoop isn't running", "Open it on this computer and this page will carry on by itself.");
+    else waiting("Your PC isn't answering", "It may be off or asleep, or CutLoop may be closed. This page keeps checking.");
+    if (trouble === gone) againT = setTimeout(begin, Math.min(15000, 3000 * 1.5 ** tries++));
+  }
+  $("downGo").addEventListener("click", begin);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("down").hidden) begin(); });
   begin();
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 })();
