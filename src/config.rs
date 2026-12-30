@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, RwLock};
 use std::time::SystemTime;
 
@@ -304,8 +306,45 @@ pub fn parse_dotenv(raw: &str) -> HashMap<String, String> {
     map
 }
 
+/// One reader or writer of `.env` at a time. It holds what the file said when it could last be read.
+static ENV_FILE: Mutex<Option<(PathBuf, HashMap<String, String>)>> = Mutex::new(None);
+
+/// The text of `.env`. Only a missing file counts as empty (Docker makes a folder when there is none).
+/// Taking a file that can't be read for an empty one would drop the password and every key.
+fn read_env_text(path: &Path) -> Result<String, String> {
+    match fs::read_to_string(path) {
+        Ok(t) => Ok(t.trim_start_matches('\u{feff}').to_string()),
+        Err(e) if e.kind() == ErrorKind::NotFound || path.is_dir() => Ok(String::new()),
+        Err(e) if e.kind() == ErrorKind::InvalidData => {
+            Err(format!("CutLoop can't read its settings file, because it isn't saved as UTF-8 text. Open {} in a text editor and save it again as UTF-8.", path.display()))
+        }
+        Err(e) => Err(format!("CutLoop can't read its settings file. Close any program that has {} open, then try again. ({e})", path.display())),
+    }
+}
+
+/// What `.env` says, or what it said last if it can't be read right now. An error if it never could.
+fn env_map(path: &Path, last: &mut Option<(PathBuf, HashMap<String, String>)>) -> Result<(HashMap<String, String>, bool), String> {
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    match read_env_text(path) {
+        Ok(text) => {
+            let map = parse_dotenv(&text);
+            *last = Some((path.to_path_buf(), map.clone()));
+            TOLD.store(false, Ordering::Relaxed);
+            Ok((map, true))
+        }
+        Err(e) => {
+            // Settings are read on every request, so say it once.
+            if !TOLD.swap(true, Ordering::Relaxed) {
+                tracing::error!("{e}");
+            }
+            last.as_ref().filter(|(p, _)| p == path).map(|(_, map)| (map.clone(), false)).ok_or(e)
+        }
+    }
+}
+
 pub fn read_dotenv_map(path: &Path) -> HashMap<String, String> {
-    fs::read_to_string(path).map(|raw| parse_dotenv(&raw)).unwrap_or_default()
+    let mut last = ENV_FILE.lock().unwrap_or_else(|p| p.into_inner());
+    env_map(path, &mut last).map(|(map, _)| map).unwrap_or_default()
 }
 
 /// Rewrite `.env` in place: keep comments & ordering, update existing keys, append new keys sorted.
@@ -344,16 +383,72 @@ fn sanitize_env_value(v: &str) -> String {
 }
 
 pub fn save_env_updates(updates: &HashMap<String, String>) -> Result<(), String> {
+    // A name with a line break or a "=" in it could write a different setting.
+    if let Some(k) = updates.keys().find(|k| k.is_empty() || !k.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')) {
+        return Err(format!("There's no setting called {k:?}, so nothing was saved."));
+    }
     let path = env_path();
-    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let mut last = ENV_FILE.lock().unwrap_or_else(|p| p.into_inner());
+    let existing = read_env_text(&path).map_err(|e| format!("Nothing was saved. {e}"))?;
     let content = merge_env_updates(&existing, updates);
-    fs::write(&path, content).map_err(|e| format!("Failed writing .env: {e}"))?;
+    write_env(&path, &existing, &content).map_err(|e| format!("CutLoop couldn't save its settings to {}: {e}", path.display()))?;
+    *last = Some((path, parse_dotenv(&content)));
     invalidate_settings_cache();
     Ok(())
 }
 
+/// Write a new copy beside `.env` and swap it in, so a crash or a full disk leaves the old one whole.
+fn write_env(path: &Path, before: &str, after: &str) -> std::io::Result<()> {
+    // Through a link, change the file it points to and leave the link alone.
+    let path = &fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let swap = || -> std::io::Result<()> {
+        // Made readable by its owner only.
+        let mut new = tempfile::Builder::new().prefix(".env.").tempfile_in(path.parent().unwrap_or(Path::new(".")))?;
+        new.write_all(after.as_bytes())?;
+        #[cfg(unix)]
+        if let Ok(old) = fs::metadata(path) {
+            use std::os::unix::fs::{MetadataExt, fchown};
+            let mine = new.as_file().metadata()?;
+            if (old.uid(), old.gid()) != (mine.uid(), mine.gid()) {
+                fchown(new.as_file(), Some(old.uid()), Some(old.gid()))?;
+            }
+            new.as_file().set_permissions(old.permissions())?;
+        }
+        new.as_file().sync_all()?;
+        new.persist(path).map_err(|e| e.error)?;
+        Ok(())
+    };
+    match swap() {
+        Err(e) if e.kind() != ErrorKind::StorageFull => {
+            // Docker shares `.env` as a single file, which can be changed but not swapped.
+            tracing::debug!(error = %e, "couldn't swap .env, so writing over it");
+            overwrite(path, after).inspect_err(|_| {
+                let _ = overwrite(path, before);
+            })
+        }
+        done => done,
+    }
+}
+
+/// Never empties the file first, so there's no moment when the settings are gone.
+fn overwrite(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(path)?;
+    f.write_all(text.as_bytes())?;
+    f.set_len(text.len() as u64)?;
+    f.sync_all()
+}
+
 type CacheKey = (PathBuf, Option<SystemTime>, u64);
 static SETTINGS_CACHE: LazyLock<Mutex<Option<(CacheKey, Settings)>>> = LazyLock::new(|| Mutex::new(None));
+
+fn cache_key(path: &Path) -> CacheKey {
+    let meta = fs::metadata(path).ok();
+    (path.to_path_buf(), meta.as_ref().and_then(|m| m.modified().ok()), meta.as_ref().map(|m| m.len()).unwrap_or(0))
+}
 
 pub fn invalidate_settings_cache() {
     if let Ok(mut g) = SETTINGS_CACHE.lock() {
@@ -363,23 +458,27 @@ pub fn invalidate_settings_cache() {
 
 /// Settings are re-read only when `.env` changes (mtime/len), so per-request auth checks stay cheap.
 pub fn load_settings() -> Settings {
+    try_load_settings().unwrap_or_else(|_| settings_from_map(&HashMap::new()))
+}
+
+/// The same, but an error when `.env` is there and nobody knows what it says.
+pub fn try_load_settings() -> Result<Settings, String> {
     let path = env_path();
-    let meta = fs::metadata(&path).ok();
-    let key: CacheKey = (
-        path.clone(),
-        meta.as_ref().and_then(|m| m.modified().ok()),
-        meta.as_ref().map(|m| m.len()).unwrap_or(0),
-    );
+    let key = cache_key(&path);
     if let Ok(g) = SETTINGS_CACHE.lock()
         && let Some((k, s)) = g.as_ref()
             && *k == key {
-                return s.clone();
+                return Ok(s.clone());
             }
-    let s = settings_from_map(&read_dotenv_map(&path));
-    if let Ok(mut g) = SETTINGS_CACHE.lock() {
+    let mut last = ENV_FILE.lock().unwrap_or_else(|p| p.into_inner());
+    // Looked at again, now that nobody is halfway through writing it.
+    let key = cache_key(&path);
+    let (map, fresh) = env_map(&path, &mut last)?;
+    let s = settings_from_map(&map);
+    if fresh && let Ok(mut g) = SETTINGS_CACHE.lock() {
         *g = Some((key, s.clone()));
     }
-    s
+    Ok(s)
 }
 
 pub fn settings_from_map(env_map: &HashMap<String, String>) -> Settings {
@@ -449,7 +548,7 @@ pub fn settings_from_map(env_map: &HashMap<String, String>) -> Settings {
         max_concurrent_workers: get("MAX_CONCURRENT_WORKERS", "1").parse::<usize>().unwrap_or(1).clamp(1, 256),
         worker_node_id: get("WORKER_NODE_ID", ""),
         video_encoder: get("VIDEO_ENCODER", "auto"),
-        max_upload_mb: get("MAX_UPLOAD_MB", "8192").parse::<u64>().unwrap_or(8192).max(16),
+        max_upload_mb: get("MAX_UPLOAD_MB", "65536").parse::<u64>().unwrap_or(65_536).max(16),
         update_check_enabled: get_bool("UPDATE_CHECK_ENABLED", true),
         auto_update: get_bool("AUTO_UPDATE", false),
         update_check_interval_min: get("UPDATE_CHECK_INTERVAL_MIN", "360").parse().unwrap_or(360),
@@ -553,7 +652,7 @@ mod tests {
         assert_eq!(s.max_concurrent_workers, 1, "workers clamp to >= 1");
         assert!(!s.teacher_enabled);
         assert_eq!(s.youtube_privacy, "private");
-        assert!(s.max_upload_mb >= 16);
+        assert_eq!(s.max_upload_mb, 65_536, "a long recording fits");
     }
 
     #[test]
