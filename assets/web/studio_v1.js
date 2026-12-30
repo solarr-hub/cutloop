@@ -2121,6 +2121,18 @@
     $(id)?.addEventListener("change", syncAutopilotStepCards);
   }
 
+  /** Shows a saved value even when the list doesn't offer it, so saving again can't change it. */
+  function pickSaved(sel, value, label) {
+    if (!sel || !value) return;
+    sel.querySelector("[data-saved]")?.remove();
+    if (![...sel.options].some((o) => o.value === value)) {
+      const o = new Option(label, value);
+      o.dataset.saved = "1";
+      sel.add(o);
+    }
+    sel.value = value;
+  }
+
   async function loadAutopilot() {
     const ch = $("apChannel")?.value || "";
     try {
@@ -2134,9 +2146,10 @@
       if ($("apAutoClip")) $("apAutoClip").checked = c.auto_clip !== false;
       if ($("apAutoUpload")) $("apAutoUpload").checked = !!c.auto_upload;
       if ($("apEnabled")) $("apEnabled").checked = !!c.enabled;
-      if ($("apClipCount") && c.clip_count) $("apClipCount").value = String(c.clip_count);
-      if ($("apLayout") && c.layout_mode) $("apLayout").value = c.layout_mode;
-      if ($("apCheckHours") && c.check_every_hours) $("apCheckHours").value = String(c.check_every_hours);
+      if (c.clip_count) pickSaved($("apClipCount"), String(c.clip_count), `Top ${c.clip_count} best moments`);
+      if (c.layout_mode) pickSaved($("apLayout"), c.layout_mode, `Keep what I have (${c.layout_mode})`);
+      if (c.check_every_hours) pickSaved($("apCheckHours"), String(c.check_every_hours), `${c.check_every_hours} hours`);
+      if (c.min_sec && c.max_sec) pickSaved($("apLengthPreset"), `${c.min_sec},${c.max_sec}`, `Keep what I have (${c.min_sec}–${c.max_sec} sec)`);
       if ($("apWatchUrls")) $("apWatchUrls").value = (c.watch_urls || []).join("\n");
       const accs = d.connected_accounts || [];
       if ($("apUploadStatus")) {
