@@ -1,7 +1,7 @@
 /* Everything behind "Change something", plus search, game mode and disk space. Uses window.cutloop from wall.js. */
 (() => {
   "use strict";
-  const { $, api, toast, esc, guard, load, time, plural, open, make, state } = window.cutloop;
+  const { $, api, reach, toast, esc, guard, load, time, plural, open, make, state } = window.cutloop;
   const calm = matchMedia("(prefers-reduced-motion: reduce)");
   const id = (x) => encodeURIComponent(x);
   const size = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(b / 1e6))} MB`);
@@ -96,7 +96,7 @@
   $("mFont").addEventListener("change", inside("mErr", async () => {
     const f = $("mFont").files[0]; $("mFont").value = ""; if (!f) return;
     const form = new FormData(); form.append("file", f, f.name);
-    const r = await fetch("/api/looks/font", { method: "POST", body: form }), d = await r.json().catch(() => ({}));
+    const r = await reach("/api/looks/font", { method: "POST", body: form }), d = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(d.error || "That font didn't work.");
     if (!L.fonts.includes(d.font)) L.fonts.unshift(d.font); S.font = d.font; drawMaker(); showMine(0);
   }));

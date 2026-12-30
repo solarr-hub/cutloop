@@ -9,6 +9,12 @@ h1,h2,h3{font-family:var(--cond);line-height:1.08;margin:0;font-weight:700;text-
 p{margin:0}ul{margin:0;padding:0;list-style:none}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 :focus-visible{outline:3px solid var(--tape);outline-offset:2px}
+/* The ring has to show: on cream bars it's dark, and a card draws it around itself because it cuts off what sticks out. */
+.setup :focus-visible,.sortbar :focus-visible{outline-color:var(--tape-ink)}
+.card[data-k] .shot:focus-visible{outline:none}.card[data-k]:has(.shot:focus-visible){outline:3px solid var(--tape);outline-offset:3px}
+.card,.card .shot{scroll-margin-block:90px 12px}
+.bigplay:focus-visible{outline:2px solid #f6e3cf99;outline-offset:-4px}
+#pReasons{scroll-margin-bottom:20px}
 button,input,select{font:inherit;color:inherit}
 input[type=text],input[type=password],select{height:46px;border:0;border-radius:10px;background:var(--deep);padding:0 14px;width:100%}
 input::placeholder{color:var(--dim);opacity:1}
@@ -27,7 +33,7 @@ input::placeholder{color:var(--dim);opacity:1}
 .live{margin-left:auto;color:var(--dim);font-size:14px}.live::before{content:"";display:inline-block;width:9px;height:9px;border-radius:50%;background:#8b6478;margin-right:8px}.live.on::before{background:var(--good)}
 
 .setup{background:var(--tape);color:var(--tape-ink);display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;padding-block:12px}
-.setup .btn{background:var(--tape-ink);color:var(--tape)}
+.setup .btn{background:var(--tape-ink);color:var(--tape)}.setup .quiet{color:#6b3f4c}.setup .quiet:hover{color:var(--tape-ink)}
 
 .hero{padding-block:clamp(20px,3vw,34px) 26px;background:linear-gradient(var(--deep),var(--felt))}
 .add label{font:700 19px var(--cond)}
@@ -112,9 +118,14 @@ dialog::backdrop{background:#120610d9}
 input[type=range]{accent-color:var(--blade);width:100%;height:34px}
 .len{color:var(--dim)}
 .layouts{border:0;padding:0;margin:0;display:flex;flex-wrap:wrap;gap:8px}.layouts legend{padding:0 0 6px}
-.layouts input{position:absolute;opacity:0}.layouts span{display:block;padding:9px 14px;border-radius:9px;border:1px solid var(--line);cursor:pointer}
+.layouts label{position:relative}.layouts input{position:absolute;opacity:0}.layouts span{display:block;padding:9px 14px;border-radius:9px;border:1px solid var(--line);cursor:pointer}
 .layouts input:checked+span{background:var(--tape);color:var(--tape-ink);border-color:var(--tape)}.layouts input:focus-visible+span{outline:3px solid var(--tape);outline-offset:2px}
 .wide{width:100%}.rate{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.pbar{position:sticky;bottom:0;z-index:1;display:grid;gap:8px;background:var(--felt);padding-block:10px max(10px,env(safe-area-inset-bottom,0px))}
+.nopic{position:absolute;inset:0;pointer-events:none}.nopic img{width:100%;height:100%;object-fit:contain}.nopic p{position:absolute;inset:auto 0 0;padding:12px 16px;background:#190a14e6}
+.from{color:var(--dim);font-size:14px;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stamp.missed{background:none;border:0;padding:8px 0;min-height:44px;text-align:left;color:#ffb09c;text-decoration:underline;text-underline-offset:4px;cursor:pointer}
+.goto{flex-wrap:wrap;color:var(--dim)}.goto input[type=text]{width:120px}
 .keys{color:var(--dim);font-size:14px}kbd{font:inherit;background:var(--card);border-radius:5px;padding:1px 7px}
 .vbox{padding:20px 24px 24px;display:grid;gap:16px}#voices{width:min(620px,96vw);overflow-y:auto}
 .vbox textarea{width:100%;font:inherit;color:inherit;background:var(--deep);border:0;border-radius:10px;padding:12px 14px;resize:vertical;margin-top:6px}
@@ -149,7 +160,8 @@ a.btn{display:inline-grid;place-items:center;text-decoration:none}
 .lock{max-width:360px;margin:16vh auto;padding:0 20px;display:grid;gap:12px}
 
 @media(max-width:980px){.desk{grid-template-columns:minmax(0,1fr)}.rail{grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}}
-@media(max-width:760px){.pwrap{grid-template-columns:minmax(0,1fr)}.screen video{max-height:44vh}.pside{max-height:none}dialog{max-height:96vh;overflow-y:auto}.keys{display:none}.live{margin-left:0}}
+@media(max-width:760px){.pwrap{grid-template-columns:minmax(0,1fr)}.screen{position:sticky;top:0;z-index:2;min-height:0}.screen video{max-height:34vh;min-height:120px}.pside{max-height:none;overflow:visible;padding-block:14px 0}.pside .said{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+#pReasons:empty{display:none}#pReasons{padding-bottom:16px}.pbar{grid-template-columns:minmax(max-content,1.4fr) 1fr 1fr}.pbar .btn{padding:0 6px}.pbar .rate{display:contents}.pbar:has(.rate[hidden]){grid-template-columns:1fr}#player .toast{bottom:auto;top:12px}dialog{max-height:96vh;overflow-y:auto}.keys{display:none}.live{margin-left:0}}
 @media(max-width:620px){.post{grid-template-columns:54px minmax(0,1fr)}.post time{grid-column:1/-1}.post .do{grid-column:2;justify-content:flex-start}.steps li{grid-template-columns:40px 1fr}.steps .row{grid-column:2}}
 @media(max-width:520px){.best li{grid-template-columns:auto minmax(0,1fr)}.best img{display:none}.best .x{font-size:28px;min-width:58px}.wall{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.body{padding:10px}.tabs button{font-size:19px;padding:8px 10px}.hero .addrow .btn{flex:1 0 auto}.card:has(.ask){grid-column:1/-1}.card:has(.ask) .shot{display:none}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}

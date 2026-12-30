@@ -19,6 +19,12 @@
   <p id="lockErr" role="alert"></p>
 </form>
 
+<section id="down" class="lock" hidden>
+  <h1 id="downT"></h1>
+  <p id="downS" role="status"></p>
+  <button class="btn go" id="downGo" type="button">Try now</button>
+</section>
+
 <div id="app" hidden>
   <header class="top">
     <a class="logo" href="/" aria-label="CutLoop home">
@@ -27,7 +33,7 @@
     </a>
     <nav class="pages" aria-label="Pages"><a href="/" aria-current="page">Clips</a><a href="/numbers">Numbers</a><a href="/notes">Notes</a><a href="/address">Go online</a></nav>
     <label class="who">Clipping for <select id="channel"></select></label>
-    <span id="live" class="live">Connecting</span>
+    <span id="live" class="live">Starting</span>
     <button class="quiet" id="brainBtn" type="button">Writing AI</button>
     <button class="quiet" id="looksBtn" type="button">Caption look</button>
     <button class="quiet" id="voicesBtn" type="button">Voices</button>
@@ -35,6 +41,7 @@
   </header>
 
   <div id="setup" class="setup" hidden></div>
+  <div id="missed" class="setup" role="status" hidden></div>
   <div id="due" class="setup" role="status" hidden></div>
   <div id="calm" class="setup" role="status" hidden></div>
 
@@ -48,7 +55,8 @@
         <input id="file" type="file" accept="video/*,.mkv" hidden>
       </div>
     </form>
-    <div id="work" class="work" aria-live="polite"></div>
+    <div id="work" class="work"></div>
+    <p id="news" class="sr" role="status"></p>
     <div id="reel" class="reel" hidden>
       <div class="reelhead">
         <h1 id="heroTitle" class="tape"></h1>
@@ -63,7 +71,12 @@
         <button class="btn go" type="submit">Find their clips</button>
         <button class="quiet" type="button" id="twNo">Cancel</button>
       </form>
-      <div class="plot" id="plot"><svg id="curve" role="img" aria-label="How exciting each part of the stream is"></svg><div id="tip" class="tip" hidden></div></div>
+      <div class="plot" id="plot"><svg id="curve" role="group" aria-label="How exciting each part of the stream is"></svg><div id="tip" class="tip" hidden></div></div>
+      <form id="goForm" class="seek goto">
+        <label for="goAt">Remember a good bit? Go to a time</label>
+        <input id="goAt" type="text" autocomplete="off" spellcheck="false" maxlength="20" placeholder="1:23:04">
+        <button class="btn">Go</button>
+      </form>
     </div>
     <div id="blank" class="blank" hidden>
       <h1>Drop in a stream. Get a wall of clips.</h1>
@@ -85,6 +98,7 @@
       <div id="wall" class="wall"></div>
       <div id="cal" class="cal" hidden></div>
       <p id="empty" class="empty" hidden></p>
+      <button class="btn go" id="more" type="button" hidden>Show me more</button>
     </div>
     <aside class="rail">
       <section aria-labelledby="brainT">
@@ -119,10 +133,11 @@
 
 <dialog id="player" aria-labelledby="pTitle">
   <div class="pwrap">
-    <div class="screen"><video id="pv" playsinline preload="metadata"></video><button id="pPlay" class="bigplay" type="button" aria-label="Play or pause"></button></div>
+    <div class="screen"><video id="pv" playsinline preload="metadata"></video><div id="pNo" class="nopic" hidden><img id="pNoPic" alt=""><p id="pNoSay" role="status"></p></div><button id="pPlay" class="bigplay" type="button" aria-label="Play or pause"></button></div>
     <div class="pside">
       <div class="phead"><h2 id="pTitle"></h2><button class="quiet" id="pClose" type="button">Close</button></div>
       <p id="pText" class="said"></p>
+      <p id="pOwn" class="len" hidden>You found this one, so there's nothing to rate. Set the start and end, then make it.</p>
       <ul id="pWhy" class="why"></ul>
       <div class="trim">
         <label for="tA">Start</label><button type="button" class="step" data-t="a-1" aria-label="Start one second earlier">&minus;</button><input id="tA" type="range" step="0.1"><button type="button" class="step" data-t="a+1" aria-label="Start one second later">+</button><output id="oA"></output>
@@ -136,8 +151,8 @@
         <label><input type="radio" name="layout" value="full_action"><span>Game only</span></label>
         <label><input type="radio" name="layout" value="fit"><span>Whole picture</span></label>
       </fieldset>
-      <button class="btn go wide" id="pMake" type="button">Make this clip</button>
-      <div class="rate"><button class="btn bad" id="pBad" type="button">Bad</button><button class="btn good" id="pGood" type="button">Good</button></div>
+      <div class="pbar"><button class="btn go wide" id="pMake" type="button">Make this clip</button>
+        <div class="rate"><button class="btn bad" id="pBad" type="button">Bad</button><button class="btn good" id="pGood" type="button">Good</button></div></div>
       <div id="pReasons"></div>
       <p class="keys">Keys: <kbd>G</kbd> good, <kbd>B</kbd> bad, <kbd>M</kbd> make, <kbd>&larr;</kbd> <kbd>&rarr;</kbd> browse, <kbd>Space</kbd> play</p>
     </div>

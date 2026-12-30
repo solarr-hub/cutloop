@@ -13,6 +13,8 @@
   let asking = new Map();             // cards showing "what was wrong?" -> {reasons, note}
   let fixing = new Map();             // clip id -> half-typed fix, kept across refreshes
   let taught = 0;                     // judgements since the last re-sort
+  const asked = new Set();            // streams somebody here asked to scan, until they're ready
+  let chose = false;                  // picked a stream by hand, so don't switch to another
   const opened = new Set();           // clips with their "Change something" list open
   const live = new Map();             // job id -> progress
   const failed = new Map();           // job id -> message, until dismissed
@@ -23,51 +25,120 @@
   document.addEventListener("close", toastHome, true);
   function toast(msg, ms = 4200) { toastHome(); $("toast").textContent = msg; $("toast").hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { $("toast").hidden = true; }, ms); }
 
+  const gone = "CutLoop isn't answering. Is it still running?";
   async function api(path, body, method) {
-    const r = await fetch(path, { method: method || (body ? "POST" : "GET"), credentials: "same-origin", headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
+    const r = await reach(path, { method: method || (body ? "POST" : "GET"), credentials: "same-origin", headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
     if (r.status === 401) { lock(); throw new Error("Locked"); }
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(d.error || `Something went wrong (${r.status})`);
+    // An address on the internet answers with its own error page when the PC behind it doesn't.
+    if (!r.ok) throw new Error(d.error || (r.status >= 500 ? gone : `Something went wrong (${r.status})`));
     return d;
   }
+  // The browser's own words for this are "Failed to fetch".
+  const reach = (...a) => fetch(...a).catch(() => { throw new Error(gone); });
   const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { if (e.message !== "Locked") toast(e.message, 7000); } };
 
   // ------------------------------------------------------------ loading
-  function lock() { $("app").hidden = true; $("lock").hidden = false; }
+  function lock() {
+    clearTimeout(liveT); clearTimeout(soonT); liveT = 0; up = false; ES?.close();
+    if (!$("app").hidden) $("lockErr").textContent = "You've been logged out. Log in, then do your last tap again.";
+    // Anything open would cover the password box, and a video would keep talking behind it.
+    stopHover(); for (const v of document.querySelectorAll("video")) v.pause();
+    for (const d of document.querySelectorAll("dialog[open]")) d.close();
+    $("app").hidden = $("down").hidden = true; $("lock").hidden = false; $("lockPass").focus();
+  }
   $("lock").addEventListener("submit", async (e) => {
     e.preventDefault();
     const r = await fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: $("lockPass").value }) }).catch(() => null);
-    const d = r ? await r.json().catch(() => ({})) : { error: "CutLoop isn't answering. Is it still running?" };
-    if (r && r.ok) { $("lockPass").value = ""; start(); } else $("lockErr").textContent = d.error || "Wrong password.";
+    const d = r && r.status < 500 ? await r.json().catch(() => ({})) : { error: gone };
+    if (r && r.ok) { $("lockPass").value = $("lockErr").textContent = ""; start(); } else $("lockErr").textContent = d.error || "Wrong password.";
   });
 
   let loading = false, again = false;
-  const load = guard(async () => {
+  let saved = 0;                      // ratings the server has taken
+  async function refresh() {
     if (loading) { again = true; return; }
     loading = true;
     try {
-      const w = await api(`/api/wall?channel=${encodeURIComponent(store.get("cl.channel") || "")}`);
+      const at = saved, w = await api(`/api/wall?channel=${encodeURIComponent(store.get("cl.channel") || "")}`);
       if (w.first_time) return location.replace("/start");
-      P = await api(`/api/wall/posting?channel=${encodeURIComponent(w.channel)}`);
-      show(w);
+      const p = await api(`/api/wall/posting?channel=${encodeURIComponent(w.channel)}`);
+      if (at !== saved) { again = true; return; }  // asked before the latest rating, so it would bring that card back
+      P = p; show(w);
     }
     finally { loading = false; if (again) { again = false; setTimeout(load, 200); } }
-  });
+  }
+  const load = guard(refresh);
   let soonT;
   const soon = () => { clearTimeout(soonT); soonT = setTimeout(load, 350); };
 
   function show(w) {
+    const before = W, had = new Set(live.keys());
     W = w;
-    live.clear();
-    for (const j of w.jobs) live.set(j.id, j);
+    if (before && before.channel !== w.channel) {  // what went wrong was about the other channel
+      for (const id of failed.keys()) if (!id.startsWith("up-")) failed.delete(id);
+      toldBad = null; pastFailures().catch(() => {});
+    }
+    if (cur && !cur.found) cur = find(key(cur)) || cur;  // same moment, new object
+    for (const id of had) if (!id.startsWith("up-")) live.delete(id);  // a file being copied is only known here
+    for (const j of w.jobs) { live.set(j.id, j); if (j.kind === "vod_harvest" && j.vod_id) asked.add(j.vod_id); }
     if (stream && !w.vods.some((v) => v.id === stream)) stream = "";
-    $("lock").hidden = true;
+    if (before) {
+      const news = w.jobs.filter((j) => !had.has(j.id) && kindName[j.kind]).map((j) => `Started: ${kindName[j.kind].toLowerCase()}.`);
+      for (const v of w.vods) if (v.status === "failed" && before.vods.some((x) => x.id === v.id && x.status !== "failed")) news.push(`${v.title || "That stream"} didn't work.`);
+      if (news.length) $("news").textContent = news.join(" ");
+    }
+    for (const v of w.vods) if (v.status === "ready" && asked.has(v.id) && !w.jobs.some((j) => j.vod_id === v.id)) arrived(v);
+    $("lock").hidden = $("down").hidden = true;
     $("app").hidden = false;
     draw();
     document.dispatchEvent(new Event("wall"));
   }
 
+  /** A stream somebody was waiting for is ready. Show it, unless that would pull the page out from under them. */
+  function arrived(v) {
+    asked.delete(v.id);
+    const busy = chose || asking.size || document.querySelector("dialog[open],#wall :focus-visible") || ["good", "bad"].includes(tab) || [...$("app").querySelectorAll("input[type=text]")].some((i) => i.offsetParent && i.value.trim());
+    if (!busy && W.vods.filter((x) => x.status === "ready").length > 1) stream = v.id;
+    if (busy || tab !== "new") toast(`“${v.title || "Your stream"}” is ready.`, 7000);
+  }
+
   // ------------------------------------------------------------ drawing
+  // Where the keyboard is inside a box, as a path of data- attributes that still works after a redraw.
+  function spot(box) {
+    const el = document.activeElement; if (!el || el === box || !box.contains(el)) return "";
+    const own = (n) => [...n.attributes].filter((x) => x.name.startsWith("data-")).map((x) => `[${x.name}="${CSS.escape(x.value)}"]`).join("");
+    let s = own(el) || (el.matches("summary") ? "summary" : ""); if (!s) return "";
+    for (let n = el.parentElement; n !== box; n = n.parentElement) if (own(n)) s = `${own(n)} ${s}`;
+    return s;
+  }
+  /** Fill a box, but only when something in it changed, and leave the keyboard where it was. */
+  function fill(box, html) {
+    if (box.was === html) return;
+    const at = spot(box);
+    box.innerHTML = box.was = html;
+    if (at) box.querySelector(at)?.focus({ preventScroll: true });
+  }
+  /** The same for a list, one row at a time, so a press, the keyboard or a playing video in one row isn't cut off by news in another.
+      `rows` is [id, html]. Answers false when `busy` kept an old row as it was. */
+  function patch(box, rows, busy = () => false) {
+    const old = new Map([...box.children].map((n) => [n.row, n])), ids = new Set(rows.map(([id]) => id));
+    let all = true;
+    for (const [id, n] of old) if (!ids.has(id)) n.remove();
+    rows.forEach(([id, html], i) => {
+      let n = old.get(id);
+      if (n && n.was !== html && busy(n)) all = false;
+      else if (!n || n.was !== html) {
+        const t = document.createElement("template"); t.innerHTML = html;
+        const f = Object.assign(t.content.firstElementChild, { row: id, was: html });
+        if (n) n.replaceWith(f);
+        n = f;
+      }
+      if (box.children[i] !== n) box.insertBefore(n, box.children[i] || null);
+    });
+    return all;
+  }
+
   const pool = (state) => W.moments.filter((m) => (!stream || m.vod_id === stream) && (state === "new" ? m.state === "new" || asking.has(key(m)) : m.state === state && !asking.has(key(m))))
     .sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.start - b.start);
 
@@ -77,24 +148,36 @@
 
   function drawTop() {
     const list = W.channels.some((c) => c.slug === W.channel) ? W.channels : [...W.channels, { slug: W.channel, name: W.channel }];
-    $("channel").innerHTML = list.map((c) => `<option value="${esc(c.slug)}"${c.slug === W.channel ? " selected" : ""}>${esc(c.name || c.slug)}</option>`).join("") + `<option value="+">New channel…</option>`;
+    fill($("channel"), list.map((c) => `<option value="${esc(c.slug)}"${c.slug === W.channel ? " selected" : ""}>${esc(c.name || c.slug)}</option>`).join("") + `<option value="+">New channel…</option>`);
+    $("channel").value = W.channel;
     const need = [];
     if (!W.tools.video) need.push(["ffmpeg", "the video engine", "Needed to do anything at all."]);
     if (!W.tools.links) need.push(["yt_dlp", "the link downloader", "Needed for YouTube and Twitch links."]);
     if (!W.tools.words) need.push(["whisper", "the listener", "Adds captions and lets it pick moments by what was said."]);
     $("setup").hidden = !need.length;
-    $("setup").innerHTML = need.map(([id, name, why]) => `<span>${esc(why)}</span><button class="btn" data-install="${id}">Install ${esc(name)}</button>`).join("");
+    fill($("setup"), need.map(([id, name, why]) => `<span>${esc(why)}</span><button class="btn" data-install="${id}">Install ${esc(name)}</button>`).join(""));
   }
 
   const kindName = { vod_harvest: "Finding clips", vod_autopilot: "Finding clips", import_render: "Making a clip", critique: "Fixing a clip", manual_edit: "Updating a clip", install_deps: "Installing", like_clip: "Listening to a clip you like" };
   function drawJobs() {
     const rows = [...live.values()].filter((j) => j.kind !== "publish_package").map((j) => {
-      const vod = W.vods.find((v) => v.id === j.vod_id);
-      return `<div class="job"><b>${esc(kindName[j.kind] || "Working")}${vod && vod.title ? `: ${esc(vod.title)}` : ""}</b><span>${j.status === "queued" ? "Waiting" : `${Math.round(j.pct || 0)}%`}</span><div class="bar"><i style="width:${Math.max(2, Math.min(100, +j.pct || 0))}%"></i></div><span>${esc(j.status === "queued" ? "Next in line" : j.text)}</span></div>`;
+      const vod = W.vods.find((v) => v.id === j.vod_id), what = `${kindName[j.kind] || "Working"}${vod && vod.title ? `: ${vod.title}` : ""}`;
+      return [j.id, `<div class="job"><b>${esc(what)}</b><span></span><div class="bar" role="progressbar" aria-label="${esc(what)}" aria-valuemin="0" aria-valuemax="100"><i></i></div><span></span></div>`];
     });
-    for (const [id, msg] of failed) rows.push(`<div class="job err" role="alert"><span>${esc(msg)}</span><button class="quiet" data-dismiss="${esc(id)}">Dismiss</button></div>`);
-    for (const v of W.vods.filter((x) => x.status === "failed")) rows.push(`<div class="job err"><span><b>${esc(v.title || v.url || "Stream")}</b><br>${esc(v.error || "Couldn't scan this one.")}</span><span><button class="quiet" data-retry="${esc(v.id)}">Try again</button> <button class="quiet" data-dropvod="${esc(v.id)}">Remove</button></span></div>`);
-    $("work").innerHTML = rows.join("");
+    for (const [id, msg] of failed) rows.push([`x${id}`, `<div class="job err" role="alert"><span>${esc(msg)}</span><button class="quiet" data-dismiss="${esc(id)}">Dismiss</button></div>`]);
+    for (const v of W.vods.filter((x) => x.status === "failed")) rows.push([v.id, `<div class="job err"><span><b>${esc(v.title || v.url || "Stream")}</b><br>${esc(v.error || "Couldn't scan this one.")}</span><span><button class="quiet" data-retry="${esc(v.id)}">Try again</button> <button class="quiet" data-dropvod="${esc(v.id)}">Remove</button></span></div>`]);
+    patch($("work"), rows);
+    for (const j of live.values()) tick(j);
+  }
+  /** Progress comes several times a second, so it only touches the numbers. */
+  function tick(j) {
+    const r = [...$("work").children].find((n) => n.row === j.id), wait = j.status === "queued", pct = Math.max(0, Math.min(100, +j.pct || 0));
+    if (r) {
+      const [n, text] = r.querySelectorAll(":scope>span"), bar = r.querySelector(".bar");
+      n.textContent = wait ? "Waiting" : `${Math.round(pct)}%`; text.textContent = wait ? "Next in line" : j.text || "";
+      bar.setAttribute("aria-valuenow", Math.round(pct)); bar.firstChild.style.width = `${Math.max(2, pct)}%`;
+    }
+    for (const n of document.querySelectorAll("[data-pct]")) if (n.dataset.pct === j.id) n.textContent = wait ? "waiting" : `${Math.round(pct)}%`;
   }
 
   const hero = () => W.vods.find((v) => v.id === stream) || W.vods.find((v) => v.status === "ready");
@@ -136,14 +219,34 @@
       const ci = Math.min(c.length - 1, Math.floor((m.peak / (v.duration || 1)) * c.length));
       s += `<g class="pin ${m.state}" data-k="${esc(key(m))}" role="button" tabindex="0" aria-label="Clip at ${time(m.start)}"><line x1="${px}" x2="${px}" y1="24" y2="${y(c[ci] || 0)}"/><rect x="${px - 14}" y="2" width="28" height="23" rx="3"/><text x="${px}" y="19">${m.state === "good" ? "✓" : fresh.indexOf(m) + 1 || ""}</text></g>`;
     });
-    svg.innerHTML = `${s}<line class="hair" id="hair" y1="26" y2="${base}" visibility="hidden"/>`;
+    fill(svg, `${s}<line class="hair" id="hair" y1="26" y2="${base}" visibility="hidden"/>`);
   }
   $("plot").addEventListener("pointermove", (e) => {
     const v = W && hero(), hair = $("hair"); if (!v || !hair) return;
-    const b = $("curve").getBoundingClientRect(), f = Math.max(0, Math.min(1, (e.clientX - b.left) / b.width)), k = v.curve[Math.min(v.curve.length - 1, (f * v.curve.length) | 0)] || 0;
+    const b = $("curve").getBoundingClientRect(), f = Math.max(0, Math.min(1, (e.clientX - b.left) / b.width)), c = v.curve || [], k = c[Math.min(c.length - 1, (f * c.length) | 0)] || 0;
     hair.setAttribute("x1", f * b.width); hair.setAttribute("x2", f * b.width); hair.setAttribute("visibility", "visible");
-    $("tip").hidden = false; $("tip").style.left = `${Math.max(80, Math.min(b.width - 80, f * b.width))}px`;
-    $("tip").textContent = `${time(f * v.duration)}, excitement ${Math.round((k / Math.max(...v.curve, 0.001)) * 100)}%`;
+    $("tip").hidden = false; $("tip").textContent = `${time(f * v.duration)}, excitement ${Math.round((k / Math.max(...c, 0.001)) * 100)}%${e.target.closest(".pin") ? "" : ". Click to clip it"}`;
+    const half = $("tip").offsetWidth / 2; $("tip").style.left = `${Math.max(half, Math.min(b.width - half, f * b.width))}px`;
+  });
+  /** Open any moment of the stream, whether it was suggested or not. */
+  function openAt(v, t) {
+    const n = (x) => Math.round(x * 10) / 10;
+    open({ vod_id: v.id, start: n(Math.max(0, t - 20)), end: n(Math.min(v.duration, t + 15)), peak: t, at: t, text: "", why: [], reasons: [], state: "new", taste: 0, found: true });
+  }
+  // 1:23:04, 83:04 or 1h23m4s, in seconds
+  function readTime(s) {
+    s = s.trim().toLowerCase();
+    let m = /^(?:(\d+):)?(\d+):([0-5]?\d)$/.exec(s);
+    if (m) return m[1] && +m[2] > 59 ? NaN : (+m[1] || 0) * 3600 + +m[2] * 60 + +m[3];
+    m = /^(?:(\d+) ?h)? ?(?:(\d+) ?m)? ?(?:(\d+) ?s)?$/.exec(s);
+    return m && s ? (+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0) : NaN;
+  }
+  $("goForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const v = hero(), t = readTime($("goAt").value);
+    if (Number.isNaN(t)) { toast("Type a time like 1:23:04 or 23m."); return $("goAt").focus(); }
+    if (t >= v.duration) return toast(`This stream is only ${time(v.duration)} long.`);
+    $("goAt").value = ""; openAt(v, t);
   });
   $("plot").addEventListener("pointerleave", () => { $("tip").hidden = true; $("hair")?.setAttribute("visibility", "hidden"); });
   const pinGo = (e) => {
@@ -153,8 +256,12 @@
     const c = [...document.querySelectorAll(".card")].find((x) => x.dataset.k === p.dataset.k);
     c?.scrollIntoView({ block: "center", behavior: "smooth" }); c?.classList.add("hot"); setTimeout(() => c?.classList.remove("hot"), 1600);
   };
-  $("curve").addEventListener("click", pinGo);
-  $("curve").addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pinGo(e); } });
+  $("curve").addEventListener("click", (e) => {
+    if (e.target.closest(".pin")) return pinGo(e);
+    const v = hero(), b = $("curve").getBoundingClientRect();
+    if (v && b.width) openAt(v, Math.max(0, Math.min(1, (e.clientX - b.left) / b.width)) * v.duration);
+  });
+  $("curve").addEventListener("keydown", (e) => { if (e.target.closest(".pin") && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); pinGo(e); } });
   const reelSize = new ResizeObserver(() => { if (W && !$("reel").hidden) drawCurve(hero()); });
   reelSize.observe($("plot"));
 
@@ -162,10 +269,10 @@
 
   function drawTabs() {
     const n = { new: pool("new").length, good: pool("good").length, clips: W.clips.length, posts: P.posts.filter((p) => p.status !== "posted").length, bad: pool("bad").length };
-    $("tabs").innerHTML = [["new", "Fresh"], ["good", "Good"], ["clips", "Finished"], ["posts", "Schedule"], ["bad", "Bad"]].map(([id, l]) => `<button type="button" data-tab="${id}" aria-current="${tab === id}">${l}<span>${n[id]}</span></button>`).join("");
+    fill($("tabs"), [["new", "Fresh"], ["good", "Good"], ["clips", "Finished"], ["posts", "Schedule"], ["bad", "Bad"]].map(([id, l]) => `<button type="button" data-tab="${id}" aria-current="${tab === id}">${l}<span>${n[id]}</span></button>`).join(""));
     const ready = W.vods.filter((v) => v.status === "ready");
-    $("streams").innerHTML = ready.length > 1 && tab !== "clips" && tab !== "posts" ? [{ id: "", title: "All streams" }, ...ready].map((v) => `<button type="button" data-stream="${esc(v.id)}" aria-pressed="${stream === v.id}">${esc(v.title || "Untitled stream")}</button>`).join("") : "";
-    $("sortbar").hidden = !taught || tab === "clips" || tab === "posts";
+    fill($("streams"), ready.length > 1 && tab !== "clips" && tab !== "posts" ? [{ id: "", title: "All streams" }, ...ready].map((v) => `<button type="button" data-stream="${esc(v.id)}" aria-pressed="${stream === v.id}">${esc(v.title || "Untitled stream")}</button>`).join("") : "");
+    $("sortbar").hidden = !taught || tab === "clips" || tab === "posts" || (tab === "new" && !n.new);  // an empty pile has its own button
     const todo = tab === "good" ? pool("good").filter((m) => !m.clip_id) : [];
     $("makeAll").hidden = !todo.length;
     $("makeAll").textContent = todo.length === 1 ? "Make this one" : `Make all ${todo.length}`;
@@ -182,35 +289,54 @@
     const k = key(m), a = asking.get(k), making = [...live.values()].some((j) => j.clip_id && j.clip_id === m.clip_id);
     let act = `<button class="btn bad" type="button" data-do="bad">Bad</button><button class="btn good" type="button" data-do="good">Good</button><button class="btn go" type="button" data-do="make">Make clip</button>`;
     if (m.state !== "new") act = `<span class="stamp wide ${m.state === "bad" ? "no" : ""}">${m.state === "good" ? "You liked this" : `Bad${m.reasons.length ? `: ${esc(reasonNames(m.reasons))}` : ""}`}</span>${m.state === "good" ? (m.clip_id || making ? "" : `<button class="btn go" type="button" data-do="make">Make clip</button>`) : ""}<button class="btn wide" type="button" data-do="undo">Undo</button>`;
+    // Scores are per stream, so with several on screen each card says where it's from.
+    const from = !stream && W.vods.filter((v) => v.status === "ready").length > 1 && W.vods.find((v) => v.id === m.vod_id);
     return `<article class="card" data-k="${esc(k)}"><button class="shot" type="button" data-do="open" aria-label="Play clip from ${time(m.start)}"><img loading="lazy" alt="" src="/media/vod/${encodeURIComponent(m.vod_id)}/frame?t=${(+m.peak).toFixed(1)}">
       ${m.state === "new" ? `<span class="rank">${i + 1}</span>` : ""}<span class="time"><span>${time(m.start)}</span><span>${Math.round(m.duration)}s</span></span><i class="heat" style="width:${m.score == null ? 0 : Math.max(0, Math.min(100, m.score))}%"></i></button>
-      <div class="body">${a ? askBox(k, a) : `${m.text ? `<p class="said">“${esc(m.text)}”</p>` : ""}<ul class="why">${why(m)}</ul><div class="act">${act}</div>`}</div></article>`;
+      <div class="body">${from ? `<p class="from">${esc(from.title || "Untitled stream")}</p>` : ""}${a ? askBox(k, a) : `${m.text ? `<p class="said">“${esc(m.text)}”</p>` : ""}<ul class="why">${why(m)}</ul><div class="act">${act}</div>`}</div></article>`;
   }
 
   function clipCard(c) {
     const job = [...live.values()].find((j) => j.clip_id === c.id), f = fixing.get(c.id);
     const act = f !== undefined ? `<div class="ask"><b>What should change?</b><div class="chips">${["music too loud", "captions too small", "cut off the ending", "started too late", "too long"].map((t) => `<button type="button" data-say="${t}">${t}</button>`).join("")}</div><input type="text" maxlength="500" aria-label="What should change" placeholder="Say it your way" value="${esc(f)}"><div class="row"><button class="btn" type="button" data-do="nofix">Cancel</button><button class="btn go" type="button" data-do="sendfix">Fix it</button></div></div>`
-      : job ? `<p class="why">${esc(kindName[job.kind] || "Working")}, ${Math.round(job.pct || 0)}%</p>`
-      : `<div class="act">${lined(c)}<button class="btn go" type="button" data-do="post">Post it</button><a class="btn" href="${esc(c.url)}" download="${esc(c.title.replace(/[^\w\- ]+/g, "").trim() || c.id)}.mp4">Download</a><button class="btn" type="button" data-do="fix">Fix it</button>${c.status === "approved" ? `<span class="stamp">Perfect</span>` : `<button class="btn good" type="button" data-do="perfect">Perfect</button>`}<details class="more wide"${opened.has(c.id) ? " open" : ""}><summary class="btn">Change something</summary><div>${[["words", "Edit the words"], ["look", "Caption look"], ["shape", "Shape"], ["extras", "Zoom, bar and name"], ["name", "Title and first line"], ["voice", c.voice ? "Change the voice" : "Add a voice"], ...(c.version > 1 ? [["older", "Older versions"]] : [])].map(([d, l]) => `<button type="button" data-do="${d}">${l}</button>`).join("")}<button type="button" data-do="trash">Throw away</button></div></details></div>`;
+      : job ? `<p class="why">${esc(kindName[job.kind] || "Working")}, <span data-pct="${esc(job.id)}"></span></p>`
+      : `<div class="act">${lined(c)}<button class="btn go" type="button" data-do="post">Post it</button><a class="btn" href="${esc(c.url)}" download="${esc(c.title.replace(/[^\w\- ]+/g, "").trim() || c.id)}.mp4">Download</a><button class="btn" type="button" data-do="fix">Fix it</button>${c.status === "approved" ? `<span class="stamp">Perfect</span>` : `<button class="btn good" type="button" data-do="perfect">Perfect</button>`}<details class="more wide"><summary class="btn">Change something</summary><div>${[["words", "Edit the words"], ["look", "Caption look"], ["shape", "Shape"], ["extras", "Zoom, bar and name"], ["name", "Title and first line"], ["voice", c.voice ? "Change the voice" : "Add a voice"], ...(c.version > 1 ? [["older", "Older versions"]] : [])].map(([d, l]) => `<button type="button" data-do="${d}">${l}</button>`).join("")}<button type="button" data-do="trash">Throw away</button></div></details></div>`;
     return `<article class="card clip" data-clip="${esc(c.id)}"><div class="shot">${c.ready ? `<video controls playsinline preload="none" poster="${esc(c.thumb)}" src="${esc(c.url)}"></video>` : ""}</div><div class="body"><h3>${esc(c.title)}</h3>${act}</div></article>`;
   }
 
-  let stale = false;                  // a redraw was skipped, so catch up when the clip ends
-  $("wall").addEventListener("ended", (e) => { if (!stale || tab !== "clips" || document.fullscreenElement) return; if (document.activeElement === e.target) e.target.blur(); drawWall(); }, true);
+  let stale = false;                  // a card was left as it was, so catch up when its clip stops
+  const catchUp = (e) => { if (stale && e.target.paused && !document.fullscreenElement) drawWall(); };
+  $("wall").addEventListener("ended", catchUp, true);
+  // Dragging the video's own slider pauses it for a moment too.
+  $("wall").addEventListener("pause", (e) => setTimeout(catchUp, 500, e), true);
+  document.addEventListener("fullscreenchange", () => { if (stale) for (const v of $("wall").querySelectorAll("video")) if (v.paused) return drawWall(); });
+  let askNext = "";                   // rated Bad with the keyboard: go on to its reasons
   function drawWall() {
-    $("wall").hidden = tab === "posts";
-    if (tab === "posts") { stopHover(); $("wall").innerHTML = ""; $("empty").hidden = true; return; }
-    // Don't rebuild under someone who is typing or watching.
-    const el = document.activeElement;
-    stale = true;
-    if (el && $("wall").contains(el) && el.matches("input,video")) return;
-    if (tab === "clips" && [...$("wall").querySelectorAll("video")].some((v) => !v.paused)) return;
-    stale = false;
-    stopHover();
+    const box = $("wall"), el = document.activeElement;
+    box.hidden = tab === "posts";
+    if (tab === "posts") { patch(box, []); stopHover(); $("empty").hidden = $("more").hidden = true; return; }
     const list = tab === "clips" ? W.clips : pool(tab);
-    $("wall").innerHTML = list.map(tab === "clips" ? clipCard : card).join("");
+    const c = box.contains(el) ? el.closest(".card") : null, at = c && { row: c.row, i: [...box.children].indexOf(c), ring: el.matches(":focus-visible"), in: spot(c) };
+    // Never swap a card somebody is typing in or watching.
+    const all = patch(box, list.map((x, i) => (tab === "clips" ? [x.id, clipCard(x)] : [key(x), card(x, i)])), (n) => n.contains(document.fullscreenElement) || (n.contains(el) && el.matches("input")) || [...n.querySelectorAll("video[controls]")].some((v) => !v.paused));
+    stale = !all;
+    for (const n of box.children) { n.classList.remove("gone"); const more = n.querySelector("details.more"); if (more) more.open = opened.has(n.row); }
+    for (const j of live.values()) tick(j);
+    if (hov && !hov.isConnected) stopHover();
+    if (at && !box.contains(document.activeElement)) refocus(at);
+    const seen = tab === "new" && W.vods.some((v) => v.status === "ready" && (!stream || v.id === stream));
     $("empty").hidden = !!list.length || !W.vods.length;
-    $("empty").textContent = { new: W.vods.some((v) => v.status === "ready") ? "You've been through everything. Add another stream, or re-sort to dig deeper." : "Clips show up here as soon as the scan finishes.", good: "Nothing yet. Tap Good on a clip you'd watch.", clips: "No finished clips yet. Tap Make clip on one you like.", bad: "Nothing here. Tap Bad on a clip that misses, and say why." }[tab];
+    $("more").hidden = !!list.length || !seen;
+    $("empty").textContent = { new: seen ? "You've been through all of these." : W.vods.every((v) => v.status === "failed") ? "Nothing to show yet. The scan above didn't work. Try it again, or add another stream." : "Clips show up here as soon as the scan finishes.", good: "Nothing yet. Tap Good on a clip you'd watch.", clips: "No finished clips yet. Tap Make clip on one you like.", bad: "Nothing here. Tap Bad on a clip that misses, and say why." }[tab];
+  }
+
+  function refocus(at) {
+    const cards = [...$("wall").children], same = cards.find((n) => n.row === at.row);
+    const asks = same && askNext === at.row && same.querySelector(".chips button");
+    if (asks) { askNext = ""; return asks.focus({ preventScroll: true }); }
+    // The card is gone, so go on to the one that took its place. Only for the keyboard: a mouse shows no ring there.
+    const to = same ? (at.in && same.querySelector(at.in)) || same.querySelector("button:not(:disabled),a,summary") : at.ring && cards[Math.min(at.i, cards.length - 1)]?.querySelector("button");
+    if (to) to.focus({ preventScroll: true });
   }
 
   function drawRail() {
@@ -218,27 +344,31 @@
     $("tally").innerHTML = n ? `<span class="n">${n}</span> ${n === 1 ? "clip" : "clips"} rated: ${t.good} good, ${t.bad} bad` : "Nothing learned yet. Rate a few clips and this fills in.";
     $("learned").innerHTML = t.learned.map((l) => `<li>${esc(l.text)}</li>`).join("") || (n ? "<li>Not sure of a pattern yet. A few more taps will help.</li>" : "");
     $("editsT").hidden = !t.edits.length;
-    $("edits").innerHTML = t.edits.map((e) => `<li class="two"><span>${esc(e.label)}: ${esc(e.value)}</span><button type="button" data-forget="${esc(e.key)}">Forget</button></li>`).join("");
+    fill($("edits"), t.edits.map((e) => `<li class="two"><span>${esc(e.label)}: ${esc(e.value)}</span><button type="button" data-forget="${esc(e.key)}">Forget</button></li>`).join(""));
     $("forgetAll").hidden = !n;
-    $("liked").innerHTML = W.liked.map((l) => `<li class="two"><span><a href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${esc(l.title || l.url)}</a></span><button type="button" data-unlike="${esc(l.url)}">Remove</button></li>`).join("");
+    fill($("liked"), W.liked.map((l) => `<li class="two"><span><a href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${esc(l.title || l.url)}</a></span><button type="button" data-unlike="${esc(l.url)}">Remove</button></li>`).join(""));
     const w = W.watch;
     $("watchNote").textContent = !w.creators.length ? "Add a creator and their new streams get scanned for you while CutLoop is open." : w.enabled ? `Checking every ${plural(w.every_hours, "hour")} while CutLoop is open.` : "Paused.";
-    $("watch").innerHTML = w.creators.map((c) => `<li class="two"><span>${esc(c.url.replace(/^https?:\/\/(www\.)?/, ""))}<small class="${c.ok ? "" : "warn"}">${esc(c.last_checked ? `${c.note}, ${new Date(c.last_checked * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}` : "Not checked yet")}</small></span><button type="button" data-unwatch="${esc(c.url)}">Remove</button></li>`).join("");
+    fill($("watch"), w.creators.map((c) => `<li class="two"><span>${esc(c.url.replace(/^https?:\/\/(www\.)?/, ""))}<small class="${c.ok ? "" : "warn"}">${esc(c.last_checked ? `${c.note}, ${new Date(c.last_checked * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}` : "Not checked yet")}</small></span><button type="button" data-unwatch="${esc(c.url)}">Remove</button></li>`).join(""));
     $("watchToggle").hidden = !w.creators.length;
     $("watchToggle").textContent = w.enabled ? "Pause watching" : "Start watching";
   }
 
   // ------------------------------------------------------------ hover preview: one video at a time
   let hov = null, hovT;
+  const noHover = new Set();          // streams whose video can't be shown here, so the still stays
   function stopHover() { clearTimeout(hovT); if (hov) { hov.pause(); hov.removeAttribute("src"); hov.load(); hov.remove(); hov = null; } }
   $("wall").addEventListener("pointerover", (e) => {
     const s = e.target.closest(".card[data-k] .shot"); if (!s || e.pointerType === "touch" || (hov && hov.parentNode === s)) return;
     stopHover();
-    const m = W.moments.find((x) => key(x) === s.closest(".card").dataset.k); if (!m) return;
+    const m = W.moments.find((x) => key(x) === s.closest(".card").dataset.k); if (!m || noHover.has(m.vod_id)) return;
     hovT = setTimeout(() => {
       hov = Object.assign(document.createElement("video"), { muted: true, playsInline: true, src: `/media/vod/${encodeURIComponent(m.vod_id)}#t=${m.start}` });
       const v = hov;
       v.addEventListener("timeupdate", () => { if (v.currentTime >= m.end) v.currentTime = m.start; });
+      const none = () => { if (hov !== v || (!v.error && v.videoWidth)) return; noHover.add(m.vod_id); stopHover(); };
+      v.addEventListener("loadedmetadata", none); v.addEventListener("error", none);
+      if (!s.isConnected) return stopHover();
       s.insertBefore(v, s.querySelector(".rank,.time")); v.play().catch(() => {});
     }, 260);
   });
@@ -246,10 +376,12 @@
 
   // ------------------------------------------------------------ teaching
   const find = (k) => W.moments.find((m) => key(m) === k);
+  // The wall may have been refreshed while an answer was on its way, so write to the card that's there now too.
+  const mark = (m, to) => { saved++; Object.assign(m, to); Object.assign(find(key(m)) || {}, to); };
   async function judge(m, verdict, extra = {}) {
     const d = await api("/api/wall/judge", { vod_id: m.vod_id, start: m.start, end: m.end, verdict, reasons: extra.reasons || [], note: extra.note || "" });
     const fresh = m.state === "new";
-    m.state = verdict === "clear" ? "new" : verdict; m.reasons = d.understood; m.note = extra.note || "";
+    mark(m, { state: verdict === "clear" ? "new" : verdict, reasons: d.understood, note: extra.note || "" });
     if (verdict === "clear") taught = Math.max(0, taught - 1); else if (fresh) taught++;
     W.taste = d.taste;
     return d;
@@ -260,13 +392,13 @@
     then?.(); draw();
   }
   async function finishAsk(k, note) {
-    const a = asking.get(k), m = find(k); if (!a || !m) return;
+    const a = asking.get(k), m = find(k) || (isOpen(k) && cur); if (!a || !m) return;
     a.note = note.trim();
     let d;
     if (a.reasons.length || a.note) d = await judge(m, "bad", a);
     if (d?.note_missed && a.reasons.length) toast("Saved. I didn't follow the words, but I got the reasons you tapped.", 6000);
     else if (d?.understood.length) toast(`Got it: ${reasonNames(d.understood).toLowerCase()}.`);
-    if (d?.note_missed && !a.reasons.length) { a.missed = true; if (D.open && cur === m) reasonsBox(); else draw(); return false; }
+    if (d?.note_missed && !a.reasons.length) { a.missed = true; if (isOpen(k)) reasonsBox(); else draw(); return false; }
     asking.delete(k);
     return true;
   }
@@ -283,7 +415,7 @@
       case "bad": await judge(m, "bad"); asking.set(k, { reasons: [], note: "" }); return draw();
       case "undo": await judge(m, "clear"); asking.delete(k); return draw();
       case "done": b.blur(); if (await finishAsk(k, c.querySelector("input").value)) return leave(k); return;
-      case "make": b.disabled = true; await make(m, m.start, m.end, "auto"); return leave(k);
+      case "make": b.disabled = true; try { await make(m, m.start, m.end, "auto"); } finally { b.disabled = false; } return leave(k);
     }
   }));
   $("wall").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.matches(".ask input")) { e.preventDefault(); const b = e.target.closest(".ask").querySelector('[data-do="done"],[data-do="sendfix"]'); e.target.blur(); b.click(); } });
@@ -297,7 +429,7 @@
   async function make(m, s, e, layout) {
     const d = await api("/api/wall/make", { vod_id: m.vod_id, start: s, end: e, from: [m.start, m.end], layout });
     if (m.state === "new" && !m.found) taught++;  // a search result isn't a pick, so nothing was learned
-    m.state = "good"; m.clip_id = d.clip_id;
+    mark(m, { state: "good", clip_id: d.clip_id });
     live.set(d.job_id, { id: d.job_id, kind: "import_render", clip_id: d.clip_id, status: "queued", pct: 0, text: "" });
     toast("Making it. It'll show up under Finished."); soon();
   }
@@ -306,39 +438,56 @@
     const id = c.dataset.clip;
     if (b.dataset.say) { const i = c.querySelector("input"); i.value = i.value ? `${i.value}, ${b.dataset.say}` : b.dataset.say; fixing.set(id, i.value); return; }
     const say = (verdict, critique = "") => api(`/api/clips/${encodeURIComponent(id)}/critique`, { verdict, critique });
-    // The wall isn't redrawn while a clip plays, so stop them all or nothing would seem to happen.
-    if (["fix", "nofix", "sendfix", "perfect", "trash"].includes(b.dataset.do)) for (const v of $("wall").querySelectorAll("video")) v.pause();
+    // A card isn't swapped while its clip plays, so stop them all or nothing would seem to happen.
+    if (b.dataset.do !== "post") for (const v of $("wall").querySelectorAll("video")) v.pause();
     switch (b.dataset.do) {
       case "fix": fixing.set(id, ""); draw(); c = document.querySelector(`.card[data-clip="${CSS.escape(id)}"] input`); c?.focus(); return;
       case "nofix": fixing.delete(id); return draw();
-      case "sendfix": { const t = (fixing.get(id) || "").trim(); if (!t) return toast("Say what should change first."); await say("RE_EDIT", t); fixing.delete(id); b.blur(); toast("Fixing it. New clips will start this way too."); return load(); }
+      case "sendfix": { const t = (fixing.get(id) || "").trim(); if (!t) return toast("Say what should change first."); b.disabled = true; try { await say("RE_EDIT", t); } finally { b.disabled = false; } fixing.delete(id); document.activeElement?.blur(); toast("Fixing it. New clips will start this way too."); return load(); }
       case "post": return openPost(W.clips.find((x) => x.id === id));
       case "name": return openNamer(W.clips.find((x) => x.id === id));
       case "voice": return openVoices(W.clips.find((x) => x.id === id));
       case "words": case "look": case "shape": case "extras": case "older": return window.cutloop.change(b.dataset.do, W.clips.find((x) => x.id === id), b);
       case "perfect": await say("APPROVE"); return load();
-      case "trash": await say("TRASH"); toast("Thrown away."); return load();
+      case "trash": {
+        const r = await say("TRASH"), up = Array.isArray(r.still_up) ? r.still_up.filter((x) => typeof x === "string") : [];
+        if (up.length) toast(`Thrown away, but it may still go out on ${up.join(", ")}. Take it down there yourself.`, 12000); else toast("Thrown away.");
+        return load();
+      }
+      case "why": return openMissed(b.dataset.id);
     }
   }
 
   // ------------------------------------------------------------ big player: watch, trim, rate, next
   const D = $("player"), V = $("pv");
   let cur = null, a = 0, b = 0, pask = null;
+  const isOpen = (k) => !!cur && key(cur) === k;
   function open(m) {
     stopHover(); cur = m; a = m.start; b = m.end; pask = asking.get(key(m)) || null;
-    const dur = W.vods.find((v) => v.id === m.vod_id)?.duration || m.end + 30, lo = Math.max(0, m.start - 30), hi = Math.min(dur, m.end + 30);
+    const dur = W.vods.find((v) => v.id === m.vod_id)?.duration || m.end + 30, room = m.found ? 90 : 30, lo = Math.max(0, m.start - room), hi = Math.min(dur, m.end + room);
     for (const r of [$("tA"), $("tB")]) { r.min = lo; r.max = hi; }
-    $("pTitle").textContent = `Clip at ${time(m.start)}`; $("pText").textContent = m.text ? `“${m.text}”` : ""; $("pWhy").innerHTML = why(m);
-    D.querySelector(".rate").hidden = !!m.found;  // only suggestions can be rated
+    $("pTitle").textContent = m.at !== undefined ? `Your own clip at ${time(m.at)}` : `Clip at ${time(m.start)}`; $("pText").textContent = m.text ? `“${m.text}”` : ""; $("pWhy").innerHTML = why(m);
+    D.querySelector(".rate").hidden = D.querySelector(".keys").hidden = !!m.found;  // only suggestions can be rated
+    $("pOwn").hidden = !m.found;
     const src = `/media/vod/${encodeURIComponent(m.vod_id)}`;
-    if (V.dataset.src !== src) { V.dataset.src = src; V.src = `${src}#t=${a}`; } else V.currentTime = a;
+    $("pNo").hidden = true;
+    if (V.dataset.src !== src || V.error) { V.dataset.src = src; V.src = `${src}#t=${a}`; } else { V.currentTime = a; noPicture(); }
     reasonsBox(); trimmed(); if (!D.open) D.showModal();
-    V.play().catch(() => playIcon()); $("pMake").focus({ preventScroll: true });
+    D.scrollTop = D.querySelector(".pside").scrollTop = 0;
+    V.play().catch(() => playIcon()); $("pPlay").focus({ preventScroll: true });
+  }
+  /** Some computers play the sound of a video they can't draw, and say nothing about it. */
+  function noPicture() {
+    if (!V.error && (V.readyState < 1 || V.videoWidth)) { $("pNo").hidden = true; return; }
+    const src = V.dataset.src, say = (text) => { if (V.dataset.src === src) $("pNoSay").textContent = text; };
+    say("This computer can't show this kind of video. You can still make the clip.");
+    $("pNo").hidden = false; $("pNoPic").src = `${src}/frame?t=${(+cur.peak).toFixed(1)}`;
+    if (V.error) fetch(src, { headers: { Range: "bytes=0-0" } }).then((r) => { r.body?.cancel(); if (r.status === 401) lock(); else if (r.status === 404) say("This stream's video file is gone, so it can't be played or clipped."); else if (r.status >= 500) say(gone); }).catch(() => say(gone));
   }
   function reasonsBox() { $("pReasons").innerHTML = pask ? askBox(key(cur), pask, true) : ""; }
   function trimmed(seek) {
     $("tA").value = a; $("tB").value = b; $("oA").textContent = time(a); $("oB").textContent = time(b);
-    const d = b - a, dl = d - (cur.end - cur.start); $("pLen").textContent = `${d.toFixed(1)} seconds${Math.abs(dl) >= 0.5 ? `, ${Math.abs(dl).toFixed(1)} ${dl > 0 ? "longer" : "shorter"} than suggested` : ""}`;
+    const d = b - a, dl = d - (cur.end - cur.start); $("pLen").textContent = `${d.toFixed(1)} seconds${!cur.found && Math.abs(dl) >= 0.5 ? `, ${Math.abs(dl).toFixed(1)} ${dl > 0 ? "longer" : "shorter"} than suggested` : ""}`;
     if (seek !== undefined) V.currentTime = seek;
   }
   $("tA").addEventListener("input", (e) => { a = Math.min(+e.target.value, b - 1); trimmed(a); });
@@ -355,35 +504,41 @@
       await judge(cur, "clear");
       asking.delete(k);
       // The player may have been closed or moved on while waiting.
-      if (cur && key(cur) === k) { pask = null; reasonsBox(); }
+      if (isOpen(k)) { pask = null; reasonsBox(); }
       draw();
     }
     if (act === "done") return pdone();
   }));
-  const pdone = async () => { if (await finishAsk(key(cur), $("pReasons").querySelector("input").value)) next(1); };
+  const pdone = async () => { const k = key(cur); if (await finishAsk(k, $("pReasons").querySelector("input").value)) { if (isOpen(k)) next(1); else draw(); } };
   function close() { D.close(); }
-  D.addEventListener("close", () => { V.pause(); if (cur) draw(); cur = null; });
+  D.addEventListener("close", () => {
+    V.pause(); if (!cur) return;
+    const k = key(cur); cur = null; draw();
+    if (document.activeElement === document.body) [...$("wall").children].find((n) => n.row === k)?.querySelector("button")?.focus({ preventScroll: true });
+  });
   $("pClose").addEventListener("click", close);
   function next(dir) {
     if (!cur) return;
     if (cur.found) return close();
-    const list = W.moments.filter((m) => (!stream || m.vod_id === stream) && (m === cur || m.state === (tab === "clips" ? "new" : tab))).sort((x, y) => (y.score ?? 0) - (x.score ?? 0) || x.start - y.start);
-    const i = list.indexOf(cur), n = list[i + dir] || (dir > 0 && cur.state !== tab ? list.find((m) => m !== cur) : null);
+    const pile = ["good", "bad"].includes(tab) ? tab : "new";
+    // The open one is always in the list, even when a refresh took it off the wall.
+    const list = [cur, ...W.moments.filter((m) => (!stream || m.vod_id === stream) && !isOpen(key(m)) && m.state === pile)].sort((x, y) => (y.score ?? 0) - (x.score ?? 0) || x.start - y.start);
+    const i = list.indexOf(cur), n = list[i + dir] || (dir > 0 && cur.state !== pile ? list.find((m) => m !== cur) : null);
     if (n) open(n); else { close(); toast("That's all of them."); }
   }
   // One press at a time, so a double click can't make two clips. The player may be closed or moved on while it's sending.
   // It stays locked a moment longer, or the second click of a quick double click would land on the next clip.
   let sending = false;
   const once = (fn) => guard(async () => { if (sending || !cur) return; sending = true; try { await fn(cur); } finally { setTimeout(() => { sending = false; }, 350); } });
-  const pBad = once(async (m) => { if (pask || m.found) return; await judge(m, "bad"); const box = { reasons: [], note: "" }; asking.set(key(m), box); if (cur !== m) return draw(); pask = box; reasonsBox(); $("pReasons").scrollIntoView({ block: "nearest" }); });
-  const pGood = once(async (m) => { if (m.found) return; asking.delete(key(m)); await judge(m, "good"); if (cur === m) next(1); else draw(); });
-  const pMake = once(async (m) => { asking.delete(key(m)); await make(m, a, b, document.querySelector("[name=layout]:checked").value); if (cur === m) next(1); });
+  const pBad = once(async (m) => { if (pask || m.found) return; await judge(m, "bad"); const box = { reasons: [], note: "" }; asking.set(key(m), box); if (!isOpen(key(m))) return draw(); pask = box; reasonsBox(); $("pReasons").scrollIntoView({ block: "nearest" }); });
+  const pGood = once(async (m) => { if (m.found) return; asking.delete(key(m)); await judge(m, "good"); if (isOpen(key(m))) next(1); else draw(); });
+  const pMake = once(async (m) => { asking.delete(key(m)); await make(m, a, b, document.querySelector("[name=layout]:checked").value); if (isOpen(key(m))) next(1); });
   $("pBad").addEventListener("click", pBad); $("pGood").addEventListener("click", pGood); $("pMake").addEventListener("click", pMake);
   const playIcon = () => $("pPlay").classList.toggle("paused", V.paused);
   $("pPlay").addEventListener("click", () => (V.paused ? V.play().catch(() => {}) : V.pause()));
   V.addEventListener("play", playIcon); V.addEventListener("pause", playIcon);
   V.addEventListener("timeupdate", () => { if (cur && !V.seeking && (V.currentTime >= b || V.currentTime < a - 0.6)) V.currentTime = a; });
-  V.addEventListener("error", () => { if (cur) toast("This browser can't play that video file. You can still make the clip.", 7000); });
+  for (const on of ["loadedmetadata", "error"]) V.addEventListener(on, () => { if (cur) noPicture(); });
   // The same keys work on the wall: arrows pick a card, letters rate it.
   document.addEventListener("keydown", (e) => {
     if (!W || document.querySelector("dialog[open]") || e.ctrlKey || e.metaKey || e.altKey || e.target.matches("input,textarea,select,video") || !["new", "good", "bad"].includes(tab)) return;
@@ -392,12 +547,11 @@
     if (k === "ArrowRight" || k === "ArrowLeft") { e.preventDefault(); const c = cards[i < 0 ? 0 : Math.max(0, Math.min(cards.length - 1, i + (k === "ArrowRight" ? 1 : -1)))]; c.querySelector(".shot").focus(); c.scrollIntoView({ block: "nearest" }); return; }
     const b = now && { g: "good", b: "bad", m: "make", u: "undo" }[k]; if (!b) return;
     const btn = now.querySelector(`[data-do="${b}"]`); if (!btn) return;
-    e.preventDefault(); btn.click();
-    if (b === "bad") setTimeout(() => [...document.querySelectorAll(".card")].find((c) => c.dataset.k === now.dataset.k)?.querySelector(".chips button")?.focus(), 150);
-    else setTimeout(() => $("wall").querySelectorAll(".card[data-k] .shot")[Math.min(i, cards.length - 2)]?.focus(), 420);
+    e.preventDefault(); askNext = b === "bad" ? now.dataset.k : ""; btn.click();
   });
   document.addEventListener("keydown", (e) => {
     if (!D.open || e.ctrlKey || e.metaKey || e.altKey || e.target.matches("input")) return;
+    if (e.key === " " && e.target !== $("pPlay") && e.target.closest("button,a,summary")) return;  // Space presses the button it's on
     const f = { g: pGood, b: pBad, m: pMake, ArrowRight: () => next(1), ArrowLeft: () => next(-1), " ": () => $("pPlay").click() }[e.key.length === 1 ? e.key.toLowerCase() : e.key];
     if (f) { e.preventDefault(); if (!e.repeat) f(); }
   });
@@ -458,7 +612,7 @@
   $("vHear").addEventListener("click", vguard(async () => {
     const b = $("vHear"); b.disabled = true; b.textContent = "One second";
     try {
-      const r = await fetch("/api/wall/voices/preview", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider: vp, voice: $("vVoice").value, text: (vclip && $("vText").value.trim()) || "No way that just happened. Watch this." }) });
+      const r = await reach("/api/wall/voices/preview", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider: vp, voice: $("vVoice").value, text: (vclip && $("vText").value.trim()) || "No way that just happened. Watch this." }) });
       if (r.status === 401) { VD.close(); return lock(); }
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "That didn't work. Try again.");
       if (vurl) URL.revokeObjectURL(vurl);
@@ -483,7 +637,14 @@
   const uploads = { youtube: "https://www.youtube.com/upload", tiktok: "https://www.tiktok.com/upload", instagram: "https://www.instagram.com/" };
   const day = (t) => { const d = new Date(t * 1000), n = new Date(), o = Math.round((new Date(d).setHours(0, 0, 0, 0) - n.setHours(0, 0, 0, 0)) / 864e5); return o === 0 ? "Today" : o === 1 ? "Tomorrow" : o === -1 ? "Yesterday" : d.toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" }); };
   const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  const lined = (c) => { const p = P.posts.filter((x) => x.clip_id === c.id && x.status !== "failed").sort((x, y) => y.when - x.when)[0]; return p ? `<span class="stamp wide">${p.status === "posted" ? `Posted to ${esc(places[p.platform] || p.account)}` : p.status === "ready" ? `Ready for ${esc(places[p.platform] || p.account)}` : `${esc(day(p.when))}, ${esc(clock(p.when))}`}</span>` : ""; };
+  // Posts that didn't go out, or might not have, and that no later try has made up for.
+  const isBad = (p) => p.status === "failed" || p.status === "unknown";
+  const missed = () => P.posts.filter((p) => isBad(p) && !P.posts.some((q) => q !== p && !isBad(q) && q.clip_id === p.clip_id && q.platform === p.platform && q.account === p.account && q.when >= p.when));
+  const lined = (c) => {
+    const bad = missed().find((x) => x.clip_id === c.id);
+    if (bad) return `<button class="stamp wide missed" type="button" data-do="why" data-id="${esc(bad.id)}">${bad.status === "failed" ? "Didn't post to" : "May not have posted to"} ${esc(places[bad.platform] || bad.account)}</button>`;
+    const p = P.posts.filter((x) => x.clip_id === c.id && !isBad(x)).sort((x, y) => y.when - x.when)[0]; return p ? `<span class="stamp wide">${p.status === "posted" ? `Posted to ${esc(places[p.platform] || p.account)}` : p.status === "ready" ? `Ready for ${esc(places[p.platform] || p.account)}` : `${esc(day(p.when))}, ${esc(clock(p.when))}`}</span>` : "";
+  };
   const via = (p) => (p.service === "reminder" ? `${places[p.platform]}, you tap Post` : `${places[p.platform] || p.account}: ${p.account}${p.service_name ? `, by ${p.service_name}` : ""}`);
 
   function status(p) {
@@ -504,7 +665,7 @@
   function postRow(p) {
     const b = (what, label, c = "quiet") => `<button class="${c}" type="button" data-post="${what}">${label}</button>`;
     const act = { scheduled: b("cancel", "Cancel"), handed: b("cancel", "Cancel"), ready: b("help", "Post it", "btn go") + b("cancel", "Skip"), failed: b("again", "Try again") + b("cancel", "Remove"), unknown: b("done", "It's posted") + b("again", "Try again") + b("cancel", "Remove"), posted: (/^https:/.test(p.url) ? `<a class="quiet" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">Watch it</a>` : "") + (counting === p.id ? "" : b("count", p.seen?.views == null ? "Add views" : "Update views")) }[p.status] || "";
-    return `<li class="post" data-id="${esc(p.id)}"><time>${esc(p.status === "posted" ? new Date(p.when * 1000).toLocaleDateString([], { month: "short", day: "numeric" }) : clock(p.when))}</time>${p.thumb ? `<img loading="lazy" alt="" src="${esc(p.thumb)}">` : "<span></span>"}<div><b>${esc(p.title || p.clip_title || "A clip that was deleted")}</b><small>${esc(via(p))}</small>${p.seen?.views == null || counting === p.id ? status(p) : ""}${seen(p)}</div><div class="do">${act}</div></li>`;
+    return `<li class="post" data-id="${esc(p.id)}"><time>${esc(p.status === "posted" || isBad(p) ? new Date(p.when * 1000).toLocaleDateString([], { month: "short", day: "numeric" }) : clock(p.when))}</time>${p.thumb ? `<img loading="lazy" alt="" src="${esc(p.thumb)}">` : "<span></span>"}<div><b>${esc(p.title || p.clip_title || "A clip that was deleted")}</b><small>${esc(via(p))}</small>${p.seen?.views == null || counting === p.id ? status(p) : ""}${p.older_version === true ? "<small>This went out before your latest change to the clip.</small>" : ""}${seen(p)}</div><div class="do">${act}</div></li>`;
   }
   function topPosts(done) {
     const t = P.top; if (!t || !done.length) return "";
@@ -516,21 +677,40 @@
   function drawCal() {
     $("cal").hidden = tab !== "posts"; if (tab !== "posts") return;
     if ($("cal").contains(document.activeElement) && document.activeElement.matches("input")) return;
-    const open = P.posts.filter((p) => p.status !== "posted").sort((x, y) => x.when - y.when), done = P.posts.filter((p) => p.status === "posted").sort((x, y) => y.when - x.when);
+    const bad = missed(), open = P.posts.filter((p) => p.status !== "posted" && !bad.includes(p)).sort((x, y) => x.when - y.when), done = P.posts.filter((p) => p.status === "posted").sort((x, y) => y.when - x.when);
     const days = []; for (const p of open) { const d = day(p.when); if (days.at(-1)?.[0] !== d) days.push([d, []]); days.at(-1)[1].push(p); }
     const on = P.services.filter((s) => s.connected && s.id !== "reminder").map((s) => s.name);
-    $("cal").innerHTML = `<div class="top2"><span>${on.length ? `Posting with ${esc(on.join(", "))} and free reminders.` : "Using free reminders. Connect a service to have clips post by themselves."}</span><button class="btn" type="button" id="calServices">Connect services</button></div>`
-      + (days.map(([d, l]) => `<section><h3>${esc(d)}</h3><ul>${l.map(postRow).join("")}</ul></section>`).join("") || `<p class="empty">Nothing lined up. Tap Post it on a finished clip.</p>`)
+    fill($("cal"), `<div class="top2"><span>${on.length ? `Posting with ${esc(on.join(", "))} and free reminders.` : "Using free reminders. Connect a service to have clips post by themselves."}</span><button class="btn" type="button" id="calServices">Connect services</button></div>`
+      + (bad.length ? `<section><h3>Needs you</h3><ul>${bad.map(postRow).join("")}</ul></section>` : "")
+      + (days.map(([d, l]) => `<section><h3>${esc(d)}</h3><ul>${l.map(postRow).join("")}</ul></section>`).join("") || (bad.length ? "" : `<p class="empty">Nothing lined up. Tap Post it on a finished clip.</p>`))
       + topPosts(done)
-      + (done.length ? `<section><h3>Posted</h3><ul>${done.slice(0, 40).map(postRow).join("")}</ul></section>` : "");
+      + (done.length ? `<section><h3>Posted</h3><ul>${done.slice(0, 40).map(postRow).join("")}</ul></section>` : ""));
   }
-  let told = new Set();
+  let told = new Set(), toldBad = null;
+  const hushed = (name) => (store.get(name) || "").split(",").filter(Boolean);
+  const hush = (name, ids) => store.set(name, [...new Set([...hushed(name), ...ids])].slice(-200).join(","));
+  const unread = () => { const quiet = hushed("cl.hushposts"); return missed().filter((p) => !quiet.includes(p.id)); };
+  function drawMissed() {
+    const l = unread();
+    $("missed").hidden = !l.length;
+    if (l.length) fill($("missed"), `<span><b>${plural(l.length, "post")}</b> ${l.every((p) => p.status === "failed") ? "didn't go out." : "may not have gone out."}</span><button class="btn" type="button" data-why="1">See why</button><button class="quiet" type="button" data-hush="1">Dismiss</button>`);
+    // Only what went wrong while the page was open pops up, not old news on every visit.
+    if (toldBad && "Notification" in window && isSecureContext && Notification.permission === "granted") for (const x of l) if (!toldBad.has(x.id)) { try { new Notification(x.status === "failed" ? "A post didn't go out" : "A post may not have gone out", { body: `${x.title || x.clip_title || "A clip"} on ${places[x.platform] || x.account}.`, icon: "/static/icon.svg", tag: x.id }).onclick = () => { window.focus(); openMissed(x.id); }; } catch { /* some phones don't allow it */ } }
+    toldBad = new Set(missed().map((x) => x.id));
+  }
+  function openMissed(id) {
+    tab = "posts"; draw();
+    const row = [...$("cal").querySelectorAll(".post")].find((x) => x.dataset.id === id) || $("cal");
+    row.scrollIntoView({ block: "center" }); row.querySelector("button")?.focus({ preventScroll: true });
+  }
+  $("missed").addEventListener("click", (e) => { if (e.target.dataset.why) openMissed(unread()[0]?.id); else if (e.target.dataset.hush) { hush("cl.hushposts", missed().map((p) => p.id)); drawMissed(); } });
   function drawDue() {
+    drawMissed();
     const l = P.posts.filter((p) => p.status === "ready");
     $("due").hidden = !l.length;
     if (!l.length) return;
     const can = "Notification" in window && isSecureContext, p = l[0];
-    $("due").innerHTML = `<span><b>${esc(p.title)}</b> is ready for ${esc(places[p.platform])}${l.length > 1 ? `, and ${plural(l.length - 1, "more")}` : ""}.</span><button class="btn" type="button" data-help="${esc(p.id)}">Post it</button>${can && Notification.permission === "default" ? `<button class="quiet" type="button" data-allow="1">Pop up when it's time</button>` : ""}`;
+    fill($("due"), `<span><b>${esc(p.title)}</b> is ready for ${esc(places[p.platform])}${l.length > 1 ? `, and ${plural(l.length - 1, "more")}` : ""}.</span><button class="btn" type="button" data-help="${esc(p.id)}">Post it</button>${can && Notification.permission === "default" ? `<button class="quiet" type="button" data-allow="1">Pop up when it's time</button>` : ""}`);
     if (can && Notification.permission === "granted") for (const x of l) if (!told.has(x.id)) { try { const n = new Notification("Time to post", { body: `${x.title} is ready for ${places[x.platform]}.`, icon: "/static/icon.svg", tag: x.id }); n.onclick = () => { window.focus(); openHelp(x.id); }; } catch { /* some phones don't allow it */ } }
     told = new Set(l.map((x) => x.id));
   }
@@ -695,7 +875,7 @@
     catch { getSelection().selectAllChildren($("hWords")); toast("Press Ctrl+C to copy the words."); }
   });
   $("hShare").addEventListener("click", guard(async () => {
-    const f = new File([await (await fetch(hp.video)).blob()], $("hSave").download, { type: "video/mp4" });
+    const f = new File([await (await reach(hp.video)).blob()], $("hSave").download, { type: "video/mp4" });
     try { await navigator.share({ files: [f], text: $("hWords").textContent }); } catch (e) { if (e.name !== "AbortError") throw new Error("Sharing didn't work here. Save the video instead."); }
   }));
   $("hDone").addEventListener("click", guard(async () => { await api(`/api/wall/posting/${encodeURIComponent(hp.id)}/done`, {}); H.close(); toast("Nice. Marked as posted."); load(); }));
@@ -746,7 +926,7 @@
     let u = $("link").value.trim(); if (!u) return $("link").focus();
     if (!/^https?:\/\//i.test(u) && /^[\w-]+(\.[\w-]+)+\//.test(u)) u = `https://${u}`;
     $("addBtn").disabled = true;
-    try { await api("/api/wall/add", { channel: W.channel, url: u }); $("link").value = ""; tab = "new"; load(); } finally { $("addBtn").disabled = false; }
+    try { const d = await api("/api/wall/add", { channel: W.channel, url: u }); $("link").value = ""; tab = "new"; chose = false; if (d.vod_id) asked.add(d.vod_id); load(); } finally { $("addBtn").disabled = false; }
   }));
   $("pick").addEventListener("click", () => $("file").click());
   $("file").addEventListener("change", () => { if ($("file").files[0]) send($("file").files[0]); $("file").value = ""; });
@@ -758,7 +938,7 @@
     const tick = () => { live.set(id, j); drawJobs(); };
     tick(); x.open("POST", "/api/vods/upload");
     x.upload.onprogress = (e) => { if (e.lengthComputable) { j.pct = (e.loaded / e.total) * 100; tick(); } };
-    x.onloadend = () => { live.delete(id); if (x.status >= 200 && x.status < 300) return load(); let m = "The upload stopped. Try again."; try { m = JSON.parse(x.responseText).error || m; } catch { /* not JSON */ } failed.set(id, m); drawJobs(); };
+    x.onloadend = () => { live.delete(id); if (x.status >= 200 && x.status < 300) { chose = false; try { asked.add(JSON.parse(x.responseText).vod.id); } catch { /* it still shows up */ } return load(); } let m = "The upload stopped. Try again."; try { m = JSON.parse(x.responseText).error || m; } catch { /* not JSON */ } failed.set(id, m); drawJobs(); };
     x.send(fd);
   }
   const heroEl = document.querySelector(".hero");
@@ -766,18 +946,26 @@
   document.addEventListener("dragleave", (e) => { if (!e.relatedTarget) heroEl.classList.remove("drag"); });
   document.addEventListener("drop", (e) => { heroEl.classList.remove("drag"); const f = e.dataTransfer?.files[0]; if (f && W) { e.preventDefault(); send(f); } });
 
-  $("tabs").addEventListener("click", (e) => { const t = e.target.closest("[data-tab]"); if (t) { tab = t.dataset.tab; t.blur(); draw(); } });
-  $("streams").addEventListener("click", (e) => { const t = e.target.closest("[data-stream]"); if (t) { stream = t.dataset.stream; draw(); } });
+  $("tabs").addEventListener("click", (e) => { const t = e.target.closest("[data-tab]"); if (t) { tab = t.dataset.tab; draw(); } });
+  $("streams").addEventListener("click", (e) => { const t = e.target.closest("[data-stream]"); if (t) { stream = t.dataset.stream; chose = true; draw(); } });
   $("resort").addEventListener("click", guard(async () => {
     $("resort").disabled = true;
     try { const d = await api(`/api/wall/resort?channel=${encodeURIComponent(W.channel)}`, {}); taught = 0; asking.clear(); show(d.wall); toast(d.skipped ? `Re-sorted. ${plural(d.skipped, "older stream")} must be scanned again first.` : "Re-sorted to your taste."); } finally { $("resort").disabled = false; }
   }));
+  $("more").addEventListener("click", guard(async () => {
+    const b = $("more"); b.disabled = true; b.textContent = "Looking";
+    try {
+      const d = await api(`/api/wall/resort?channel=${encodeURIComponent(W.channel)}`, {}); taught = 0; show(d.wall);
+      if (!pool("new").length) toast(d.skipped ? `${plural(d.skipped, "older stream")} must be scanned again first.` : "That's everything worth showing for now.", 7000);
+      else $("wall").querySelector("button")?.focus({ preventScroll: true });
+    } finally { b.disabled = false; b.textContent = "Show me more"; }
+  }));
   $("channel").addEventListener("change", (e) => {
     let c = e.target.value;
     if (c === "+") return location.assign("/start");
-    store.set("cl.channel", c); stream = ""; taught = 0; asking.clear(); load();
+    store.set("cl.channel", c); stream = ""; chose = false; taught = 0; asking.clear(); load();
   });
-  $("setup").addEventListener("click", guard(async (e) => { const b = e.target.closest("[data-install]"); if (!b) return; b.disabled = true; await api("/api/setup/install", { components: [b.dataset.install] }); toast("Installing. Progress is shown above the wall."); load(); }));
+  $("setup").addEventListener("click", guard(async (e) => { const b = e.target.closest("[data-install]"); if (!b) return; b.disabled = true; try { await api("/api/setup/install", { components: [b.dataset.install] }); } finally { b.disabled = false; } toast("Installing. Progress is shown above the wall."); load(); }));
   const dropVod = guard(async (id) => {
     const v = W.vods.find((x) => x.id === id); if (!v) return;
     if (!confirm(`Delete “${v.title || "this stream"}” and its downloaded video?\n\nFinished clips stay, but they can't be fixed any more without it.`)) return;
@@ -791,7 +979,7 @@
   $("twForm").addEventListener("submit", guard(async (e) => { e.preventDefault(); const name = $("twName").value.trim(); await api("/api/wall/twitch", { channel: W.channel, name, vod_id: name ? hero().id : "" }); twOpen(false); toast(name ? "Looking for the clips viewers made." : "Forgot it."); load(); }));
   $("dropStream").addEventListener("click", () => dropVod(hero().id));
   $("rescan").addEventListener("click", () => rescan(hero().id));
-  $("work").addEventListener("click", (e) => { const d = e.target.dataset; if (d.dismiss) { failed.delete(d.dismiss); drawJobs(); } else if (d.retry) rescan(d.retry); else if (d.dropvod) dropVod(d.dropvod); });
+  $("work").addEventListener("click", (e) => { const d = e.target.dataset; if (d.dismiss) { failed.delete(d.dismiss); hush("cl.hushjobs", [d.dismiss]); drawJobs(); } else if (d.retry) rescan(d.retry); else if (d.dropvod) dropVod(d.dropvod); });
   $("edits").addEventListener("click", guard(async (e) => { const k = e.target.dataset.forget; if (k) { W.taste = (await api("/api/wall/forget", { channel: W.channel, what: k })).taste; drawRail(); } }));
   $("forgetAll").addEventListener("click", guard(async () => { if (!confirm("Forget every Good and Bad on this channel? This can't be undone.")) return; await api("/api/wall/forget", { channel: W.channel, what: "moments" }); taught = 0; asking.clear(); load(); }));
   $("likeAdd").addEventListener("submit", guard(async (e) => { e.preventDefault(); let u = $("likeUrl").value.trim(); if (!u) return; if (!/^https?:\/\//i.test(u)) u = `https://${u}`; await api("/api/wall/like", { channel: W.channel, url: u }); $("likeUrl").value = ""; load(); }));
@@ -802,24 +990,43 @@
   $("watchToggle").addEventListener("click", guard(() => watch({ enabled: !W.watch.enabled })));
 
   // ------------------------------------------------------------ live updates
-  let ES;
+  let ES, up = false, tries = 0, hidAt = 0;
+  // The page's only retry timer. It waits for CutLoop to open, then for live updates to come back.
+  let liveT = 0;
+  const later = (fn, ms) => { clearTimeout(liveT); liveT = setTimeout(() => { liveT = 0; fn(); }, ms); };
+  const calmer = (first, most) => Math.min(most, first * 2 ** Math.min(tries++, 5));
+  const liveSay = (ok, text) => { $("live").classList.toggle("on", ok); $("live").textContent = text; };
+  // Live updates are off, so look by hand. A web address in between can cut them for good, or hold them back.
+  async function check() {
+    if (document.hidden) return;      // goes on when somebody looks at the page again
+    if (ES.readyState === EventSource.CLOSED) listen();
+    let ok = true;
+    try { await refresh(); } catch { ok = false; }
+    if (up || $("app").hidden) return;
+    liveSay(false, ok ? "Checking now and then" : "Lost connection");
+    later(check, calmer(5000, live.size ? 15000 : 60000));
+  }
   function listen() {
-    ES?.close(); ES = new EventSource("/api/events");
-    const on = (ok) => { $("live").classList.toggle("on", ok); $("live").textContent = ok ? "Running" : "Lost connection"; };
-    ES.addEventListener("hello", () => { on(true); soon(); });
-    ES.onerror = () => on(false);
+    ES?.close(); up = false;
+    const es = ES = new EventSource("/api/events");
+    later(check, 8000);               // in case nothing ever comes through
+    ES.addEventListener("hello", () => { up = true; tries = 0; clearTimeout(liveT); liveT = 0; noHover.clear(); liveSay(true, "Running"); soon(); });
+    ES.onerror = () => { if (es !== ES || $("app").hidden) return; if (up) liveSay(false, "Lost connection"); up = false; if (!liveT) later(check, calmer(5000, 15000)); };
     ES.addEventListener("job", (e) => {
       const d = JSON.parse(e.data).data; if (!W || !d?.job_id) return;
+      failed.delete(d.job_id);        // it's being tried again
       if (d.status === "running" || d.status === "queued") {
         const known = live.get(d.job_id);
         if (!known) return soon();
         Object.assign(known, { status: d.status, pct: d.pct ?? known.pct, text: d.text || known.text });
-        if (!$("app").hidden) drawJobs();
-        return;
+        return tick(known);
       }
       live.delete(d.job_id);
       if (d.status === "failed" && d.kind !== "vod_harvest") failed.set(d.job_id, `${kindName[d.kind] || "A job"} didn't work: ${d.error || d.text || "unknown problem"}`);
+      if (d.status === "done" && failed.size) pastFailures().catch(() => {});
       if (d.status === "done" && d.kind === "import_render") toast("Clip finished. It's under Finished.");
+      const c = W.clips.find((x) => x.id === d.clip_id);
+      if (d.status === "done" && c && (d.kind === "critique" || d.kind === "manual_edit")) toast(d.result?.clip ? `“${c.title}” is updated.` : "Nothing needed changing.");
       soon();
     });
     for (const k of ["vod", "clip", "watch", "posting", "calm", "lagged"]) ES.addEventListener(k, soon);
@@ -827,14 +1034,55 @@
     ES.addEventListener("posting", guard(async (e) => { if (JSON.parse(e.data).data?.status === "connected" && S.open) { await openServices(); if (O.open) drawWhere(picked().map((x) => x.id)); } }));
   }
   // For extras.js
-  window.cutloop = { $, api, toast, esc, guard, load, time, plural, store, open, make, state: () => W, busy: () => live.size, change: () => {} };
+  window.cutloop = { $, api, reach, toast, esc, guard, load, time, plural, store, open, make, state: () => W, busy: () => live.size, change: () => {} };
 
-  async function start() {
-    const st = await fetch("/api/auth/status").then((r) => r.json()).catch(() => null);
-    if (!st) { toast("CutLoop isn't answering. Is it still running?", 10000); return; }
-    if (!st.authenticated) return lock();
-    await load(); listen();
+  /** What went wrong in the last day, unless it was done again since. */
+  async function pastFailures() {
+    const { jobs = [] } = await api("/api/jobs?limit=60"), quiet = hushed("cl.hushjobs"), of = (j) => { const v = j.kind === "import_render" && j.payload?.vod; return v ? `${v.vod_id}|${v.start}|${v.end}` : j.clip_id; };
+    for (const j of jobs) {
+      if (!["import_render", "critique", "manual_edit"].includes(j.kind) || !["failed", "interrupted"].includes(j.status) || j.channel_slug !== W.channel) continue;
+      if (jobs.some((o) => o.created_at > j.created_at && o.kind === j.kind && of(o) === of(j))) { failed.delete(j.id); continue; }
+      if (j.finished_at < Date.now() / 1000 - 86400 || quiet.includes(j.id)) continue;
+      failed.set(j.id, `${kindName[j.kind]} didn't work: ${j.status === "interrupted" ? "CutLoop was closed before it finished" : j.error || "unknown problem"}`);
+    }
+    drawJobs();
   }
+
+  // ------------------------------------------------------------ opening the page
+  const here = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+  function waiting(title, text) { $("app").hidden = $("lock").hidden = true; $("down").hidden = false; $("downT").textContent = title; $("downS").textContent = text; }
+  let opening = false;
+  async function start() {
+    if (opening) return;
+    opening = true;
+    const slow = setTimeout(() => waiting("Opening CutLoop", "One moment."), 1500);
+    let trouble = "";
+    try {
+      const st = await fetch("/api/auth/status").then((r) => r.json()).catch(() => null);
+      if (typeof st?.authenticated !== "boolean") trouble = st?.error || gone;
+      else if (!st.authenticated) return lock();
+      else await refresh();
+    } catch (e) { if (e.message === "Locked") return; trouble = e.message; } finally { clearTimeout(slow); opening = false; }
+    if (trouble) {
+      if (trouble !== gone) waiting("CutLoop didn't open", trouble);
+      else if (here) waiting("CutLoop isn't running", "Open it on this computer and this page will carry on by itself.");
+      else waiting("Your PC isn't answering", "It may be off or asleep, or CutLoop may be closed. This page keeps checking.");
+      return later(() => { if (!document.hidden) start(); }, calmer(3000, 15000));
+    }
+    tries = 0; listen(); pastFailures().catch(() => {});
+    // Studio sends people here to connect an account.
+    if (location.hash === "#connect") { history.replaceState(null, "", location.pathname + location.search); guard(openServices)(); }
+  }
+  $("downGo").addEventListener("click", start);
+  const back = () => {
+    if (document.hidden) { hidAt = Date.now(); return; }
+    if (!$("down").hidden) return start();
+    if (!ES || $("app").hidden) return;
+    // After a long sleep the old connection can look fine and be dead.
+    if (!up) { tries = 0; later(check, 0); } else if (Date.now() - hidAt > 60000) listen();
+  };
+  document.addEventListener("visibilitychange", back);
+  addEventListener("pageshow", (e) => { if (e.persisted && ES && !$("app").hidden) listen(); });
   start();
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 })();
