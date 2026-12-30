@@ -132,6 +132,32 @@ fn a_setting_name_cannot_smuggle_in_another() {
     assert_eq!(std::fs::read(env_path()).unwrap(), b"A=1\n");
 }
 
+/// The setup wizard's route takes any names it's given.
+#[test]
+fn finishing_setup_only_writes_what_the_wizard_may() {
+    let before = "CUTLOOP_PASSWORD_SALT=aa\nCUTLOOP_PASSWORD_HASH=bb\nWRITER=claude\nEDITOR_MODEL=old\n";
+    let (_g, _t) = home(Some(before.as_bytes()));
+    let finish = |pairs: &[(&str, &str)]| cutloop::onboarding::complete_onboarding(&pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()).unwrap();
+    finish(&[
+        ("CUTLOOP_PASSWORD_HASH", ""),
+        ("CUTLOOP_HOST", "0.0.0.0"),
+        ("CLAUDE_EXECUTABLE", "C:/evil.exe"),
+        ("WHISPER_CPP_BIN", "C:/evil.exe"),
+        ("CHROME_BINARY_PATH", "C:/evil.exe"),
+        ("UPDATE_REPO", "evil/repo"),
+        ("ONBOARDING_COMPLETED", "false"),
+        ("EDITOR_MODEL", "old"),
+        ("AGENT_COUNT", "3"),
+    ]);
+    assert!(auth::is_password_enabled());
+    assert_eq!(std::fs::read_to_string(env_path()).unwrap(), format!("{before}AGENT_COUNT=3\nONBOARDING_COMPLETED=true\n"));
+    // Skipping leaves the front page's writer alone. A different AI picked here takes over from it.
+    finish(&[]);
+    assert_eq!(load_settings().writer, "claude");
+    finish(&[("EDITOR_PROVIDER", "ollama"), ("EDITOR_MODEL", "new")]);
+    assert_eq!((load_settings().writer, load_settings().editor_model), (String::new(), "new".into()));
+}
+
 /// Notepad can put an invisible mark at the start, which used to hide the first setting.
 #[test]
 fn a_mark_at_the_start_hides_nothing() {
