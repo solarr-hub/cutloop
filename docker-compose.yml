@@ -4,7 +4,14 @@ services:
     container_name: cutloop
     restart: unless-stopped
     ports:
-      - "8420:8420"
+      # Only this computer can open it. To use it from others on your network, set a password first,
+      # because without one anybody who can reach it can use it and lock you out:
+      #   docker compose run --rm cutloop cutloop set-password
+      # Then change this to "8420:8420" and run: docker compose up -d
+      - "127.0.0.1:8420:8420"
+    # environment:
+    #   # The clock in here is UTC until you set your own, and free times to post are picked by it.
+    #   TZ: America/Los_Angeles
     volumes:
       # Your settings, and the password once you set one. Make it first: cp .env.example .env
       - ./.env:/app/.env
