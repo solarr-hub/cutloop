@@ -1621,7 +1621,8 @@ pub fn signed_in(platform: &str) {
 
 fn signed_in_on(c: &Connection, column: &str, value: &str) {
     let held = format!("account_id IN (SELECT id FROM social_accounts WHERE needs_signin=1 AND {column}=?1)");
-    let _ = c.execute(&format!("UPDATE publish_schedule SET next_try=0, last_error='' WHERE status='scheduled' AND {held}"), params![value]);
+    // Now, not 0: a post that was waiting for a spot past its time would look late otherwise.
+    let _ = c.execute(&format!("UPDATE publish_schedule SET next_try=MIN(next_try,?2), last_error='' WHERE status='scheduled' AND {held}"), params![value, now_f64()]);
     let _ = c.execute(&format!("UPDATE social_accounts SET needs_signin=0 WHERE needs_signin=1 AND {column}=?1"), params![value]);
 }
 

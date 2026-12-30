@@ -39,6 +39,7 @@ async fn fake(State(w): State<W>, req: Request) -> Response {
     };
     let body = String::from_utf8_lossy(&axum::body::to_bytes(req.into_body(), 64 << 20).await.unwrap()).to_string();
     while matches!(uri.as_str(), "/uploads" | "/hook") && held(&w) {
+        w.lock().unwrap().set.insert("waiting", "yes".into());
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     let mut w = w.lock().unwrap();
@@ -1048,6 +1049,56 @@ async fn an_expired_sign_in_holds_one_line_until_its_connected_again() {
     assert!(until(&gone, "failed", 9001.0).await.last_error.contains("isn't connected any more"));
     db::set_post_service("buffer", None).unwrap();
     db::set_post_service("youtube", None).unwrap();
+}
+
+#[tokio::test]
+async fn signing_in_again_doesnt_make_a_waiting_post_late() {
+    let (_t, w, home) = turn().await;
+    const WA: &str = "waiting";
+    db::set_post_service("buffer", Some(&json!({"key": "good", "url": ""}))).unwrap();
+    let buf = account(WA, "w-buf", "buffer", "bufyt", json!({"service": "youtube", "organization_id": "org1"}), "");
+    // Its time came and went while it waited for a spot at Buffer. That doesn't make it late.
+    let id = line_up(&clip_in(WA, "W1", &home).id, &buf, db::now_f64() - 7.0 * 60.0 * MIN, json!({"title": "t"}));
+    db::set_post_next_try(&id, db::now_f64() + 600.0);
+    db::set_needs_signin(&buf.id);
+    db::signed_in("buffer");
+    posting::run_queue(db::now_f64()).await;
+    let p = db::get_scheduled_post(&id).unwrap();
+    assert_eq!(p.status, "handed", "{}", p.last_error);
+    assert_eq!(calls(&w, "createPost").len(), 1);
+    db::set_post_service("buffer", None).unwrap();
+}
+
+#[tokio::test]
+async fn a_no_to_the_old_key_doesnt_hold_the_new_one() {
+    let (_t, w, home) = turn().await;
+    let set = |k: &'static str, v: &str| w.lock().unwrap().set.insert(k, v.into());
+    const NK: &str = "newkey";
+    db::set_post_service("buffer", Some(&json!({"key": "badkey", "url": ""}))).unwrap();
+    let buf = account(NK, "k-buf", "buffer", "bufyt", json!({"service": "youtube", "organization_id": "org1"}), "");
+    set("hold", "yes");
+    let id = line_up(&clip_in(NK, "K1", &home).id, &buf, db::now_f64() + 9000.0, json!({"title": "t"}));
+    wait_for(&id, "the upload to reach Buffer", |_| w.lock().unwrap().set.contains_key("waiting")).await;
+    // Connected again while that upload is still going, and only then does the old key get its no.
+    db::set_post_service("buffer", Some(&json!({"key": "good", "url": ""}))).unwrap();
+    db::signed_in("buffer");
+    set("hold", "no");
+    wait_for(&id, "the new key to be used", |p| p.status == "handed").await;
+    assert!(!db::account_flags()[&buf.id].needs_signin);
+    db::set_post_service("buffer", None).unwrap();
+}
+
+#[tokio::test]
+async fn disconnecting_one_of_two_accounts_doesnt_choose_the_other() {
+    let (_t, _w, home) = turn().await;
+    const LE: &str = "left";
+    account(LE, "e-buf", "buffer", "bufyt", json!({"service": "youtube", "access_token": "k"}), "");
+    let own = account(LE, "e-own", "youtube", "UCe", json!({"service": "youtube", "client_id": "i", "client_secret": "s"}), "refresh");
+    let r = send(&app(), json_req("POST", "/api/wall/posting/disconnect", &json!({"service": "buffer", "channel": LE}))).await;
+    let st = body_json(r).await;
+    let left: Vec<_> = st["accounts"].as_array().unwrap().iter().filter(|a| a["service"] != "reminder").collect();
+    assert_eq!((left.len(), &left[0]["id"], &left[0]["auto_post"]), (1, &json!(own.id), &json!(false)));
+    assert!(publisher::auto_schedule_clip(&clip_in(LE, "LE1", &home), 2, 1).is_empty());
 }
 
 #[tokio::test]

@@ -551,6 +551,23 @@ async fn google_token(refresh: &str, creds: &Value) -> Result<String, Fail> {
     }
 }
 
+/// Everything an account signs in with right now, to tell whether that has changed.
+fn sign_in(account: &str) -> Option<(String, String, Option<Value>)> {
+    let a = db::get_social_account(account)?;
+    let creds = creds_of(&a);
+    Some((secret(&a.platform, &creds), refresh_of(&a, &creds), db::post_service(&a.platform)))
+}
+
+/// The service said no to this sign-in. Holds the account's line, unless somebody connected it again
+/// in the meantime: then the no was for the old one. Returns whether it's held.
+fn signed_out(account: &str, used: &Option<(String, String, Option<Value>)>) -> bool {
+    let same = sign_in(account) == *used;
+    if same {
+        db::set_needs_signin(account);
+    }
+    same
+}
+
 fn refresh_of(a: &SocialAccount, creds: &Value) -> String {
     let r = crate::auth::decrypt_secret(&a.refresh_token_enc).unwrap_or_default();
     if r.is_empty() { creds["refresh_token"].as_str().unwrap_or("").to_string() } else { r }
@@ -798,6 +815,7 @@ async fn send_cloud(p: &ScheduledPost, acc: &SocialAccount, clip: &ClipRecord, n
         return;
     }
     let p = &note_version(p, clip);
+    let used = sign_in(&acc.id);
     let out = hand_over(p, acc, clip).await;
     let log = |ok: bool, v: Value| db::log_publication(&clip.id, &acc.platform, &format!("account:{}", acc.account_name), if ok { "ok" } else { "failed" }, &v);
     // Did an earlier answer, or this one, get lost? Then the post may exist, and waiting for days isn't safe.
@@ -823,8 +841,8 @@ async fn send_cloud(p: &ScheduledPost, acc: &SocialAccount, clip: &ClipRecord, n
         }
         Err(SignIn(m)) if !lost => {
             // The rest of this account's line would only hear the same.
-            db::set_needs_signin(&acc.id);
-            try_later(p, p.attempts, &m, p.next_try);
+            let held = signed_out(&acc.id, &used);
+            try_later(p, p.attempts, if held { &m } else { "" }, p.next_try);
         }
         Err(Wait(m)) if !lost => {
             // Room opens when one of our own goes out. Everything else for this account waits too,
@@ -1009,6 +1027,7 @@ async fn check_handed(now: f64) {
         };
         let keep = |url: String| Sent { id: p.remote_post_id.clone(), url: if url.is_empty() { p.remote_url.clone() } else { url }, ..Default::default() };
         let name = service(&acc.platform).map_or("The service", |s| s.name);
+        let used = sign_in(&acc.id);
         match look(&p, &acc, now).await {
             Ok(Seen::Live(url)) => settle(&p, "posted", p.attempts, &p.last_error, &keep(url)),
             Ok(Seen::Bad(m)) => settle(&p, "failed", p.attempts, &if acc.platform == "youtube" { m } else { format!("{name} couldn't post it. It said: {m}") }, &keep(String::new())),
@@ -1022,7 +1041,7 @@ async fn check_handed(now: f64) {
                 settle(&p, status, p.attempts, &m, &keep(String::new()));
             }
             Err(SignIn(m)) => {
-                db::set_needs_signin(&acc.id);
+                signed_out(&acc.id, &used);
                 if days_late(&p) {
                     settle(&p, "unknown", p.attempts, &format!("{m} CutLoop couldn't check whether this went out, so look there before you try again."), &keep(String::new()));
                 } else {
@@ -1226,16 +1245,19 @@ fn save_account(service: &str, channel: &str, f: &Found, refresh: &str) -> Resul
     .map(|_| ())
 }
 
+/// Before accounts of a channel go away: one of two leaving doesn't choose the other. That's still up
+/// to a person.
+fn keep_unchosen(accounts: &[SocialAccount]) -> Result<(), String> {
+    auto_off(accounts).keys().try_for_each(|a| db::set_auto_post(a, false))
+}
+
 /// Bring a channel's list in line with what the service has now. Returns how many there are.
 async fn refresh_accounts(id: &str, channel: &str) -> Result<usize, Fail> {
     let found = find_accounts(id, &secret(id, &Value::Null)).await?;
     let all = db::list_social_accounts(Some(channel));
     let (gone, old): (Vec<_>, Vec<_>) = all.iter().filter(|a| a.platform == id).partition(|a| !found.iter().any(|f| f.external == a.external_id));
     if !gone.is_empty() {
-        // One of two going away doesn't choose the other. That's still up to a person.
-        for a in auto_off(&all).keys() {
-            db::set_auto_post(a, false).map_err(Stop)?;
-        }
+        keep_unchosen(&all).map_err(Stop)?;
     }
     for a in gone {
         db::delete_social_account(&a.id);
@@ -1690,13 +1712,19 @@ async fn api_disconnect(Json(b): Json<ConnectReq>) -> Response {
     if b.service == "reminder" || service(&b.service).is_none() {
         return fail("There's nothing to disconnect.");
     }
+    let gone: Vec<SocialAccount> = db::list_social_accounts(None).into_iter().filter(|a| a.platform == b.service).collect();
+    for c in gone.iter().map(|a| a.channel_slug.as_str()).collect::<std::collections::BTreeSet<_>>() {
+        if let Err(e) = keep_unchosen(&db::list_social_accounts(Some(c))) {
+            return fail(e);
+        }
+    }
     if let Err(e) = db::set_post_service(&b.service, None) {
         return fail(e);
     }
     if let Some(k) = [("buffer", "BUFFER_ACCESS_TOKEN"), ("zernio", "ZERNIO_API_KEY")].iter().find(|x| x.0 == b.service) {
         let _ = crate::config::save_env_updates(&HashMap::from([(k.1.to_string(), String::new())]));
     }
-    for a in db::list_social_accounts(None).into_iter().filter(|a| a.platform == b.service) {
+    for a in gone {
         db::delete_social_account(&a.id);
     }
     Json(state(&ch)).into_response()
