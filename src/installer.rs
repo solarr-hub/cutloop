@@ -155,11 +155,31 @@ pub fn extra_tool_dirs() -> Vec<PathBuf> {
     v
 }
 
+/// When a program lacks a part it needs, Windows puts a box on the screen and keeps the program waiting
+/// until somebody closes it. Without the box it ends right away and says why, so CutLoop can tell the
+/// person itself. Every program CutLoop starts takes this over from it.
+fn fail_quietly() {
+    #[cfg(windows)]
+    {
+        const NO_BOX: u32 = 1; // SEM_FAILCRITICALERRORS
+        // SAFETY: both only read or set a number that belongs to this process.
+        unsafe { SetErrorMode(GetErrorMode() | NO_BOX) };
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetErrorMode() -> u32;
+    fn SetErrorMode(mode: u32) -> u32;
+}
+
 /// Prepend the tool folders to `PATH` so tools installed later (while CutLoop runs) are found
 /// by every subprocess without a restart.
 ///
 /// Must be called once from `main()` before any other thread exists.
 pub fn prepare_tool_path() {
+    fail_quietly();
     let current = std::env::var_os("PATH").unwrap_or_default();
     let mut dirs = extra_tool_dirs();
     for p in std::env::split_paths(&current) {
@@ -396,9 +416,9 @@ pub fn uses_ollama(provider: &str) -> bool {
     provider.is_empty() || provider.eq_ignore_ascii_case("ollama")
 }
 
-/// The Ollama here.
+/// The Ollama here. An empty address was never anybody's choice.
 fn local_ollama(url: &str) -> bool {
-    url.contains("127.0.0.1:11434") || url.contains("localhost:11434")
+    url.is_empty() || url.contains("127.0.0.1:11434") || url.contains("localhost:11434")
 }
 
 /// Has the person set up an AI of their own to write with? Installing one here leaves it in charge.
@@ -1163,7 +1183,8 @@ enum Pull {
 impl Pull {
     fn of(e: String) -> Pull {
         let l = e.to_lowercase();
-        if l.contains("file does not exist") || l.contains("manifest unknown") || (l.contains("model") && l.contains("not found")) { Pull::Missing } else { Pull::Stopped(e) }
+        // A bad connection can also say something wasn't found, like the site's address.
+        if l.contains("file does not exist") || l.contains("manifest unknown") || (l.starts_with("model") && l.contains("not found")) { Pull::Missing } else { Pull::Stopped(e) }
     }
 }
 
@@ -1178,7 +1199,9 @@ const PATIENT: Patience = Patience { stall: STALL, pause: PAUSE };
 /// Pull one model with live progress (streams Ollama's NDJSON pull status).
 async fn pull_once(ctx: &JobCtx, ollama: &str, model: &str, from: f64, to: f64, stall: Duration) -> Result<(), Pull> {
     let stopped = |e: reqwest::Error| Pull::Stopped(e.to_string());
-    let mut resp = client().build().map_err(stopped)?.post(format!("{ollama}/api/pull")).json(&json!({"model": model, "stream": true})).send().await.map_err(stopped)?;
+    let nothing = |wait: Duration| Pull::Stopped(format!("nothing moved for {} s", wait.as_secs()));
+    let ask = client().build().map_err(stopped)?.post(format!("{ollama}/api/pull")).json(&json!({"model": model, "stream": true})).send();
+    let mut resp = tokio::time::timeout(stall, ask).await.map_err(|_| nothing(stall))?.map_err(stopped)?;
     if !resp.status().is_success() {
         let status = resp.status();
         let said = resp.text().await.unwrap_or_default();
@@ -1188,12 +1211,11 @@ async fn pull_once(ctx: &JobCtx, ollama: &str, model: &str, from: f64, to: f64, 
     // Ollama keeps talking while its own download stands still, so what counts is whether the
     // numbers change.
     let (mut last, mut moved) = ((String::new(), 0.0), Instant::now());
-    let mut downloading = true;
     loop {
         // Checking a big model afterwards is silent, and takes minutes on a slow disk.
-        let wait = if downloading { stall } else { stall * 5 };
+        let wait = if last.0.starts_with("verifying") { stall * 5 } else { stall };
         let chunk = match tokio::time::timeout(wait.saturating_sub(moved.elapsed()), resp.chunk()).await {
-            Err(_) => return Err(Pull::Stopped(format!("nothing moved for {} s", wait.as_secs()))),
+            Err(_) => return Err(nothing(wait)),
             Ok(c) => c.map_err(stopped)?,
         };
         let Some(chunk) = chunk else { return Err(Pull::Stopped("it ended early".into())) };
@@ -1209,7 +1231,6 @@ async fn pull_once(ctx: &JobCtx, ollama: &str, model: &str, from: f64, to: f64, 
                 return Ok(());
             }
             let (total, done) = (v["total"].as_f64().unwrap_or(0.0), v["completed"].as_f64().unwrap_or(0.0));
-            downloading = total > 0.0;
             if last != (status.to_string(), done) {
                 (last, moved) = ((status.to_string(), done), Instant::now());
             }
@@ -1254,10 +1275,12 @@ fn pull_trouble(e: String) -> Trouble {
 
 /// Get one model by name, for the Studio's own button.
 pub async fn pull_named(model: &str) -> Result<(), String> {
+    if !ollama_alive().await {
+        return Err("Ollama isn't running on this computer. Open it, then try again.".into());
+    }
     match pull_model(&JobCtx::detached(), OLLAMA_URL, model, 0.0, 100.0, PATIENT).await {
         Ok(()) => Ok(()),
         Err(Pull::Missing) => Err(format!("Ollama doesn't have a model called {model}. Check the name.")),
-        Err(Pull::Stopped(_)) if !ollama_alive().await => Err("Ollama isn't running on this computer. Open it, then try again.".into()),
         Err(Pull::Stopped(e)) => Err(pull_trouble(e).plain()),
     }
 }
@@ -1816,6 +1839,34 @@ mod tests {
         let from = Instant::now();
         assert!(models(&at, "a:1b", "a:1b").await.is_ok());
         assert!(asked.lock().unwrap().len() == 2 && from.elapsed() < Duration::from_secs(9));
+        // It can also get stuck before the first piece. Only checking a whole model gets longer.
+        let quiet = |first: &'static str| ollama(move |_, nth| vec![(0, json!({"status": first})), (if nth == 1 { 2500 } else { 0 }, json!({"status": "success"}))]);
+        for (first, times) in [("pulling manifest", 2), ("verifying sha256 digest", 1)] {
+            let (at, asked) = quiet(first).await;
+            assert!(models(&at, "a:1b", "a:1b").await.is_ok());
+            assert_eq!(asked.lock().unwrap().len(), times, "{first}");
+        }
+    }
+
+    #[test]
+    fn a_bad_connection_is_not_a_missing_model() {
+        for e in ["pull model manifest: file does not exist", "model 'x:1b' not found"] {
+            assert_eq!(Pull::of(e.into()), Pull::Missing, "{e}");
+        }
+        for e in ["pull model manifest: Get \"https://registry.ollama.ai/v2/\": dial tcp: lookup registry.ollama.ai: host not found", "max retries exceeded: EOF"] {
+            assert_eq!(Pull::of(e.into()), Pull::Stopped(e.into()), "{e}");
+        }
+    }
+
+    /// Windows' own box would keep a listener that can't start waiting for somebody to press OK.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_cannot_start_ends_by_itself() {
+        // Some terminals have this on already, so start from what a double-click gives.
+        // SAFETY: a number that belongs to this process.
+        unsafe { SetErrorMode(0) };
+        fail_quietly();
+        assert_eq!(unsafe { GetErrorMode() } & 1, 1);
     }
 
     /// Stands in for a download site. `/slow` takes its time, `/cut` breaks off, `/stuck` stops,
@@ -1905,7 +1956,7 @@ mod tests {
     #[test]
     fn an_ai_at_another_address_is_left_alone() {
         let s = settings(&[("EDITOR_PROVIDER", "ollama"), ("EDITOR_BASE_URL", "http://192.168.1.20:11434/v1"), ("VISION_PROVIDER", "ollama")]);
-        assert!(own_ai(&s) && own_ai(&settings(&[("EDITOR_PROVIDER", "anthropic")])) && !own_ai(&settings(&[])));
+        assert!(own_ai(&s) && own_ai(&settings(&[("EDITOR_PROVIDER", "anthropic")])) && !own_ai(&settings(&[])) && !own_ai(&settings(&[("EDITOR_BASE_URL", "")])));
         let env = model_settings(&s, ("qwen3.5:4b", false), ("qwen3.5:4b", false));
         assert!(!env.contains_key("EDITOR_BASE_URL") && env["VISION_MODEL"] == "qwen3.5:4b", "{env:?}");
     }
