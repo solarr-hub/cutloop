@@ -683,6 +683,8 @@ fn pj(s: &str) -> Value {
     serde_json::from_str(s).unwrap_or(Value::Object(Default::default()))
 }
 
+/// Save a clip. A change that was still rendering when its clip was thrown away saves a newer version,
+/// and that doesn't bring the clip back.
 pub fn upsert_clip_on(conn: &Connection, rec: &ClipRecord) -> Result<ClipRecord, String> {
     let now = now_f64();
     let created: f64 = conn
@@ -690,15 +692,17 @@ pub fn upsert_clip_on(conn: &Connection, rec: &ClipRecord) -> Result<ClipRecord,
         .optional()
         .map_err(|e| e.to_string())?
         .unwrap_or(now);
-    conn.execute(
+    let status = conn.query_row(
         &format!(
             "INSERT INTO clips ({CLIP_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
              ON CONFLICT(id) DO UPDATE SET
-                title=excluded.title, status=excluded.status, version=excluded.version,
+                title=excluded.title, version=excluded.version,
+                status=CASE WHEN clips.status='trashed' AND excluded.version > clips.version THEN clips.status ELSE excluded.status END,
                 source_path=excluded.source_path, export_path=excluded.export_path,
                 plan_json=excluded.plan_json, probe_json=excluded.probe_json,
                 vl_report_json=excluded.vl_report_json, reject_count=excluded.reject_count,
-                updated_at=excluded.updated_at"
+                updated_at=excluded.updated_at
+             RETURNING status"
         ),
         params![
             rec.id,
@@ -716,9 +720,11 @@ pub fn upsert_clip_on(conn: &Connection, rec: &ClipRecord) -> Result<ClipRecord,
             created,
             now
         ],
+        |r| r.get(0),
     )
     .map_err(|e| e.to_string())?;
     let mut out = rec.clone();
+    out.status = status;
     out.created_at = created;
     out.updated_at = now;
     Ok(out)
@@ -965,6 +971,11 @@ pub struct JobRecord {
     pub finished_at: f64,
 }
 
+/// Jobs that make a new version of a clip.
+pub const CLIP_KINDS: &[&str] = &["import_render", "critique", "manual_edit"];
+/// What somebody hears when they change a clip that's still being changed.
+pub const CLIP_BUSY: &str = "This clip is already being changed. Try again when that's done.";
+
 const JOB_COLS: &str = "id,kind,channel_slug,clip_id,status,engine,progress_text,progress_pct,payload_json,result_json,error,attempts,worker,created_at,updated_at,started_at,finished_at";
 
 fn map_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
@@ -1021,6 +1032,42 @@ pub fn insert_job(job: &JobRecord) -> Result<(), String> {
     insert_job_on(&conn(), job)
 }
 
+/// Put a job in line, unless it's there already or its clip is still being changed. The look and the
+/// insert share one lock, so two requests at once can't both get in.
+pub fn queue_job(job: &JobRecord) -> Result<(), String> {
+    let c = conn();
+    if get_job_on(&c, &job.id).is_some_and(|j| matches!(j.status.as_str(), "queued" | "running")) {
+        return Err("Job is already queued or running".into());
+    }
+    if CLIP_KINDS.contains(&job.kind.as_str()) && clip_job_on(&c, &job.clip_id).is_some() {
+        return Err(CLIP_BUSY.into());
+    }
+    insert_job_on(&c, job)
+}
+
+fn clip_job_on(conn: &Connection, clip_id: &str) -> Option<JobRecord> {
+    if clip_id.is_empty() {
+        return None;
+    }
+    unfinished_jobs_on(conn).into_iter().find(|j| j.clip_id == clip_id && CLIP_KINDS.contains(&j.kind.as_str()))
+}
+
+/// The job that's changing this clip, or waiting to.
+pub fn clip_job(clip_id: &str) -> Option<JobRecord> {
+    clip_job_on(&conn(), clip_id)
+}
+
+fn unfinished_jobs_on(conn: &Connection) -> Vec<JobRecord> {
+    conn.prepare(&format!("SELECT {JOB_COLS} FROM agent_jobs WHERE status IN ('queued','running') ORDER BY created_at"))
+        .and_then(|mut s| s.query_map([], map_job).map(|rows| rows.flatten().collect()))
+        .unwrap_or_default()
+}
+
+/// Everything waiting or running, oldest first. Unlike [`list_jobs`] it never leaves one out.
+pub fn unfinished_jobs() -> Vec<JobRecord> {
+    unfinished_jobs_on(&conn())
+}
+
 pub fn new_job_id() -> String {
     short_id()
 }
@@ -1052,12 +1099,43 @@ pub fn get_job(id: &str) -> Option<JobRecord> {
     get_job_on(&conn(), id)
 }
 
-pub fn mark_job_started(id: &str, worker: &str) {
+/// False when the job isn't waiting any more, because it was stopped or somebody else has it.
+pub fn mark_job_started(id: &str, worker: &str) -> bool {
     let now = now_f64();
-    let _ = conn().execute(
-        "UPDATE agent_jobs SET status='running', worker=?1, attempts=attempts+1, started_at=?2, updated_at=?2, error='' WHERE id=?3",
-        params![worker, now, id],
-    );
+    conn()
+        .execute(
+            "UPDATE agent_jobs SET status='running', worker=?1, attempts=attempts+1, started_at=?2, updated_at=?2, error='' WHERE id=?3 AND status='queued'",
+            params![worker, now, id],
+        )
+        .is_ok_and(|n| n > 0)
+}
+
+/// False when there was nothing left to stop.
+pub fn cancel_job(id: &str) -> bool {
+    conn()
+        .execute(
+            "UPDATE agent_jobs SET status='cancelled', progress_text='Stopped', finished_at=?1, updated_at=?1 WHERE id=?2 AND status IN ('queued','running')",
+            params![now_f64(), id],
+        )
+        .is_ok_and(|n| n > 0)
+}
+
+/// Let go of the stream a scan didn't finish, saying why. Returns its id, unless another scan has it.
+pub fn release_stream(job_id: &str, why: &str) -> Option<String> {
+    let c = conn();
+    let id: String = c
+        .query_row(
+            "SELECT v.id FROM vods v WHERE v.status IN ('queued','analyzing')
+               AND EXISTS (SELECT 1 FROM agent_jobs j WHERE j.id=?1 AND j.kind IN ('vod_harvest','vod_autopilot') AND instr(j.payload_json, v.id) > 0)
+               AND NOT EXISTS (SELECT 1 FROM agent_jobs j WHERE j.id<>?1 AND j.kind IN ('vod_harvest','vod_autopilot') AND j.status IN ('queued','running') AND instr(j.payload_json, v.id) > 0)",
+            params![job_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()?;
+    c.execute(&format!("UPDATE vods SET {SCAN_CUT_SHORT} WHERE id=?3"), params![now_f64(), why, id]).ok()?;
+    Some(id)
 }
 
 /// Write down which stream a running job is scanning, when it only found out after it started.
@@ -1071,19 +1149,22 @@ pub fn note_job_scanning(id: &str, vod_id: &str) {
 
 pub fn update_job_progress(id: &str, pct: f64, text: &str) {
     let _ = conn().execute(
-        "UPDATE agent_jobs SET progress_pct=?1, progress_text=?2, updated_at=?3 WHERE id=?4",
+        "UPDATE agent_jobs SET progress_pct=?1, progress_text=?2, updated_at=?3 WHERE id=?4 AND status<>'cancelled'",
         params![pct.clamp(0.0, 100.0), text, now_f64(), id],
     );
 }
 
-pub fn finish_job(id: &str, status: &str, engine: &str, text: &str, result: &Value, error: &str) {
+/// False when the job was stopped first: it stays stopped.
+pub fn finish_job(id: &str, status: &str, engine: &str, text: &str, result: &Value, error: &str) -> bool {
     let now = now_f64();
     let pct = if status == "done" { 100.0 } else { -1.0 };
-    let _ = conn().execute(
-        "UPDATE agent_jobs SET status=?1, engine=?2, progress_text=?3, result_json=?4, error=?5,
-             progress_pct=CASE WHEN ?6 >= 0 THEN ?6 ELSE progress_pct END, finished_at=?7, updated_at=?7 WHERE id=?8",
-        params![status, engine, text, js(result), error, pct, now, id],
-    );
+    conn()
+        .execute(
+            "UPDATE agent_jobs SET status=?1, engine=?2, progress_text=?3, result_json=?4, error=?5,
+                 progress_pct=CASE WHEN ?6 >= 0 THEN ?6 ELSE progress_pct END, finished_at=?7, updated_at=?7 WHERE id=?8 AND status<>'cancelled'",
+            params![status, engine, text, js(result), error, pct, now, id],
+        )
+        .is_ok_and(|n| n > 0)
 }
 
 /// Legacy helper kept for inline jobs: status + engine + text.
@@ -1122,16 +1203,19 @@ pub fn count_active_jobs() -> usize {
         .unwrap_or(0)
 }
 
+/// What a stream becomes when its scan stops halfway (?1 is now, ?2 says why). One with picks from
+/// an earlier scan keeps them.
+const SCAN_CUT_SHORT: &str = "updated_at=?1,
+    signals_json=CASE WHEN candidates_json IN ('[]','null','') THEN json_set(CASE WHEN json_valid(signals_json) THEN signals_json ELSE '{}' END, '$.error', ?2) ELSE signals_json END,
+    status=CASE WHEN candidates_json IN ('[]','null','') THEN 'failed' ELSE 'ready' END";
+
 /// Jobs left `running` by a crash / restart can never finish: mark them interrupted.
 pub fn mark_interrupted_jobs_on(conn: &Connection) -> usize {
     let now = now_f64();
-    // Nor can the streams they were scanning. One with picks from an earlier scan keeps them.
+    // Nor can the streams they were scanning.
     let streams = conn.execute(
-        "UPDATE vods SET updated_at=?1,
-           signals_json=CASE WHEN candidates_json IN ('[]','null','') THEN json_set(CASE WHEN json_valid(signals_json) THEN signals_json ELSE '{}' END, '$.error', 'CutLoop was closed before this finished.') ELSE signals_json END,
-           status=CASE WHEN candidates_json IN ('[]','null','') THEN 'failed' ELSE 'ready' END
-         WHERE status='analyzing' AND EXISTS (SELECT 1 FROM agent_jobs j WHERE j.status='running' AND instr(j.payload_json, vods.id) > 0)",
-        params![now],
+        &format!("UPDATE vods SET {SCAN_CUT_SHORT} WHERE status='analyzing' AND EXISTS (SELECT 1 FROM agent_jobs j WHERE j.status='running' AND instr(j.payload_json, vods.id) > 0)"),
+        params![now, "CutLoop was closed before this finished."],
     );
     if let Err(e) = streams {
         tracing::warn!("couldn't tidy up unfinished streams: {e}");
@@ -1150,7 +1234,7 @@ pub fn mark_interrupted_jobs() -> usize {
 pub fn prune_jobs(keep_days: f64) -> usize {
     let cutoff = now_f64() - keep_days * 86_400.0;
     conn()
-        .execute("DELETE FROM agent_jobs WHERE status IN ('done','failed','interrupted') AND updated_at < ?1", params![cutoff])
+        .execute("DELETE FROM agent_jobs WHERE status IN ('done','failed','interrupted','cancelled') AND updated_at < ?1", params![cutoff])
         .unwrap_or(0)
 }
 
@@ -1231,16 +1315,36 @@ pub fn delete_vod(id: &str) -> Result<(), String> {
     conn().execute("DELETE FROM vods WHERE id=?1", params![id]).map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// A channel's newest streams, or everybody's. Capped, because each row carries its whole scan: ask
+/// [`stream_files`] or [`stream_urls`] when none may be missing.
 pub fn list_vods(channel: Option<&str>) -> Vec<VodRecord> {
     let c = conn();
-    let Ok(mut stmt) = c.prepare(&format!("SELECT {VOD_COLS} FROM vods ORDER BY created_at DESC LIMIT 200")) else {
-        return Vec::new();
-    };
-    let all: Vec<VodRecord> = stmt.query_map([], map_vod).map(|r| r.flatten().collect()).unwrap_or_default();
-    match channel.filter(|c| !c.is_empty()) {
-        Some(ch) => all.into_iter().filter(|v| v.channel_slug == ch).collect(),
-        None => all,
-    }
+    c.prepare(&format!("SELECT {VOD_COLS} FROM vods WHERE ?1='' OR channel_slug=?1 ORDER BY created_at DESC LIMIT 200"))
+        .and_then(|mut s| s.query_map(params![channel.unwrap_or("")], map_vod).map(|r| r.flatten().collect()))
+        .unwrap_or_default()
+}
+
+pub struct StreamFile {
+    pub id: String,
+    pub channel_slug: String,
+    pub title: String,
+    pub path: String,
+}
+
+/// The video file of every stream in every channel.
+pub fn stream_files() -> Vec<StreamFile> {
+    conn()
+        .prepare("SELECT id,channel_slug,title,source_path FROM vods WHERE source_path<>''")
+        .and_then(|mut s| s.query_map([], |r| Ok(StreamFile { id: r.get(0)?, channel_slug: r.get(1)?, title: r.get(2)?, path: r.get(3)? })).map(|r| r.flatten().collect()))
+        .unwrap_or_default()
+}
+
+/// The link of every stream this channel has.
+pub fn stream_urls(channel: &str) -> Vec<String> {
+    conn()
+        .prepare("SELECT source_url FROM vods WHERE channel_slug=?1 AND source_url<>''")
+        .and_then(|mut s| s.query_map(params![channel], |r| r.get(0)).map(|r| r.flatten().collect()))
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------

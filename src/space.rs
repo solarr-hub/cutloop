@@ -9,11 +9,11 @@ use serde_json::{Value, json};
 
 fn look() -> Value {
     let clips = db::list_clips(None);
-    let mut streams: Vec<Value> = db::list_vods(None)
+    let mut streams: Vec<Value> = db::stream_files()
         .into_iter()
         .filter_map(|v| {
-            let bytes = std::fs::metadata(&v.source_path).ok()?.len();
-            let used = clips.iter().filter(|c| c.status != "trashed" && c.source_path == v.source_path).count();
+            let bytes = std::fs::metadata(&v.path).ok()?.len();
+            let used = clips.iter().filter(|c| c.status != "trashed" && c.source_path == v.path).count();
             Some(json!({"id": v.id, "title": v.title, "bytes": bytes, "clips": used, "channel": v.channel_slug}))
         })
         .collect();
