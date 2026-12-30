@@ -151,21 +151,19 @@
   // ---------------------------------------------------------------- Simple Mode (default) vs Power Mode
   function applyPowerMode(on) {
     document.body.classList.toggle("simple-mode", !on);
-    const btn = $("powerModeBtn");
-    const st = $("powerModeState");
-    if (btn) btn.classList.toggle("power-on", on);
-    if (st) {
+    document.querySelectorAll(".js-power").forEach((b) => b.classList.toggle("power-on", on));
+    document.querySelectorAll(".js-power-state").forEach((st) => {
       st.textContent = on ? "ON" : "OFF";
-      st.className = `tag ${on ? "tag-purple" : ""}`;
-    }
+      st.classList.toggle("tag-purple", on);
+    });
     try { localStorage.setItem("cutloop_power_mode", on ? "1" : "0"); } catch {}
   }
   applyPowerMode((() => { try { return localStorage.getItem("cutloop_power_mode") === "1"; } catch { return false; } })());
-  $("powerModeBtn")?.addEventListener("click", () => {
+  document.querySelectorAll(".js-power").forEach((b) => b.addEventListener("click", () => {
     const isNowPower = document.body.classList.contains("simple-mode");
     applyPowerMode(isNowPower);
-    showToast(isNowPower ? "Power Mode ON — all 13 studio tools unlocked." : "Simple Mode ON — showing the 6 everyday tools.");
-  });
+    showToast(isNowPower ? "Power Mode is on: every tool is showing." : "Simple Mode is on: only the everyday tools are showing.");
+  }));
 
   // Home quick-start navigation cards & instant 10-second sample Short button
   document.querySelectorAll("[data-go-tab]").forEach((b) =>
@@ -573,7 +571,7 @@
     }
   }
 
-  $("openWizardBtn")?.addEventListener("click", openWizard);
+  document.querySelectorAll(".js-wizard").forEach((b) => b.addEventListener("click", () => { setMore(false); openWizard(); }));
   $("closeWizardBtn")?.addEventListener("click", async () => {
     $("onboardingModal").classList.add("hidden");
     try {

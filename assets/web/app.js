@@ -96,10 +96,11 @@
 
   // ---------------------------------------------------------------- auth
   function showLock() { $("onboardingModal").classList.add("hidden"); $("appShell").classList.add("hidden"); $("lockScreen").classList.remove("hidden"); }
+  const showLockButtons = (on) => document.querySelectorAll(".js-lock").forEach((b) => b.classList.toggle("hidden", !on));
   function showApp(pwEnabled) {
     $("lockScreen").classList.add("hidden");
     $("appShell").classList.remove("hidden");
-    $("logoutBtn").classList.toggle("hidden", !pwEnabled);
+    showLockButtons(pwEnabled);
     refreshAll();
     connectEvents();
   }
@@ -113,7 +114,11 @@
       else { $("loginPass").value = ""; showApp(true); }
     } catch { $("loginErr").textContent = "Server unreachable"; }
   });
-  $("logoutBtn").addEventListener("click", async () => { await fetch("/api/auth/logout", { method: "POST" }); if (ES) ES.close(); showLock(); });
+  document.querySelectorAll(".js-lock").forEach((b) => b.addEventListener("click", async () => {
+    try { await api("/api/auth/logout", { method: "POST" }); } catch (err) { return toast(err.message); }
+    if (ES) ES.close();
+    showLock();
+  }));
 
   // ---------------------------------------------------------------- tabs
   const TITLES = {
@@ -1650,7 +1655,7 @@
   });
   $("setPassForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    try { await api("/api/auth/set-password", { method: "POST", body: JSON.stringify({ password: $("newStudioPass").value }) }); $("newStudioPass").value = ""; toast("✓ Studio Password saved — you remain signed in."); $("logoutBtn")?.classList.remove("hidden"); } catch (err) { toast(err.message); }
+    try { await api("/api/auth/set-password", { method: "POST", body: JSON.stringify({ password: $("newStudioPass").value }) }); $("newStudioPass").value = ""; toast("✓ Studio Password saved — you remain signed in."); showLockButtons(true); } catch (err) { toast(err.message); }
   });
 
   window.cutloopStudio = { selectedClipId: () => S.selectedClipId, showLock, CLOUD, keyKind, keyHint, keyFailed, shareKey, presetPicked };

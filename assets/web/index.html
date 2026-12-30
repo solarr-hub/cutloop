@@ -55,16 +55,16 @@
         <button class="nav-btn" data-tab="providers">⚙️ Settings</button>
       </nav>
       <div class="sidebar-foot">
-        <button id="powerModeBtn" class="btn btn-sm mode-toggle-btn" type="button" title="Switch between clean Simple Mode and all 13 Pro tools">
-          <span>⚡ Power Mode</span><span id="powerModeState" class="tag">OFF</span>
+        <button class="btn btn-sm mode-toggle-btn js-power" type="button" title="Switch between clean Simple Mode and all 13 Pro tools">
+          <span>⚡ Power Mode</span><span class="tag js-power-state">OFF</span>
         </button>
         <div id="liveDot" class="sub mono"><span class="dot dot-off"></span> Connecting…</div>
         <div id="gpuPill" class="sub mono pro-only">GPU: checking...</div>
         <div style="display:grid;grid-template-columns:1fr auto;gap:6px;">
-          <button id="openWizardBtn" class="btn btn-sm btn-primary" type="button">✨ Quick Setup</button>
+          <button class="btn btn-sm btn-primary js-wizard" type="button">✨ Quick Setup</button>
           <button id="helpBtn" class="btn btn-sm" type="button" title="Keyboard shortcuts (?)">?</button>
         </div>
-        <button id="logoutBtn" class="btn btn-sm hidden" type="button">🔒 Lock Studio</button>
+        <button class="btn btn-sm js-lock hidden" type="button">🔒 Lock Studio</button>
         <a class="donate-pill" href="https://github.com/sponsors/solarr-hub" target="_blank" rel="noopener">💚 Free &amp; Open-Source · Donate</a>
       </div>
     </aside>
@@ -1462,14 +1462,18 @@
       <button id="mobileMoreBtn" class="mbtn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="mobileMoreSheet">☰<span>More</span></button>
     </nav>
     <div id="mobileMoreSheet" class="mobile-more hidden" role="menu" aria-label="More Studio sections">
-      <button class="mmore" data-tab="agents" type="button" role="menuitem">🤖 Swarm &amp; Agents</button>
-      <button class="mmore" data-tab="board" type="button" role="menuitem">📌 Red-Pin Board</button>
-      <button class="mmore" data-tab="comfy" type="button" role="menuitem">🎨 AI Gen &amp; Niches</button>
-      <button class="mmore" data-tab="automations" type="button" role="menuitem">⚡ Workflows &amp; Power</button>
-      <button class="mmore" data-tab="social" type="button" role="menuitem">📅 Auto-Post &amp; Stats</button>
-      <button class="mmore" data-tab="training" type="button" role="menuitem">🧬 DPO &amp; LoRA</button>
-      <button class="mmore" data-tab="remote" type="button" role="menuitem">📱 Phone Remote</button>
-      <button class="mmore" data-tab="providers" type="button" role="menuitem">⚙️ Models &amp; Settings</button>
+      <button class="mmore" data-tab="styles" type="button" role="menuitem">🎨 Video Styles</button>
+      <button class="mmore" data-tab="social" type="button" role="menuitem">📤 Post &amp; Schedule</button>
+      <button class="mmore pro-only" data-tab="vault" type="button" role="menuitem">🧠 Style Memory</button>
+      <button class="mmore pro-only" data-tab="agents" type="button" role="menuitem">🤖 Swarm &amp; Agents</button>
+      <button class="mmore pro-only" data-tab="board" type="button" role="menuitem">📌 Red-Pin Board</button>
+      <button class="mmore pro-only" data-tab="comfy" type="button" role="menuitem">🎨 AI Gen &amp; Niches</button>
+      <button class="mmore pro-only" data-tab="automations" type="button" role="menuitem">⚡ Workflows &amp; Power</button>
+      <button class="mmore pro-only" data-tab="training" type="button" role="menuitem">🧬 DPO &amp; LoRA</button>
+      <button class="mmore pro-only" data-tab="remote" type="button" role="menuitem">📱 Phone Remote</button>
+      <button class="mmore js-wizard" type="button" role="menuitem">✨ Quick Setup</button>
+      <button class="mmore js-power" type="button" role="menuitem">⚡ Power Mode <span class="tag js-power-state">OFF</span></button>
+      <button class="mmore js-lock hidden" type="button" role="menuitem">🔒 Lock Studio</button>
     </div>
   </div>
 
