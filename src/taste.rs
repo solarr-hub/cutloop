@@ -50,7 +50,7 @@ pub const REASONS: &[(&str, &str)] = &[
 ];
 
 /// Reasons about trimming only: the moment itself may be fine, so they never count against it.
-fn is_trim_reason(r: &str) -> bool {
+pub fn is_trim_reason(r: &str) -> bool {
     !matches!(r, "not_funny" | "nothing_happens")
 }
 
@@ -158,18 +158,35 @@ pub struct TasteModel {
     pub clarity: f64,
     pub good: usize,
     pub bad: usize,
+    /// How many taps said "too long" or "too short".
+    #[serde(default)]
+    pub length_votes: u32,
+    /// Good and Bad taps that say something about the moment itself, not only its trimming.
+    #[serde(default)]
+    pub moment_votes: (usize, usize),
 }
 
 static STOPWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
-    "the and you that this for are was with but not have just what they your all can its it's get got out like yeah going gonna there here from him her his she them then than when where who why how did does don't dont i'm im we're were been has had will would could should about because one now right okay really know think want see some into over back off too very much more even well him let let's"
+    "the and you that this for are was with but not have just what they your all can its get got out like yeah going gonna there here from him her his she them then than when where who why how did does dont im were been has had will would could should about because one now right okay really know think want see some into over back off too very much more even well him let"
         .split_whitespace()
         .collect()
 });
 
+/// A word without what an apostrophe glued to it: "that's" is "that" and "l'équipe" is "équipe".
+/// "Don't" and "wasn't" are never about anything.
+fn bare(w: &str) -> &str {
+    let quote = |c: char| matches!(c, '\'' | '\u{2019}');
+    match w.split_once(quote) {
+        Some((head, "t")) if head.ends_with('n') => "",
+        Some(_) => w.split(quote).rev().max_by_key(|p| p.chars().count()).unwrap_or(w),
+        None => w,
+    }
+}
+
 /// Distinct meaningful words of a transcript excerpt.
 pub fn tokens(text: &str) -> HashSet<String> {
     text.split_whitespace()
-        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+        .map(|w| bare(&w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()).to_string())
         .filter(|w| w.chars().count() >= 3 && !STOPWORDS.contains(w.as_str()) && !w.chars().all(|c| c.is_ascii_digit()))
         .collect()
 }
@@ -201,12 +218,17 @@ impl Estimate {
 const L2: f64 = 0.06;
 const STEPS: usize = 260;
 const MAX_PAIRS: usize = 6000;
+/// Taps before what was learned about moments counts for half. Until then it's mostly luck.
+const HALF_TRUST: f64 = 15.0;
+/// How many taps the length someone usually rates is worth, against what they say about it.
+const USUAL_LEN: f64 = 1.0;
 
 /// Learn a channel's taste from all of its judgements.
 pub fn fit(js: &[Judgement], neighbours: &[Neighbour]) -> TasteModel {
     let mut m = TasteModel { good: js.iter().filter(|j| j.good).count(), bad: js.iter().filter(|j| !j.good).count(), ..Default::default() };
     let good: Vec<(&Judgement, [f64; N])> = js.iter().filter(|j| j.moment_label() == Some(true)).map(|j| (j, vec_of(&j.features))).collect();
     let bad: Vec<(&Judgement, [f64; N])> = js.iter().filter(|j| j.moment_label() == Some(false)).map(|j| (j, vec_of(&j.features))).collect();
+    m.moment_votes = (good.len(), bad.len());
     let mut by_vod: HashMap<&str, Vec<[f64; N]>> = HashMap::new();
     for n in neighbours {
         by_vod.entry(&n.vod_id).or_default().push(vec_of(&n.features));
@@ -252,25 +274,24 @@ pub fn fit(js: &[Judgement], neighbours: &[Neighbour]) -> TasteModel {
         }
     }
 
-    let count = |set: &[(&Judgement, [f64; N])]| {
-        let mut c: HashMap<String, f64> = HashMap::new();
-        for (j, _) in set {
-            for t in tokens(&j.text) {
-                *c.entry(t).or_default() += 1.0;
-            }
+    // How often each word was said in Good and in Bad moments, and in which streams.
+    let mut said: HashMap<String, (f64, f64, HashSet<&str>)> = HashMap::new();
+    for (j, _) in good.iter().chain(&bad) {
+        for t in tokens(&j.text) {
+            let c = said.entry(t).or_default();
+            *(if j.good { &mut c.0 } else { &mut c.1 }) += 1.0;
+            c.2.insert(&j.vod_id);
         }
-        c
-    };
-    let (cg, cb) = (count(&good), count(&bad));
+    }
     let (ng, nb) = (good.len() as f64, bad.len() as f64);
     if ng > 0.0 && nb > 0.0 {
-        for t in cg.keys().chain(cb.keys()).collect::<HashSet<_>>() {
-            let (g, b) = (cg.get(t).copied().unwrap_or(0.0), cb.get(t).copied().unwrap_or(0.0));
-            if g + b >= 2.0 {
+        for (t, (g, b, vods)) in said {
+            // A word from one stream is about that stream, and twice is a coincidence.
+            if g + b >= 3.0 && vods.len() >= 2 {
                 let w = ((g + 0.5) / (ng + 1.0)).ln() - ((b + 0.5) / (nb + 1.0)).ln();
                 let w = w.clamp(-2.0, 2.0) * (g + b) / (g + b + 3.0);
                 if w.abs() > 0.15 {
-                    m.words.insert(t.clone(), w);
+                    m.words.insert(t, w);
                 }
             }
         }
@@ -282,6 +303,9 @@ pub fn fit(js: &[Judgement], neighbours: &[Neighbour]) -> TasteModel {
     let mut lead = Estimate::default();
     let mut tail = Estimate::default();
     let mut len = Estimate::default();
+    // Never longer than what was called too long, or shorter than what was called too short. Where
+    // two of those disagree, the newer one holds.
+    let (mut longest, mut shortest) = (180.0f64, 8.0f64);
     for (age, j) in js.iter().rev().enumerate() {
         let has = |r: &str| j.reasons.iter().any(|x| x == r);
         let w = 0.95f64.powi(age.min(60) as i32);
@@ -295,13 +319,22 @@ pub fn fit(js: &[Judgement], neighbours: &[Neighbour]) -> TasteModel {
         if d > 0.0 {
             let want = if has("too_long") { Some(-0.35 * d) } else if has("too_short") { Some(0.5 * d) } else { None };
             len.add(want, d, j.good, w);
+            m.length_votes += u32::from(want.is_some());
+            if has("too_long") && d >= shortest {
+                longest = longest.min(d);
+            } else if has("too_short") && d <= longest {
+                shortest = shortest.max(d);
+            }
         }
     }
     m.lead_sec = lead.shrunk().clamp(-8.0, 15.0);
     m.tail_sec = tail.shrunk().clamp(-8.0, 15.0);
     let lost = js.iter().filter(|j| j.reasons.iter().any(|r| r == "no_context")).count() as f64;
     m.clarity = (lost * 0.3).min(1.0);
-    m.target_len = len.opinion.then(|| (len.sum / len.weight).clamp(8.0, 180.0));
+    // One complaint is about one clip, so it's weighed against the lengths this person usually rates.
+    let rated: Vec<f64> = js.iter().map(Judgement::duration).filter(|d| *d > 0.0).collect();
+    let usual = rated.iter().sum::<f64>() / rated.len().max(1) as f64;
+    m.target_len = len.opinion.then(|| ((len.sum + USUAL_LEN * usual) / (len.weight + USUAL_LEN)).clamp(shortest, longest));
     m
 }
 
@@ -317,7 +350,8 @@ impl TasteModel {
         let mut w: Vec<f64> = if self.words.is_empty() { Vec::new() } else { tokens(text).iter().filter_map(|t| self.words.get(t)).copied().collect() };
         w.sort_by(|a, b| b.abs().total_cmp(&a.abs()));
         let spoken = w.iter().take(6).sum::<f64>().clamp(-1.5, 1.5) * 0.5;
-        (signal * 1.6 + spoken).clamp(-3.0, 3.0)
+        let n = (self.moment_votes.0 + self.moment_votes.1) as f64;
+        (signal * 1.6 + spoken).clamp(-3.0, 3.0) * n / (n + HALF_TRUST)
     }
 
     pub fn mean_of<'a>(it: impl Iterator<Item = &'a Features>) -> [f64; N] {
@@ -334,8 +368,9 @@ impl TasteModel {
 
     /// What it has learned, in plain words, strongest first.
     pub fn explain(&self) -> Vec<Value> {
-        // One or two taps move the ranking a little, but they aren't a pattern worth announcing.
-        let sure = self.good + self.bad >= 5;
+        // A few taps move the ranking a little, but with this many signals luck alone looks like a taste.
+        let (good, bad) = self.moment_votes;
+        let sure = good + bad >= 12 && good.min(bad) >= 4;
         let mut out: Vec<(f64, Value)> = Vec::new();
         for (i, k) in FEATURES.iter().enumerate() {
             let w = self.weights[i];
@@ -361,7 +396,17 @@ impl TasteModel {
         out.sort_by(|a, b| b.0.total_cmp(&a.0));
         out.truncate(5);
         let mut v: Vec<Value> = out.into_iter().map(|x| x.1).collect();
-        if let Some(t) = self.target_len {
+        for (like, label) in [(true, "Words you go for"), (false, "Words you skip")] {
+            let mut w: Vec<(&String, f64)> = self.words.iter().filter(|(_, x)| (**x > 0.0) == like && x.abs() >= 0.4).map(|(k, x)| (k, x.abs())).collect();
+            w.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+            if sure && !w.is_empty() {
+                v.push(json!({"kind": "words", "text": format!("{label}: {}", w.iter().take(5).map(|x| x.0.as_str()).collect::<Vec<_>>().join(", "))}));
+            }
+        }
+        if v.is_empty() && good + bad > 0 {
+            v.push(json!({"kind": "unsure", "text": format!("No clear pattern yet in what you like. Counted so far: {good} good, {bad} bad")}));
+        }
+        if let Some(t) = self.target_len.filter(|_| self.length_votes >= 3) {
             v.push(json!({"kind": "trim", "text": format!("Clips should run about {t:.0} seconds")}));
         }
         if self.lead_sec.abs() >= 1.0 {
@@ -372,13 +417,6 @@ impl TasteModel {
         }
         if self.clarity > 0.5 {
             v.push(json!({"kind": "moment", "text": "Clips have to make sense on their own"}));
-        }
-        for (like, label) in [(true, "Words you go for"), (false, "Words you skip")] {
-            let mut w: Vec<(&String, f64)> = self.words.iter().filter(|(_, x)| (**x > 0.0) == like && x.abs() >= 0.4).map(|(k, x)| (k, x.abs())).collect();
-            w.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
-            if sure && !w.is_empty() {
-                v.push(json!({"kind": "words", "text": format!("{label}: {}", w.iter().take(5).map(|x| x.0.as_str()).collect::<Vec<_>>().join(", "))}));
-            }
         }
         v
     }
@@ -483,7 +521,8 @@ mod tests {
     fn trim_complaints_change_the_cut_not_the_moment() {
         let m = fit(&[j(false, &[("loud", 1.0)], &["too_long", "cut_off"], "")], &[Neighbour { vod_id: "V".into(), features: f(&[("loud", 0.0)]) }]);
         assert_eq!(m.weights, [0.0; N]);
-        assert!((m.target_len.unwrap() - 26.0).abs() < 0.01);
+        assert_eq!(m.length_votes, 1);
+        assert!((m.target_len.unwrap() - 33.0).abs() < 0.01, "halfway to the 26 they'd get if every clip were like this one");
         assert!((m.tail_sec - 5.0 / 1.35).abs() < 1e-9);
     }
 
@@ -511,14 +550,100 @@ mod tests {
     #[test]
     fn learns_words_and_stays_bounded() {
         let mut js = Vec::new();
-        for _ in 0..40 {
+        for i in 0..40 {
             js.push(j(true, &[("loud", 0.5)], &["started_late"], "he hit the clutch shot"));
             js.push(j(false, &[("loud", 0.5)], &["nothing_happens"], "checking discord settings"));
+            js.iter_mut().rev().take(2).for_each(|j| j.vod_id = format!("V{}", i % 3));
         }
         let m = fit(&js, &[]);
         assert!(m.words["clutch"] > 0.4 && m.words["discord"] < -0.4);
         assert!(m.preference(&f(&[]), &[0.0; N], "what a clutch") > 0.0);
         assert!((3.0..=4.0).contains(&m.lead_sec), "forty identical complaints about one batch mean one fix: {}", m.lead_sec);
         assert!(m.weights.iter().all(|w| w.is_finite()));
+    }
+
+    /// Repeatable "random" numbers, 0..1.
+    fn dice(seed: u64) -> impl FnMut() -> f64 {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    #[test]
+    fn one_tap_nudges_and_thirty_commit() {
+        let mean = [0.0; N];
+        let ns = vec![Neighbour { vod_id: "V".into(), features: f(&[("talk", 0.8)]) }; 9];
+        let one = fit(&[j(false, &[("cuts", 1.0), ("late_peak", 1.0)], &[], "")], &ns);
+        let p = one.preference(&f(&[("cuts", 1.0), ("late_peak", 1.0)]), &mean, "");
+        assert!(p < 0.0 && p > -0.3, "one Bad: {p}");
+        let js: Vec<Judgement> = (0..15).flat_map(|_| [j(true, &[("talk", 0.9), ("cuts", 0.1)], &[], ""), j(false, &[("talk", 0.1), ("cuts", 0.9)], &[], "")]).collect();
+        let many = fit(&js, &ns);
+        assert!(many.preference(&f(&[("talk", 0.9)]), &mean, "") > 1.0, "thirty that agree");
+        // Taps about the cut say nothing about how well the moments are known.
+        assert_eq!(fit(&[j(false, &[], &["cut_off"], "")], &ns).moment_votes, (0, 0));
+    }
+
+    #[test]
+    fn coin_flips_do_not_reorder_the_wall() {
+        // Best to worst of ten guesses, after one tap that meant nothing.
+        for seed in 1..40 {
+            let mut d = dice(seed);
+            let mut any = || FEATURES.iter().map(|k| (k.to_string(), d())).collect::<Features>();
+            let ns: Vec<Neighbour> = (0..9).map(|_| Neighbour { vod_id: "V".into(), features: any() }).collect();
+            let m = fit(&[Judgement { features: any(), ..j(seed % 2 == 0, &[], &[], "") }], &ns);
+            let new: Vec<Features> = (0..10).map(|_| any()).collect();
+            let mean = TasteModel::mean_of(new.iter());
+            let p: Vec<f64> = new.iter().map(|x| m.preference(x, &mean, "")).collect();
+            let spread = p.iter().copied().fold(f64::MIN, f64::max) - p.iter().copied().fold(f64::MAX, f64::min);
+            assert!(spread.exp() < 1.5, "seed {seed}: {:.2} times apart", spread.exp());
+        }
+    }
+
+    #[test]
+    fn one_too_long_is_about_one_clip() {
+        let rated = |sec: f64, why: &[&str]| Judgement { start: 100.0, end: 100.0 + sec, ..j(why.is_empty(), &[], why, "") };
+        let len = |js: &[Judgement]| fit(js, &[]).target_len;
+        let one = len(&[rated(20.0, &["too_long"])]).unwrap();
+        assert!((15.0..20.0).contains(&one), "shorter, but not by everything they said: {one}");
+        // They usually like longer ones, so it stays close, but what they complained about never grows.
+        let mut js: Vec<Judgement> = (0..6).map(|_| rated(40.0, &[])).collect();
+        js.push(rated(20.0, &["too_long"]));
+        let m = fit(&js, &[]);
+        assert_eq!(m.target_len, Some(20.0));
+        assert_eq!(m.length_votes, 1);
+        assert!(!m.explain().iter().any(|l| l["text"].as_str().unwrap().contains("should run")), "one tap isn't a rule: {:?}", m.explain());
+        assert_eq!(len(&[rated(40.0, &[]), rated(40.0, &[]), rated(20.0, &["too_short"])]).map(|t| t >= 20.0), Some(true));
+        // Saying it again and again gets there.
+        let eight = fit(&vec![rated(20.0, &["too_long"]); 8], &[]);
+        assert!(eight.target_len.unwrap() < 15.0);
+        assert!(eight.explain().iter().any(|l| l["text"].as_str().unwrap().contains("should run")));
+        // The newer of two that disagree holds.
+        assert!(len(&[rated(20.0, &["too_long"]), rated(30.0, &["too_short"])]).unwrap() >= 30.0);
+    }
+
+    #[test]
+    fn filler_never_becomes_taste() {
+        assert!(tokens("that's he's you're they\u{2019}re \"don't\" wasn't can't it'll let's we've").is_empty());
+        assert_eq!(tokens("L'équipe streamer's 'clutch'"), ["équipe", "streamer", "clutch"].map(String::from).into());
+        let tap = |good: bool, vod: &str, text: &str| Judgement { vod_id: vod.into(), ..j(good, &[], &[], text) };
+        let bads = |n: usize| (0..n).map(|_| tap(false, "C", "nothing")).collect::<Vec<_>>();
+        let words = |goods: &[(&str, &str)]| fit(&goods.iter().map(|(v, t)| tap(true, v, t)).chain(bads(3)).collect::<Vec<_>>(), &[]).words;
+        assert!(words(&[("A", "golazo"), ("A", "golazo"), ("A", "golazo")]).is_empty(), "one stream is about that stream");
+        assert!(words(&[("A", "golazo"), ("B", "golazo"), ("B", "otra")]).is_empty(), "twice is a coincidence");
+        assert!(words(&[("A", "golazo"), ("B", "golazo"), ("B", "golazo")])["golazo"] > 0.4);
+    }
+
+    #[test]
+    fn a_few_taps_are_not_announced_as_a_taste() {
+        let js = |n: usize, bad: usize| (0..n).map(|i| if i < bad { j(false, &[("loud", 0.9)], &[], "") } else { j(true, &[("chat", 0.9)], &[], "") }).collect::<Vec<_>>();
+        let said = |n: usize, bad: usize| fit(&js(n, bad), &[]).explain().iter().map(|l| l["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        for (n, bad) in [(5, 2), (11, 5), (20, 3)] {
+            assert_eq!(said(n, bad), [format!("No clear pattern yet in what you like. Counted so far: {} good, {bad} bad", n - bad)]);
+        }
+        assert!(said(12, 4).iter().any(|l| l.contains("chat goes wild")), "{:?}", said(12, 4));
     }
 }
