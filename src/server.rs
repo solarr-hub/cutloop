@@ -165,8 +165,9 @@ async fn guard(mut req: Request, next: Next) -> Response {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
     // Opening a page or changing something means a person is here, so their login keeps going. The
-    // rest a page also fetches by itself, and one left open for a week isn't somebody using it.
-    let used = path == "/api/auth/status" || !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
+    // rest a page also fetches by itself (even `/api/auth/status`, each time the live feed drops), and
+    // one left open for a week isn't somebody using it.
+    let used = PAGES.contains(&path.as_str()) || !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
     let renewed = if used { renewed_session_token(req.headers()).and_then(|t| session_cookie(&t, req.headers())) } else { None };
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();

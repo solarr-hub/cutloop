@@ -93,7 +93,7 @@ async fn renewing(app: &Router) {
         r
     };
     let (old, young) = (cookie_with(3600), cookie_with(auth::SESSION_TTL_SEC - 60));
-    for (method, uri) in [("GET", "/api/auth/status"), ("POST", "/api/system/cleanup")] {
+    for (method, uri) in [("GET", "/"), ("GET", "/studio"), ("POST", "/api/system/cleanup")] {
         let r = send(app, asks(method, uri, &old)).await;
         assert_eq!(r.status(), StatusCode::OK);
         let set = r.headers()[header::SET_COOKIE].to_str().unwrap().to_string();
@@ -104,7 +104,7 @@ async fn renewing(app: &Router) {
         assert!(send(app, asks(method, uri, &young)).await.headers().get(header::SET_COOKIE).is_none(), "{uri}: long enough to go");
     }
     // What a page fetches by itself doesn't count as somebody being there.
-    for uri in ["/static/wall.js", "/api/events", "/api/system", "/health"] {
+    for uri in ["/static/wall.js", "/api/events", "/api/auth/status", "/api/system", "/health"] {
         let r = send(app, get_with(uri, &[("cookie", &old)])).await;
         assert_eq!((r.status(), r.headers().get(header::SET_COOKIE)), (StatusCode::OK, None), "{uri}");
     }
