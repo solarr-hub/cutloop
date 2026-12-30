@@ -1,11 +1,12 @@
 /* CutLoop v1.0 Studio Extensions: Onboarding, Agent Teams, Auto-Post/Stats, 6D AI Rater, Cloud & Remote Phone QR */
 (() => {
   const $ = (id) => document.getElementById(id);
+  const { showLock, CLOUD, keyKind, keyHint, keyFailed, shareKey, presetPicked } = window.cutloopStudio;
   const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
   function showToast(msg) {
     const t = $("toast");
-    if (!t) return;
+    if (!t || msg === "Unauthorized") return; // the lock screen says it
     t.textContent = msg;
     t.classList.remove("hidden");
     clearTimeout(window.__clToast);
@@ -17,11 +18,18 @@
     const method = (opts.method || "GET").toUpperCase();
     const body = !isForm && (method === "POST" || method === "PUT") && opts.body === undefined ? "{}" : opts.body;
     const headers = isForm ? {} : { "Content-Type": "application/json", ...(opts.headers || {}) };
-    const res = await fetch(path, { credentials: "same-origin", ...opts, body, headers });
+    const res = await fetch(path, { credentials: "same-origin", ...opts, body, headers }).catch(() => { throw new Error("CutLoop isn't answering. Check that it's still running."); });
+    if (res.status === 401) { showLock(); throw new Error("Unauthorized"); }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || data.detail || `HTTP ${res.status}`);
     return data;
   }
+
+  // A button that fails says why, even when its own code doesn't catch the error. Only plain errors are
+  // written for people: a TypeError is a mistake in this page, and its words help nobody.
+  window.addEventListener("unhandledrejection", (e) => {
+    if (e.reason?.name === "Error" && e.reason.message) showToast(e.reason.message);
+  });
 
   // Register root-scoped PWA Service Worker for Mobile & Desktop installability
   if ("serviceWorker" in navigator) {
@@ -120,6 +128,7 @@
       }
       return;
     }
+    if (wizKeyProblem() && wizKey()) return showToast(wizKeyProblem());
     setWizStep(3);
   });
   $("wizBack3")?.addEventListener("click", () => setWizStep(2));
@@ -143,21 +152,19 @@
   // ---------------------------------------------------------------- Simple Mode (default) vs Power Mode
   function applyPowerMode(on) {
     document.body.classList.toggle("simple-mode", !on);
-    const btn = $("powerModeBtn");
-    const st = $("powerModeState");
-    if (btn) btn.classList.toggle("power-on", on);
-    if (st) {
+    document.querySelectorAll(".js-power").forEach((b) => b.classList.toggle("power-on", on));
+    document.querySelectorAll(".js-power-state").forEach((st) => {
       st.textContent = on ? "ON" : "OFF";
-      st.className = `tag ${on ? "tag-purple" : ""}`;
-    }
+      st.classList.toggle("tag-purple", on);
+    });
     try { localStorage.setItem("cutloop_power_mode", on ? "1" : "0"); } catch {}
   }
   applyPowerMode((() => { try { return localStorage.getItem("cutloop_power_mode") === "1"; } catch { return false; } })());
-  $("powerModeBtn")?.addEventListener("click", () => {
+  document.querySelectorAll(".js-power").forEach((b) => b.addEventListener("click", () => {
     const isNowPower = document.body.classList.contains("simple-mode");
     applyPowerMode(isNowPower);
-    showToast(isNowPower ? "Power Mode ON — all 13 studio tools unlocked." : "Simple Mode ON — showing the 6 everyday tools.");
-  });
+    showToast(isNowPower ? "Power Mode is on: every tool is showing." : "Simple Mode is on: only the everyday tools are showing.");
+  }));
 
   // Home quick-start navigation cards & instant 10-second sample Short button
   document.querySelectorAll("[data-go-tab]").forEach((b) =>
@@ -198,7 +205,9 @@
       ? "🚀 Antigravity Account (Opus 5.5 + Gemini 4 Neon — instant, zero downloads)"
       : prov === "ollama" || prov === "llamacpp" || prov === "lmstudio"
         ? "💻 Free Built-In AI ($0 — runs privately on your computer)"
-        : "☁️ Cloud AI (Claude / Gemini / OpenRouter)";
+        : wizKeyMissing()
+          ? "☁️ No key pasted, so your AI choice stays as it was. Add a key any time in Settings."
+          : `☁️ ${CLOUD[prov]?.name || "Your own AI service"}`;
     const enc = /nvenc|videotoolbox|qsv|amf|vaapi/i.test(hwCache?.encoder || "")
       ? "⚡ Fast GPU Video Rendering"
       : "🎬 Standard Video Rendering";
@@ -210,7 +219,52 @@
     `;
   }
 
+  // Cloud AI: work out which service the key is from, and ask when it isn't clear.
+  let wizCloud = false;
+  let wizSvcByHand = false;
+  const wizKey = () => ($("wizApiKey")?.value || "").trim();
+  function wizPutService(id) {
+    $("wizCloudSvc").value = id;
+    const c = CLOUD[id];
+    if (c) {
+      const set = { wizProv: id, wizBaseUrl: c.url, wizEdModel: c.model, wizVisProv: id, wizVisUrl: c.url, wizVisModel: c.vmodel };
+      for (const [f, v] of Object.entries(set)) $(f).value = v;
+    } else if (id === "other") {
+      for (const f of ["wizBaseUrl", "wizEdModel", "wizVisUrl", "wizVisModel"]) $(f).value = "";
+      $("wizProv").value = "openai";
+      $("wizVisProv").value = "llamacpp";
+      $("wizAdvDrawer").open = true;
+    }
+    $("wizKeyHint").textContent = keyHint(wizKey(), id);
+  }
+  const wizFilled = () => !!($("wizBaseUrl").value.trim() && $("wizEdModel").value.trim());
+  /** Cloud AI with no key can't work. Someone's own server may not need one. */
+  const wizKeyMissing = () => wizCloud && !wizKey() && !($("wizCloudSvc").value === "other" && wizFilled());
+  function wizKeyProblem() {
+    if (!wizCloud) return "";
+    if (!wizKey() && $("wizCloudSvc").value !== "other") return "Paste your key first.";
+    if (!$("wizCloudSvc").value) return "Choose which service your key is from first.";
+    return wizFilled() ? "" : "Fill in your service's address and model under Advanced first.";
+  }
+  $("wizApiKey")?.addEventListener("input", () => {
+    if (!wizKey()) wizSvcByHand = false;
+    if (wizSvcByHand) $("wizKeyHint").textContent = keyHint(wizKey(), $("wizCloudSvc").value);
+    else wizPutService(keyKind(wizKey()));
+  });
+  $("wizCloudSvc")?.addEventListener("change", (e) => { wizSvcByHand = true; wizPutService(e.target.value); });
+  /** The service was chosen by picking a ready-made setup or in Advanced, so only show it. */
+  function wizServicePicked(prov) {
+    wizCloud = !["ollama", "antigravity", "llamacpp", "lmstudio", "vllm"].includes(prov);
+    wizSvcByHand = true;
+    $("wizCloudSvc").value = CLOUD[prov] ? prov : "other";
+    $("wizKeyHint").textContent = keyHint(wizKey(), $("wizCloudSvc").value);
+    $("wizSimpleKeyWrap").classList.toggle("hidden", !wizCloud);
+  }
+  $("wizProv")?.addEventListener("change", (e) => wizServicePicked(e.target.value));
+
   function pickQuickMode(mode) {
+    wizCloud = mode === "claude_gemini" || mode === "openrouter";
+    wizSvcByHand = false;
     document.querySelectorAll("[data-quick-mode]").forEach((c) => {
       c.classList.toggle("selected", c.dataset.quickMode === mode);
     });
@@ -227,8 +281,9 @@
       selectedTierId = mode === "openrouter" ? "openrouter_cloud" : "claude_gemini_direct";
       instBox?.classList.add("hidden");
       keyWrap?.classList.remove("hidden");
-      if (step2Note) step2Note.innerHTML = `<strong>☁️ Cloud AI selected!</strong> Paste your API key below (you can also switch between Claude, Gemini, or OpenRouter in Advanced Settings).`;
+      if (step2Note) step2Note.innerHTML = `<strong>☁️ Cloud AI selected!</strong> Paste your API key below. It can be from Claude, Gemini or OpenRouter.`;
       applySelectedTierToInputs();
+      wizPutService(keyKind(wizKey()));
     } else {
       const rec = hwCache?.recommended_tier || "cpu_16gb";
       selectedTierId = rec.includes("openrouter") || rec.includes("claude") || rec.includes("gemini") || rec.includes("antigravity") ? "cpu_16gb" : rec;
@@ -314,8 +369,9 @@
     $("wizTiers").querySelectorAll("[data-tier]").forEach((el) => {
       el.addEventListener("click", () => {
         selectedTierId = el.dataset.tier;
-        applySelectedTierToInputs();
+        wizCloud = false;
         renderWizardHardware();
+        wizServicePicked($("wizProv").value);
         updateStep1Summary();
       });
     });
@@ -336,6 +392,7 @@
     if ($("wizTeamPreset")) $("wizTeamPreset").value = t.recommended_preset;
     if ($("wizAgentCount")) $("wizAgentCount").value = t.recommended_agents;
     if ($("wizTargetChannels")) $("wizTargetChannels").value = t.recommended_channels;
+    if (wizCloud && CLOUD[$("wizCloudSvc").value]) wizPutService($("wizCloudSvc").value);
   }
 
   // ---------------------------------------------------------------- one-click auto-installer
@@ -401,7 +458,7 @@
   async function syncModelInputsFromServer() {
     try {
       const p = await api("/api/providers");
-      if (p.editor_provider === "ollama") {
+      if (p.editor_provider === "ollama" && !wizCloud) {
         if ($("wizProv")) $("wizProv").value = "ollama";
         if ($("wizBaseUrl")) $("wizBaseUrl").value = p.editor_base_url;
         if ($("wizEdModel")) $("wizEdModel").value = p.editor_model;
@@ -486,6 +543,7 @@
     if (pw.length > 0 && pw.length < 8) {
       throw new Error("Studio Password must be at least 8 characters (or leave blank).");
     }
+    if (wizKey() && wizKeyProblem()) throw new Error(`${wizKeyProblem()} It's on step 2.`);
     const updates = {
       EDITOR_PROVIDER: $("wizProv").value.trim(),
       EDITOR_BASE_URL: $("wizBaseUrl").value.trim(),
@@ -500,18 +558,25 @@
       LLAMACPP_MAX_TOKENS: $("wizMaxTokens").value || "4096",
       MAX_KV_SLOTS: String(hwCache?.kv_slots?.safe_parallel_slots || 4),
     };
-    const edKey = ($("wizApiKey")?.value || "").trim();
+    const edKey = wizCloud ? wizKey() : "";
     const visKey = ($("wizVisKey")?.value || "").trim();
-    if (edKey) updates.EDITOR_API_KEY = edKey;
+    // No key for their own server: an older saved one mustn't be sent there.
+    if (wizCloud) updates.EDITOR_API_KEY = edKey || "local";
     if (visKey) updates.VISION_API_KEY = visKey;
-    else if (edKey && updates.VISION_PROVIDER === updates.EDITOR_PROVIDER) updates.VISION_API_KEY = edKey;
+    // Nothing filled in for looking at clips: the writing AI does both.
+    if (!$("wizVisUrl").value.trim()) Object.assign(updates, { VISION_PROVIDER: updates.EDITOR_PROVIDER, VISION_BASE_URL: updates.EDITOR_BASE_URL });
+    if (!updates.VISION_MODEL) updates.VISION_MODEL = updates.EDITOR_MODEL;
+    shareKey(updates, false);
+    // Nothing to work with yet, so leave the AI choice as it was.
+    if (wizKeyMissing()) for (const k of Object.keys(updates)) if (/^(EDITOR|VISION)_/.test(k)) delete updates[k];
+    if (updates.EDITOR_PROVIDER && !(updates.EDITOR_BASE_URL && updates.EDITOR_MODEL)) throw new Error("Fill in the AI address and model under Advanced, on step 2.");
     await api("/api/onboarding/complete", { method: "POST", body: JSON.stringify({ updates }) });
     if (pw.length >= 8) {
       await api("/api/auth/set-password", { method: "POST", body: JSON.stringify({ password: pw }) });
     }
   }
 
-  $("openWizardBtn")?.addEventListener("click", openWizard);
+  document.querySelectorAll(".js-wizard").forEach((b) => b.addEventListener("click", () => { setMore(false); openWizard(); }));
   $("closeWizardBtn")?.addEventListener("click", async () => {
     $("onboardingModal").classList.add("hidden");
     try {
@@ -522,6 +587,11 @@
   $("wizTestBtn")?.addEventListener("click", async () => {
     const st = $("wizPullStatus");
     const btn = $("wizTestBtn");
+    if (wizKeyProblem()) {
+      st.textContent = wizKeyProblem();
+      st.style.color = "#fcd34d";
+      return;
+    }
     btn.disabled = true;
     st.textContent = "Testing AI connection...";
     st.style.color = "#94a3b8";
@@ -530,14 +600,14 @@
         method: "POST",
         body: JSON.stringify({
           base_url: $("wizBaseUrl").value.trim(),
-          api_key: $("wizApiKey").value.trim() || "local",
+          api_key: wizCloud ? wizKey() || "none" : "local", // "local" stands for the saved key
         }),
       });
       if (r.ok) {
         st.textContent = "✓ You're all set! Your AI is connected and ready to edit.";
         st.style.color = "#86efac";
       } else {
-        st.textContent = "Not connected yet — go back to Step 1 and click 'Set up everything automatically', or paste a Cloud API key.";
+        st.textContent = wizCloud ? keyFailed(r, $("wizProv").value) : "Not connected yet — go back to Step 1 and click 'Set up everything automatically', or choose Cloud API Key.";
         st.style.color = "#fcd34d";
       }
     } catch (e) {
@@ -908,14 +978,11 @@
   });
 
   // -------------------------------------------------------------------------
-  // 4. Clip Review 6-Dimension AI Rater + Pre-Flight + Motion Reframe
+  // 4. Clip Review 6-Dimension AI Rater + Pre-Flight
   // -------------------------------------------------------------------------
-  function activeClipId() {
-    const sel = document.querySelector("#clipsList .selected[data-cid], #clipsList .active[data-cid]");
-    if (sel) return sel.dataset.cid;
-    const first = document.querySelector("#clipsList [data-cid]");
-    return first ? first.dataset.cid : null;
-  }
+  // The clip on screen, even when the filter hides its row. An answer that comes back after
+  // another clip was opened is dropped, so a score never shows next to the wrong clip.
+  const activeClipId = () => window.cutloopStudio.selectedClipId();
 
   $("btnRate6D")?.addEventListener("click", async () => {
     const cid = activeClipId();
@@ -923,6 +990,7 @@
     $("rating6DBox").innerHTML = `<div class="sub">Running 6-Dimension AI Video & Packaging Rating (3 Hooks, Thumbnail, Title, Description, Video, Playlist Fit)...</div>`;
     try {
       const r = await api(`/api/clips/${encodeURIComponent(cid)}/rate`, { method: "POST" });
+      if (activeClipId() !== cid) return;
       const d = r.dimensions || {};
       $("rating6DBox").innerHTML = `
         <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px;">
@@ -942,7 +1010,7 @@
         </div>
       `;
     } catch (e) {
-      $("rating6DBox").innerHTML = `<div class="sub">${esc(e.message)}</div>`;
+      if (activeClipId() === cid) $("rating6DBox").innerHTML = `<div class="sub">${esc(e.message)}</div>`;
     }
   });
 
@@ -950,16 +1018,9 @@
     const cid = activeClipId();
     if (!cid) return showToast("Select a clip first");
     const r = await api(`/api/clips/${encodeURIComponent(cid)}/preflight?platform=youtube_shorts`);
+    if (activeClipId() !== cid) return;
     showToast(r.ok ? `Pre-flight PASSED (${r.issues.length} notice(s))` : `Pre-flight flagged ${(r.issues || []).length} issue(s)`);
     $("rating6DBox").innerHTML = `<pre class="prebox mono">${esc(JSON.stringify(r, null, 2))}</pre>`;
-  });
-
-  $("btnMotionReframe")?.addEventListener("click", async () => {
-    const cid = activeClipId();
-    if (!cid) return showToast("Select a clip first");
-    const r = await api(`/api/clips/${encodeURIComponent(cid)}/reframe`, { method: "POST" });
-    showToast(`Smart Motion Reframe center_x=${r.center_x} (${r.samples} frames analyzed)`);
-    $("rating6DBox").innerHTML = `<div class="item mono">Smart 9:16 Crop: <code>${esc(r.crop_expr)}</code></div>`;
   });
 
   // -------------------------------------------------------------------------
@@ -1113,7 +1174,7 @@
   $("btnOpenLoginBrowser")?.addEventListener("click", async () => {
     try {
       const r = await api("/api/browser/login", { method: "POST", body: JSON.stringify({ platform: "all" }) });
-      showToast("Opened dedicated Studio Browser — log into YT/IG/TikTok once, then close it!");
+      showToast("Opened a browser to sign in. Only dry runs use it. To post, connect your accounts on your clips page.");
       $("powerToolOut").textContent = JSON.stringify(r, null, 2);
     } catch (e) { showToast(e.message); }
   });
@@ -1147,13 +1208,28 @@
     showToast("Mobile Ready-to-Post Pack generated & caption copied!");
   });
 
+  /** Runs a tool that takes a while: one press at a time, and the "working" line always gives way to a result or a reason. */
+  async function slowTool(btn, working, run) {
+    btn.disabled = true;
+    $("powerToolOut").textContent = working;
+    try {
+      $("powerToolOut").textContent = JSON.stringify(await run(), null, 2);
+    } catch (e) {
+      $("powerToolOut").textContent = e.message;
+      showToast(e.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   $("btnDubClip")?.addEventListener("click", async () => {
     const cid = $("wfClipSelect")?.value;
     if (!cid) return showToast("Select a clip first");
-    $("powerToolOut").textContent = "Translating & auto-dubbing Short...";
-    const r = await api(`/api/clips/${encodeURIComponent(cid)}/dub`, { method: "POST", body: JSON.stringify({ lang: $("dubLang").value }) });
-    $("powerToolOut").textContent = JSON.stringify(r, null, 2);
-    showToast(`Auto-dubbed into ${r.language}!`);
+    await slowTool($("btnDubClip"), "Translating & auto-dubbing Short...", async () => {
+      const r = await api(`/api/clips/${encodeURIComponent(cid)}/dub`, { method: "POST", body: JSON.stringify({ lang: $("dubLang").value }) });
+      showToast(`Auto-dubbed into ${r.language}!`);
+      return r;
+    });
   });
 
   $("btnBeatDetect")?.addEventListener("click", async () => {
@@ -1173,14 +1249,15 @@
   });
 
   $("btnRunArena")?.addEventListener("click", async () => {
-    $("powerToolOut").textContent = "Benchmarking active local/cloud model (tok/s + JSON validity + CTR score)...";
-    const prov = await api("/api/providers");
-    const r = await api("/api/benchmark/run", {
-      method: "POST",
-      body: JSON.stringify({ models: [{ model: prov.editor_model, base_url: prov.editor_base_url, api_key: "" }] }),
+    await slowTool($("btnRunArena"), "Benchmarking active local/cloud model (tok/s + JSON validity + CTR score)...", async () => {
+      const prov = await api("/api/providers");
+      const r = await api("/api/benchmark/run", {
+        method: "POST",
+        body: JSON.stringify({ models: [{ model: prov.editor_model, base_url: prov.editor_base_url, api_key: "" }] }),
+      });
+      showToast("Model Arena benchmark complete!");
+      return r;
     });
-    $("powerToolOut").textContent = JSON.stringify(r, null, 2);
-    showToast("Model Arena benchmark complete!");
   });
 
   $("addCtaForm")?.addEventListener("submit", async (e) => {
@@ -1409,9 +1486,9 @@
     e.preventDefault();
     const body = $("boardMsgInput").value.trim();
     if (!body) return;
-    $("boardMsgInput").value = "";
     const ch = $("impChannel")?.value || "";
     const r = await api("/api/board/messages", { method: "POST", body: JSON.stringify({ channel_slug: ch, author_role: "human", body }) });
+    $("boardMsgInput").value = "";
     showToast((r.replies || []).length ? `Posted & ${(r.replies || []).length} agent(s) replied!` : "Posted to Agent Message Board");
     loadBoardTab();
   });
@@ -1453,6 +1530,7 @@
       showToast("AI Graph Diagnosis complete & pinned to Red-Pin Board!");
       loadBoardTab();
     } catch (e) {
+      $("advisorOut").innerHTML = `<div class="sub">${esc(e.message)}</div>`;
       showToast(e.message);
     }
   });
@@ -1552,7 +1630,6 @@
   const V1_PRESETS = {
     antigravity_native: { prov: "antigravity", url: "antigravity://local", model: "claude-opus-5-5-medium", vprov: "antigravity", vurl: "antigravity://local", vmodel: "gemini-4-neon-medium" },
     antigravity_max: { prov: "antigravity", url: "antigravity://local", model: "claude-opus-5-5-high", vprov: "antigravity", vurl: "antigravity://local", vmodel: "gemini-4-neon-high" },
-    claude_gemini: { prov: "anthropic", url: "https://api.anthropic.com/v1", model: "claude-sonnet-4-5", vprov: "gemini", vurl: "https://generativelanguage.googleapis.com/v1beta/openai", vmodel: "gemini-2.5-flash" },
     claude_gemini_or: { prov: "openrouter", url: "https://openrouter.ai/api/v1", model: "anthropic/claude-sonnet-4", vprov: "openrouter", vurl: "https://openrouter.ai/api/v1", vmodel: "google/gemini-2.5-flash" },
     gemini_direct: { prov: "gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-pro", vprov: "gemini", vurl: "https://generativelanguage.googleapis.com/v1beta/openai", vmodel: "gemini-2.5-flash" },
     llamacpp_p40: { prov: "llamacpp", url: "http://127.0.0.1:8081/v1", model: "qwen3-30b-a3b-q4_k_m.gguf", vprov: "ollama", vurl: "http://127.0.0.1:11434/v1", vmodel: "qwen2.5vl:7b" },
@@ -1568,7 +1645,8 @@
       if ($("pVisProv")) $("pVisProv").value = pr.vprov || pr.prov;
       if ($("pVisUrl")) $("pVisUrl").value = pr.vurl;
       if ($("pVisModel")) $("pVisModel").value = pr.vmodel;
-      showToast(`Loaded ${btn.dataset.v1Preset} preset — click Save Providers`);
+      presetPicked();
+      showToast(`Loaded ${btn.dataset.v1Preset} preset — click Save AI Settings`);
     })
   );
 
@@ -1994,7 +2072,7 @@
               </div>
               <button type="button" class="btn btn-sm btn-red" data-del-quick-acc="${esc(a.id)}">Disconnect</button>
             </div>`).join("")
-        : `<div class="item sub">No accounts connected for this channel yet. Click YouTube, TikTok, Instagram, or Buffer above to connect in 1 click.</div>`;
+        : `<div class="item sub">No accounts connected for this channel yet. Pick one above to set it up.</div>`;
     } catch (e) {
       box.innerHTML = `<div class="item sub">${esc(e.message)}</div>`;
     }
@@ -2012,7 +2090,7 @@
   });
 
   document.querySelectorAll("[data-quick-connect]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       const plat = btn.dataset.quickConnect;
       const ch = $("chConnectTarget")?.value || "";
       if (!ch) return showToast("Create or select a channel on the left first!");
@@ -2021,47 +2099,59 @@
         showToast("Paste your Buffer API token to import all Buffer channels in 1 click!");
         return;
       }
-      try {
-        const r = await api("/api/browser/login", {
-          method: "POST",
-          body: JSON.stringify({ channel_slug: ch, platform: plat }),
-        });
-        showToast(r.message || `Opened ${plat} login — sign in once and CutLoop remembers your session!`);
-        setTimeout(loadChannelConnectedAccounts, 2500);
-      } catch (err) {
-        // Fallback: guide user cleanly to Post & Schedule to save credentials
-        showToast(`${err.message} — you can also link it in Post & Schedule.`);
-        document.querySelector('.nav-btn[data-tab="social"]')?.click();
-      }
+      // The clips page owns connecting accounts. It opens on the channel saved here.
+      try { localStorage.setItem("cl.channel", ch); } catch { /* private window */ }
+      location.href = "/#connect";
     });
   });
 
   // --- Clips Auto-Clipper (inside Clips tab) ---
   function syncAutopilotStepCards() {
-    $("apStepDownload")?.classList.toggle("on", !!$("apAutoDownload")?.checked);
     $("apStepClip")?.classList.toggle("on", !!$("apAutoClip")?.checked);
     $("apStepUpload")?.classList.toggle("on", !!$("apAutoUpload")?.checked);
   }
-  for (const id of ["apAutoDownload", "apAutoClip", "apAutoUpload"]) {
+  for (const id of ["apAutoClip", "apAutoUpload"]) {
     $(id)?.addEventListener("change", syncAutopilotStepCards);
+  }
+
+  /** Shows a saved value even when the list doesn't offer it, so saving again can't change it. */
+  function pickSaved(sel, value, label) {
+    if (!sel || !value) return;
+    sel.querySelector("[data-saved]")?.remove();
+    if (![...sel.options].some((o) => o.value === value)) {
+      const o = new Option(label, value);
+      o.dataset.saved = "1";
+      sel.add(o);
+    }
+    sel.value = value;
+  }
+
+  // The channel whose autopilot settings were changed here and not saved yet.
+  let apUnsaved = "";
+  for (const id of ["apEnabled", "apAutoClip", "apAutoUpload", "apWatchUrls", "apClipCount", "apLengthPreset", "apLayout", "apCheckHours"]) {
+    $(id)?.addEventListener("input", () => { apUnsaved = $("apChannel")?.value || ""; });
   }
 
   async function loadAutopilot() {
     const ch = $("apChannel")?.value || "";
+    if (ch && apUnsaved === ch) return;
     try {
       const d = await api(`/api/clips/autopilot${ch ? `?channel=${encodeURIComponent(ch)}` : ""}`);
+      if (($("apChannel")?.value || "") !== ch || (ch && apUnsaved === ch)) return;
+      apUnsaved = "";
       const c = d.config || {};
       if ($("apToolPill")) {
         $("apToolPill").textContent = d.has_yt_dlp ? "✓ yt-dlp Ready for VOD Downloads" : "⚠ Install yt-dlp in Quick Setup";
         $("apToolPill").className = `tag ${d.has_yt_dlp ? "tag-green" : "tag-red"}`;
       }
-      if ($("apAutoDownload")) $("apAutoDownload").checked = c.auto_download !== false;
       if ($("apAutoClip")) $("apAutoClip").checked = c.auto_clip !== false;
       if ($("apAutoUpload")) $("apAutoUpload").checked = !!c.auto_upload;
-      if ($("apEnabled")) $("apEnabled").checked = !!c.enabled;
-      if ($("apClipCount") && c.clip_count) $("apClipCount").value = String(c.clip_count);
-      if ($("apLayout") && c.layout_mode) $("apLayout").value = c.layout_mode;
-      if ($("apCheckHours") && c.check_every_hours) $("apCheckHours").value = String(c.check_every_hours);
+      // Older versions had a separate download switch. Off meant "don't fetch", so watching shows as off too.
+      if ($("apEnabled")) $("apEnabled").checked = !!c.enabled && c.auto_download !== false;
+      if (c.clip_count) pickSaved($("apClipCount"), String(c.clip_count), `Top ${c.clip_count} best moments`);
+      if (c.layout_mode) pickSaved($("apLayout"), c.layout_mode, `Keep what I have (${c.layout_mode})`);
+      if (c.check_every_hours) pickSaved($("apCheckHours"), String(c.check_every_hours), `${c.check_every_hours} hours`);
+      if (c.min_sec && c.max_sec) pickSaved($("apLengthPreset"), `${c.min_sec},${c.max_sec}`, `Keep what I have (${c.min_sec}–${c.max_sec} sec)`);
       if ($("apWatchUrls")) $("apWatchUrls").value = (c.watch_urls || []).join("\n");
       const accs = d.connected_accounts || [];
       if ($("apUploadStatus")) {
@@ -2086,13 +2176,13 @@
     if (!ch) return showToast("Create a channel in My Channels first!");
     const urls = ($("apWatchUrls")?.value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const { min_sec, max_sec } = parseLengthPreset();
+    apUnsaved = "";
     try {
       await api("/api/clips/autopilot/config", {
         method: "POST",
         body: JSON.stringify({
           channel_slug: ch,
           enabled: !!$("apEnabled")?.checked,
-          auto_download: !!$("apAutoDownload")?.checked,
           auto_clip: !!$("apAutoClip")?.checked,
           auto_upload: !!$("apAutoUpload")?.checked,
           watch_urls: urls,
@@ -2106,6 +2196,7 @@
       if ($("apSaveMsg")) $("apSaveMsg").textContent = `✓ Saved Autopilot & Watchlist (${urls.length} creator link${urls.length === 1 ? "" : "s"}).`;
       showToast("✓ Autopilot settings saved!");
     } catch (err) {
+      apUnsaved = ch;
       if ($("apSaveMsg")) $("apSaveMsg").textContent = err.message;
       showToast(err.message);
     }

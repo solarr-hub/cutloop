@@ -28,13 +28,13 @@
 
   <div id="appShell" class="shell hidden">
     <aside class="sidebar">
-      <div class="brand">
-        <img src="/static/icon.svg" alt="CutLoop" />
+      <a class="brand" href="/" title="Back to my clips">
+        <img src="/static/icon.svg" alt="" />
         <div>
           <div class="brand-t">CutLoop</div>
           <div class="brand-s">AI Video Shorts Studio</div>
         </div>
-      </div>
+      </a>
       <nav class="nav">
         <div class="nav-group">Create</div>
         <button class="nav-btn active" data-tab="overview">🏠 Home</button>
@@ -55,22 +55,23 @@
         <button class="nav-btn" data-tab="providers">⚙️ Settings</button>
       </nav>
       <div class="sidebar-foot">
-        <button id="powerModeBtn" class="btn btn-sm mode-toggle-btn" type="button" title="Switch between clean Simple Mode and all 13 Pro tools">
-          <span>⚡ Power Mode</span><span id="powerModeState" class="tag">OFF</span>
+        <button class="btn btn-sm mode-toggle-btn js-power" type="button" title="Switch between clean Simple Mode and all 13 Pro tools">
+          <span>⚡ Power Mode</span><span class="tag js-power-state">OFF</span>
         </button>
         <div id="liveDot" class="sub mono"><span class="dot dot-off"></span> Connecting…</div>
         <div id="gpuPill" class="sub mono pro-only">GPU: checking...</div>
         <div style="display:grid;grid-template-columns:1fr auto;gap:6px;">
-          <button id="openWizardBtn" class="btn btn-sm btn-primary" type="button">✨ Quick Setup</button>
+          <button class="btn btn-sm btn-primary js-wizard" type="button">✨ Quick Setup</button>
           <button id="helpBtn" class="btn btn-sm" type="button" title="Keyboard shortcuts (?)">?</button>
         </div>
-        <button id="logoutBtn" class="btn btn-sm hidden" type="button">🔒 Lock Studio</button>
+        <button class="btn btn-sm js-lock hidden" type="button">🔒 Lock Studio</button>
         <a class="donate-pill" href="https://github.com/sponsors/solarr-hub" target="_blank" rel="noopener">💚 Free &amp; Open-Source · Donate</a>
       </div>
     </aside>
 
     <div class="main">
       <header class="topbar">
+        <a class="btn btn-sm" href="/">← Back to my clips</a>
         <h2 id="pageTitle">Home</h2>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button id="topUpdateBadge" class="btn btn-sm btn-purple hidden" type="button" title="New CutLoop release available!">⬆ Update Available</button>
@@ -102,7 +103,7 @@
               <button class="quick-card" data-go-tab="channels" type="button">
                 <span class="qc-icon">📺</span>
                 <strong>Connect Your Channel</strong>
-                <span>Set your channel name, what it does, style preset &amp; link YouTube/TikTok.</span>
+                <span>Set your channel name, what it does and its style, then connect the accounts you post to.</span>
               </button>
               <button class="quick-card" id="homeQuickDemo" type="button">
                 <span class="qc-icon">🎬</span>
@@ -372,15 +373,15 @@
               <div class="connect-grid" style="margin-bottom:12px;">
                 <button class="connect-btn-card" data-quick-connect="youtube" type="button">
                   <span class="cb-ico">▶️</span>
-                  <div><strong>Connect YouTube</strong><span>Sign in via browser session</span></div>
+                  <div><strong>Connect YouTube</strong><span>Set it up on your clips page</span></div>
                 </button>
                 <button class="connect-btn-card" data-quick-connect="tiktok" type="button">
                   <span class="cb-ico">🎵</span>
-                  <div><strong>Connect TikTok</strong><span>Sign in via browser session</span></div>
+                  <div><strong>Connect TikTok</strong><span>Set it up on your clips page</span></div>
                 </button>
                 <button class="connect-btn-card" data-quick-connect="instagram" type="button">
                   <span class="cb-ico">📸</span>
-                  <div><strong>Connect Instagram</strong><span>Sign in via browser session</span></div>
+                  <div><strong>Connect Instagram</strong><span>Set it up on your clips page</span></div>
                 </button>
                 <button class="connect-btn-card" data-quick-connect="buffer" type="button">
                   <span class="cb-ico">🗓️</span>
@@ -446,10 +447,9 @@
           <div class="autopilot-steps">
             <div class="ap-step on" id="apStepDownload">
               <div class="ap-step-head">
-                <div><span class="ap-step-num">1</span><strong>Auto-Download VODs</strong></div>
-                <label class="ap-toggle"><input id="apAutoDownload" type="checkbox" checked /> ON</label>
+                <div><span class="ap-step-num">1</span><strong>Get the Stream</strong></div>
               </div>
-              <div class="sub">Downloads the pasted stream or grabs the newest VOD from your watched creator channels.</div>
+              <div class="sub">Downloads the stream you paste. With Watch Automatically on, it also downloads new streams from the creators you list below. Streams can be several GB each.</div>
             </div>
             <div class="ap-step on" id="apStepClip">
               <div class="ap-step-head">
@@ -675,6 +675,7 @@
                 <!-- Timeline & crop editor pane -->
                 <div id="rpane-edit" class="hidden">
                   <div class="sub" style="margin-bottom:8px;">Drag cut edges on the timeline, adjust the crop boxes on the source frame, then render. Your manual edit is saved as a gold-standard <code>chosen</code> DPO example and a Taste Vault pattern.</div>
+                  <div id="edNews" class="item hidden" role="status" style="margin-bottom:8px;">A new version of this clip is ready. What you changed here is still here. <button id="edNewsLoad" class="btn btn-sm" type="button">Load the new version instead</button></div>
                   <div id="tlTrack" class="timeline" aria-label="Source timeline"></div>
                   <div id="tlCuts" class="list" style="max-height:220px;margin:10px 0;"></div>
                   <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
@@ -727,9 +728,9 @@
                     <button id="pubYoutube" class="btn btn-sm btn-purple" type="button">▶️ Upload to YouTube (private)</button>
                     <button id="btnRate6D" class="btn btn-sm btn-primary" type="button">🎯 6D Viral AI Rating</button>
                     <button id="btnPreflight" class="btn btn-sm" type="button">🛡️ Safe-Zone Pre-Flight</button>
-                    <button id="btnMotionReframe" class="btn btn-sm" type="button">🎥 Smart Motion Reframe</button>
                   </div>
                   <div id="rating6DBox" style="margin-bottom:12px;"></div>
+                  <div id="pubNews" class="item hidden" role="status" style="margin-bottom:12px;">New titles and captions are ready. What you typed is still here. <button id="pubNewsLoad" class="btn btn-sm" type="button">Use the new ones instead</button></div>
                   <div class="publish-grid">
                     <div>
                       <div class="sub" style="font-weight:700;margin-bottom:6px;">Thumbnail</div>
@@ -1064,9 +1065,9 @@
                 <h3 class="card-title">⚡ Durable Workflow Engine &amp; Chrome Auto-Scheduler</h3>
                 <span id="wfChromeBadge" class="tag">Chrome --</span>
               </div>
-              <p class="sub">SQLite-checkpointed pipeline (<code>HookGate → TitleTagAgent → SafeZone → Dedupe → SchedulePost → MetricsSync24h</code>) with automatic fallback: <strong>Chrome CDP → Buffer → Zernio → Official API → Mobile Export Pack</strong>.</p>
+              <p class="sub">Checks a clip step by step (<code>HookGate → TitleTagAgent → SafeZone → Dedupe → SchedulePost → MetricsSync24h</code>). A dry run tries the steps and posts nothing. A live run puts the clip on your posting schedule, using the accounts you connected on <a href="/">your clips page</a>. The browser sign-in here is only used by dry runs.</p>
               <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
-                <button id="btnOpenLoginBrowser" class="btn btn-primary btn-sm" type="button">🌐 Open Studio Browser to Log In (YT / IG / TikTok)</button>
+                <button id="btnOpenLoginBrowser" class="btn btn-primary btn-sm" type="button">🌐 Sign in for dry runs</button>
                 <button id="btnRunWfDry" class="btn btn-sm" type="button">🧪 Dry-Run Selected Clip</button>
                 <button id="btnRunWfLive" class="btn btn-purple btn-sm" type="button">🚀 Run Live Pipeline</button>
                 <button id="btnMobilePack" class="btn btn-sm" type="button">📱 1-Tap Mobile Export Pack</button>
@@ -1274,7 +1275,7 @@
                   <strong>Free Built-In AI ($0)</strong>
                   <span>Runs privately on your own PC with zero monthly bills. Click Auto-Setup if you haven't installed it yet.</span>
                 </button>
-                <button class="simple-ai-card" data-v1-preset="claude_gemini" type="button">
+                <button id="cardCloud" class="simple-ai-card" type="button">
                   <div style="font-size:20px;">☁️</div>
                   <strong>Cloud API Key</strong>
                   <span>Best for older laptops. Paste a Claude, Gemini, or OpenRouter key below.</span>
@@ -1289,6 +1290,11 @@
                     <button id="btnTestEd" class="btn" type="button">✅ Check AI Connection</button>
                     <button id="btnSettingsAutoInstall" class="btn btn-purple" type="button">⚡ Auto-Install Local Tools</button>
                   </div>
+                </div>
+                <div id="pSvcRow" class="hidden" style="margin-bottom:10px;">
+                  <label class="fl" for="pCloudSvc">This key is from</label>
+                  <select id="pCloudSvc"><option value="">Choose the service</option><option value="anthropic">Claude (Anthropic)</option><option value="gemini">Google Gemini</option><option value="openrouter">OpenRouter</option><option value="other">Something else (set it in Advanced)</option></select>
+                  <div id="pKeyHint" class="sub" role="status" style="margin-top:4px;"></div>
                 </div>
                 <div id="testResult" class="sub mono" style="margin-bottom:10px;"></div>
 
@@ -1455,14 +1461,18 @@
       <button id="mobileMoreBtn" class="mbtn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="mobileMoreSheet">☰<span>More</span></button>
     </nav>
     <div id="mobileMoreSheet" class="mobile-more hidden" role="menu" aria-label="More Studio sections">
-      <button class="mmore" data-tab="agents" type="button" role="menuitem">🤖 Swarm &amp; Agents</button>
-      <button class="mmore" data-tab="board" type="button" role="menuitem">📌 Red-Pin Board</button>
-      <button class="mmore" data-tab="comfy" type="button" role="menuitem">🎨 AI Gen &amp; Niches</button>
-      <button class="mmore" data-tab="automations" type="button" role="menuitem">⚡ Workflows &amp; Power</button>
-      <button class="mmore" data-tab="social" type="button" role="menuitem">📅 Auto-Post &amp; Stats</button>
-      <button class="mmore" data-tab="training" type="button" role="menuitem">🧬 DPO &amp; LoRA</button>
-      <button class="mmore" data-tab="remote" type="button" role="menuitem">📱 Phone Remote</button>
-      <button class="mmore" data-tab="providers" type="button" role="menuitem">⚙️ Models &amp; Settings</button>
+      <button class="mmore" data-tab="styles" type="button" role="menuitem">🎨 Video Styles</button>
+      <button class="mmore" data-tab="social" type="button" role="menuitem">📤 Post &amp; Schedule</button>
+      <button class="mmore pro-only" data-tab="vault" type="button" role="menuitem">🧠 Style Memory</button>
+      <button class="mmore pro-only" data-tab="agents" type="button" role="menuitem">🤖 Swarm &amp; Agents</button>
+      <button class="mmore pro-only" data-tab="board" type="button" role="menuitem">📌 Red-Pin Board</button>
+      <button class="mmore pro-only" data-tab="comfy" type="button" role="menuitem">🎨 AI Gen &amp; Niches</button>
+      <button class="mmore pro-only" data-tab="automations" type="button" role="menuitem">⚡ Workflows &amp; Power</button>
+      <button class="mmore pro-only" data-tab="training" type="button" role="menuitem">🧬 DPO &amp; LoRA</button>
+      <button class="mmore pro-only" data-tab="remote" type="button" role="menuitem">📱 Phone Remote</button>
+      <button class="mmore js-wizard" type="button" role="menuitem">✨ Quick Setup</button>
+      <button class="mmore js-power" type="button" role="menuitem">⚡ Power Mode <span class="tag js-power-state">OFF</span></button>
+      <button class="mmore js-lock hidden" type="button" role="menuitem">🔒 Lock Studio</button>
     </div>
   </div>
 
@@ -1565,6 +1575,9 @@
           <div id="wizSimpleKeyWrap" class="hidden" style="margin-bottom:12px;">
             <label class="fl" for="wizApiKey">Paste Your API Key (Anthropic Claude, Google Gemini, or OpenRouter)</label>
             <input id="wizApiKey" class="input" type="password" placeholder="Paste your API key here…" autocomplete="off" />
+            <label class="fl" for="wizCloudSvc" style="margin-top:8px;">This key is from</label>
+            <select id="wizCloudSvc"><option value="">Choose the service</option><option value="anthropic">Claude (Anthropic)</option><option value="gemini">Google Gemini</option><option value="openrouter">OpenRouter</option><option value="other">Something else (set it in Advanced)</option></select>
+            <div id="wizKeyHint" class="sub" role="status" style="margin-top:4px;"></div>
           </div>
 
           <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;padding:12px 14px;border-radius:12px;background:rgba(15,23,42,0.7);border:1px solid var(--border);margin-bottom:12px;">
@@ -1590,10 +1603,10 @@
                     <option value="openai">Custom OpenAI-Compatible API</option>
                   </select>
                 </div>
-                <div><label class="fl" for="wizBaseUrl">Editor Base URL</label><input id="wizBaseUrl" class="input" required /></div>
+                <div><label class="fl" for="wizBaseUrl">Editor Base URL</label><input id="wizBaseUrl" class="input" /></div>
               </div>
               <div class="form-row">
-                <div><label class="fl" for="wizEdModel">Editor Model</label><input id="wizEdModel" class="input" required /></div>
+                <div><label class="fl" for="wizEdModel">Editor Model</label><input id="wizEdModel" class="input" /></div>
                 <div style="display:flex;align-items:flex-end;">
                   <button id="wizPullBtn" class="btn btn-sm" type="button">⬇ Pull Model via Ollama</button>
                 </div>
@@ -1610,10 +1623,10 @@
                     <option value="llamacpp">llama.cpp / Custom Local</option>
                   </select>
                 </div>
-                <div><label class="fl" for="wizVisUrl">Vision Base URL</label><input id="wizVisUrl" class="input" required /></div>
+                <div><label class="fl" for="wizVisUrl">Vision Base URL</label><input id="wizVisUrl" class="input" /></div>
               </div>
               <div class="form-row">
-                <div><label class="fl" for="wizVisModel">Vision Model</label><input id="wizVisModel" class="input" required /></div>
+                <div><label class="fl" for="wizVisModel">Vision Model</label><input id="wizVisModel" class="input" /></div>
                 <div><label class="fl" for="wizVisKey">Vision API Key (Optional if same as Editor)</label><input id="wizVisKey" class="input" type="password" placeholder="Leave blank if same or local" autocomplete="off" /></div>
               </div>
               <div style="display:grid;grid-template-columns:2fr 1fr 1fr 1fr;gap:10px;margin-bottom:10px;align-items:end;">

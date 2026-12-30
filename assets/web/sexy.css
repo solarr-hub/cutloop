@@ -187,6 +187,9 @@ body {
 
 /* Mobile PWA Bottom Bar Safe Area */
 @media (max-width: 860px) {
+  /* The status chips get their own row, so the page's name keeps its place. */
+  .main .topbar { flex-wrap: wrap !important; }
+  .topbar > div { flex-basis: 100%; }
   .mobile-nav {
     background: rgba(7, 11, 20, 0.92) !important;
     backdrop-filter: blur(18px);
