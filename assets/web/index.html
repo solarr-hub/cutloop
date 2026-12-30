@@ -675,6 +675,7 @@
                 <!-- Timeline & crop editor pane -->
                 <div id="rpane-edit" class="hidden">
                   <div class="sub" style="margin-bottom:8px;">Drag cut edges on the timeline, adjust the crop boxes on the source frame, then render. Your manual edit is saved as a gold-standard <code>chosen</code> DPO example and a Taste Vault pattern.</div>
+                  <div id="edNews" class="item hidden" role="status" style="margin-bottom:8px;">A new version of this clip is ready. What you changed here is still here. <button id="edNewsLoad" class="btn btn-sm" type="button">Load the new version instead</button></div>
                   <div id="tlTrack" class="timeline" aria-label="Source timeline"></div>
                   <div id="tlCuts" class="list" style="max-height:220px;margin:10px 0;"></div>
                   <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
@@ -730,6 +731,7 @@
                     <button id="btnMotionReframe" class="btn btn-sm" type="button">🎥 Smart Motion Reframe</button>
                   </div>
                   <div id="rating6DBox" style="margin-bottom:12px;"></div>
+                  <div id="pubNews" class="item hidden" role="status" style="margin-bottom:12px;">New titles and captions are ready. What you typed is still here. <button id="pubNewsLoad" class="btn btn-sm" type="button">Use the new ones instead</button></div>
                   <div class="publish-grid">
                     <div>
                       <div class="sub" style="font-weight:700;margin-bottom:6px;">Thumbnail</div>

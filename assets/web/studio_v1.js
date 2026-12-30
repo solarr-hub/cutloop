@@ -2131,10 +2131,19 @@
     sel.value = value;
   }
 
+  // The channel whose autopilot settings were changed here and not saved yet.
+  let apUnsaved = "";
+  for (const id of ["apEnabled", "apAutoClip", "apAutoUpload", "apWatchUrls", "apClipCount", "apLengthPreset", "apLayout", "apCheckHours"]) {
+    $(id)?.addEventListener("input", () => { apUnsaved = $("apChannel")?.value || ""; });
+  }
+
   async function loadAutopilot() {
     const ch = $("apChannel")?.value || "";
+    if (ch && apUnsaved === ch) return;
     try {
       const d = await api(`/api/clips/autopilot${ch ? `?channel=${encodeURIComponent(ch)}` : ""}`);
+      if (($("apChannel")?.value || "") !== ch || (ch && apUnsaved === ch)) return;
+      apUnsaved = "";
       const c = d.config || {};
       if ($("apToolPill")) {
         $("apToolPill").textContent = d.has_yt_dlp ? "✓ yt-dlp Ready for VOD Downloads" : "⚠ Install yt-dlp in Quick Setup";
@@ -2172,6 +2181,7 @@
     if (!ch) return showToast("Create a channel in My Channels first!");
     const urls = ($("apWatchUrls")?.value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const { min_sec, max_sec } = parseLengthPreset();
+    apUnsaved = "";
     try {
       await api("/api/clips/autopilot/config", {
         method: "POST",
@@ -2191,6 +2201,7 @@
       if ($("apSaveMsg")) $("apSaveMsg").textContent = `✓ Saved Autopilot & Watchlist (${urls.length} creator link${urls.length === 1 ? "" : "s"}).`;
       showToast("✓ Autopilot settings saved!");
     } catch (err) {
+      apUnsaved = ch;
       if ($("apSaveMsg")) $("apSaveMsg").textContent = err.message;
       showToast(err.message);
     }

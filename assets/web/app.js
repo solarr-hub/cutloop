@@ -19,7 +19,25 @@
     editor: null,
     publish: null,
     lastTelemetry: 0,
+    ticks: new Map(), // stream id -> the moments ticked in it, as "start-end"
   };
+  // What the Edit and Publish panes show, and whether something was changed there that isn't saved.
+  const pane = {
+    edit: { box: "rpane-edit", news: "edNews", id: null, version: 0, dirty: false, sent: false },
+    publish: { box: "rpane-publish", news: "pubNews", id: null, version: 0, dirty: false },
+  };
+  /** Work finishing in the background may only reload a pane when nobody is in the middle of something there. */
+  function keepPane(P, c, changed, again) {
+    if (P.id !== c.id) return false;
+    const at = document.activeElement;
+    if (!P.dirty && !($(P.box).contains(at) && at.matches("input,textarea,select"))) return !changed && !again;
+    if (changed) $(P.news).classList.remove("hidden");
+    return true;
+  }
+  function paneLoaded(P, c) {
+    Object.assign(P, { id: c.id, version: c.version, dirty: false, sent: false });
+    $(P.news).classList.add("hidden");
+  }
 
   // ---------------------------------------------------------------- helpers
   const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -172,10 +190,11 @@
         loadClips(open).then(() => { if (S.rpane === "compare" && j.clip_id === S.selectedClipId) loadCompare(); });
         loadSystem();
       }
-      if (j.kind === "publish_package" && j.clip_id === S.selectedClipId) loadPublish();
+      if (j.kind === "publish_package" && j.clip_id === S.selectedClipId) loadPublish(true);
       if (j.kind === "vod_harvest") loadVods();
       if (j.kind === "reference_clone") loadChannels();
     } else if (d.status === "failed") {
+      if (j.kind === "manual_edit" && j.clip_id === pane.edit.id) pane.edit.sent = false; // still only on this page
       toast(`❌ ${j.kind} failed: ${(d.error || d.text || "").slice(0, 160)}`, 7000);
       loadSystem();
     }
@@ -613,6 +632,18 @@
     try { const r = await upload("/api/vods/upload", fd, $("vodProgress")); $("vodFile").value = ""; S.selectedVodId = r.vod.id; toast("Uploaded — harvesting highlights"); loadVods(); } catch (err) { toast(err.message); }
   });
 
+  // Ticks belong to a moment, not to its place in the list: sorting again moves moments around.
+  const candAt = (c) => `${c.start}-${c.end}`;
+  function ticksFor(id, cands) {
+    if (!cands.length) return new Set();
+    const here = new Set(cands.map(candAt));
+    const kept = [...(S.ticks.get(id) || [])];
+    const still = kept.filter((k) => here.has(k));
+    // The best three to start with, and again if every ticked moment is gone.
+    if (!S.ticks.has(id) || (kept.length && !still.length)) still.push(...cands.filter((c) => c.index < 3).map(candAt));
+    S.ticks.set(id, new Set(still));
+    return S.ticks.get(id);
+  }
   function renderVod(v) {
     if (!v) { $("vodDetail").classList.add("hidden"); return; }
     $("vodDetail").classList.remove("hidden");
@@ -624,9 +655,10 @@
     if (v.status === "ready" && !vid.src.endsWith(src)) vid.src = src;
     renderVodCurve(v);
     const cands = v.candidates || [];
+    const ticks = ticksFor(v.id, cands);
     $("vodCandidates").innerHTML = cands.length
       ? cands.map((c) => `<div class="item cand">
-          <input type="checkbox" data-cand="${c.index}" ${c.index < 3 ? "checked" : ""} aria-label="Select candidate ${c.index + 1}" />
+          <input type="checkbox" data-cand="${c.index}" data-at="${candAt(c)}" ${ticks.has(candAt(c)) ? "checked" : ""} aria-label="Select candidate ${c.index + 1}" />
           <div>
             <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;"><button class="btn btn-sm" data-seek="${c.start}" type="button">▶ ${fmtTs(c.start)} – ${fmtTs(c.end)}</button><span class="sub">${c.duration}s</span><span class="tag tag-sky">score ${c.score}</span></div>
             <div class="reasons">${(c.reasons || []).map((r) => `<span class="tag">${esc(r)}</span>`).join("")}</div>
@@ -635,6 +667,10 @@
       : `<div class="item sub">${v.status === "ready" ? "No candidates found." : "Analysis in progress…"}</div>`;
   }
   $("vodCandidates").addEventListener("click", (e) => { const b = e.target.closest("[data-seek]"); if (b) { const vid = $("vodVideo"); vid.currentTime = Number(b.dataset.seek); vid.play().catch(() => {}); } });
+  $("vodCandidates").addEventListener("change", (e) => {
+    const b = e.target.closest("[data-cand]"), t = S.ticks.get(S.selectedVodId);
+    if (b && t) { if (b.checked) t.add(b.dataset.at); else t.delete(b.dataset.at); }
+  });
   $("btnVodRender").addEventListener("click", async () => {
     const idx = [...document.querySelectorAll("[data-cand]:checked")].map((c) => Number(c.dataset.cand));
     if (!idx.length) return toast("Tick at least one window");
@@ -734,7 +770,7 @@
       : `<div class="item sub">No feedback yet. Tell the local Student what to improve!</div>`;
     const running = [...S.jobs.values()].find((j) => j.clip_id === id && (j.status === "queued" || j.status === "running"));
     if (running) showInlineJob(running); else $("revJob").classList.add("hidden");
-    if (S.rpane === "compare") loadCompare();
+    if (S.rpane === "compare" && S.cmpOf !== `${id} ${c.version}`) loadCompare();
     if (S.rpane === "edit") loadEditor();
     if (S.rpane === "publish") loadPublish();
   }
@@ -744,7 +780,7 @@
     S.clips = d.clips || [];
     renderClipsList();
     const vis = visibleClips(), has = (id) => id && S.clips.some((c) => c.id === id);
-    if (has(open)) selectClip(open);
+    if (has(open) && !pane.edit.dirty && !pane.publish.dirty) selectClip(open);
     else if (has(S.selectedClipId)) selectClip(S.selectedClipId);
     else if (vis.length) selectClip(vis[0].id);
     else if (S.selectedClipId) { // it was deleted, and there is nothing to show instead
@@ -790,14 +826,17 @@
     if (p !== "compare") document.querySelectorAll("#cmpVideos video").forEach((v) => v.pause());
     if (p === "compare") loadCompare();
     if (p === "edit") loadEditor();
-    if (p === "publish") loadPublish();
+    if (p === "publish") loadPublish(false, true);
   }
   document.querySelectorAll("[data-rpane]").forEach((b) => b.addEventListener("click", () => setRPane(b.dataset.rpane)));
 
   // ---------------------------------------------------------------- compare (side-by-side / A/B)
   async function loadCompare() {
-    if (!S.selectedClipId) return;
-    const d = await api(`/api/clips/${S.selectedClipId}/versions`);
+    const id = S.selectedClipId;
+    if (!id) return;
+    const d = await api(`/api/clips/${id}/versions`);
+    if (S.selectedClipId !== id) return;
+    S.cmpOf = `${id} ${S.clips.find((c) => c.id === id)?.version}`;
     S.versions = (d.versions || []).filter((v) => v.available);
     const vs = S.versions.map((v) => v.version);
     S.cmpSel = S.cmpSel.filter((v) => vs.includes(v));
@@ -867,10 +906,17 @@
 
   // ---------------------------------------------------------------- timeline & crop editor
   async function loadEditor() {
-    const c = S.clips.find((x) => x.id === S.selectedClipId);
+    const c = S.clips.find((x) => x.id === S.selectedClipId), P = pane.edit;
     if (!c) return;
+    const changed = P.version !== c.version;
+    if (P.id === c.id && P.sent && changed) P.dirty = false; // the new version is the edit made here
+    if (keepPane(P, c, changed)) return;
+    if (P.id !== c.id) { P.id = null; P.dirty = false; S.editor = null; $("tlTrack").innerHTML = ""; $("tlCuts").innerHTML = ""; }
+    const ask = P.ask = {};
     let info;
     try { info = await api(`/api/clips/${c.id}/source-info`); } catch (err) { toast(err.message); return; }
+    if (P.ask !== ask || S.selectedClipId !== c.id || (P.id === c.id && P.dirty && keepPane(P, c, changed))) return;
+    paneLoaded(P, c);
     const plan = JSON.parse(JSON.stringify(info.plan || c.plan || {}));
     if (plan.pipeline === "faceless_explainer") { $("tlTrack").innerHTML = `<div class="sub" style="padding:14px;">Faceless explainers are edited via beats — use critique or the vault for now.</div>`; return; }
     S.editor = { clipId: c.id, plan, cuts: JSON.parse(JSON.stringify(plan.cuts || [])), dur: info.duration_sec || 60, srcW: info.width || 1920, srcH: info.height || 1080, sel: 0, img: null, playhead: 0 };
@@ -924,19 +970,24 @@
   });
   $("tlCuts").addEventListener("click", (e) => {
     const d = e.target.closest("[data-delcut]");
-    if (d) { S.editor.cuts.splice(Number(d.dataset.delcut), 1); S.editor.sel = 0; renderTimeline(); selectCut(0); return; }
+    if (d) { editChanged(); S.editor.cuts.splice(Number(d.dataset.delcut), 1); S.editor.sel = 0; renderTimeline(); selectCut(0); return; }
     const row = e.target.closest("[data-row]");
     if (row && !e.target.closest("input,select")) selectCut(Number(row.dataset.row));
   });
   $("tlAdd").addEventListener("click", () => {
     const E = S.editor; if (!E) return;
     const s = clamp(E.playhead, 0, Math.max(0, E.dur - 1));
+    editChanged();
     E.cuts.push({ start: s, end: Math.min(E.dur, s + 5), speed: 1 });
     E.cuts.sort((a, b) => a.start - b.start);
     renderTimeline();
     selectCut(E.cuts.findIndex((c) => c.start === s));
   });
-  $("tlReset").addEventListener("click", () => loadEditor());
+  const reloadEditor = () => { pane.edit.id = null; loadEditor(); };
+  $("tlReset").addEventListener("click", reloadEditor);
+  $("edNewsLoad").addEventListener("click", reloadEditor);
+  const editChanged = () => { if (S.editor) { pane.edit.dirty = true; pane.edit.sent = false; } };
+  for (const ev of ["input", "change"]) $("rpane-edit").addEventListener(ev, editChanged);
 
   let tlDrag = null;
   $("tlTrack").addEventListener("pointerdown", (e) => {
@@ -953,6 +1004,7 @@
   });
   $("tlTrack").addEventListener("pointermove", (e) => {
     if (!tlDrag || !S.editor) return;
+    editChanged();
     const E = S.editor, rect = $("tlTrack").getBoundingClientRect();
     const t = ((e.clientX - rect.left) / rect.width) * E.dur;
     const c = E.cuts[tlDrag.i], dt = t - tlDrag.t0;
@@ -1042,6 +1094,7 @@
   });
   cv.addEventListener("pointermove", (e) => {
     if (!cropDrag) return;
+    editChanged();
     const E = S.editor, r = cv.getBoundingClientRect();
     const px = (e.clientX - r.left) / cropDrag.k, py = (e.clientY - r.top) / cropDrag.k;
     const b = E.cuts[E.sel][cropDrag.name], b0 = cropDrag.b0;
@@ -1062,20 +1115,26 @@
     const hook = $("edHook").value;
     plan.sfx = { ...(plan.sfx || {}), hook: { ...(plan.sfx?.hook || {}), file: hook, enabled: !!hook } };
     plan.captions = { ...(plan.captions || {}), style: $("edCapStyle").value || plan.captions?.style, words_per_chunk: clamp(Number($("edCapWords").value) || 3, 1, 6), enabled: $("edCapOn").value === "true", censor: $("edCensor").value === "true" };
+    pane.edit.sent = true;
     try {
       const r = await api(`/api/clips/${E.clipId}/manual-edit`, { method: "POST", body: JSON.stringify({ plan, note: $("edNote").value }) });
       onJobEvent({ job_id: r.job.id, kind: "manual_edit", clip_id: E.clipId, channel_slug: r.job.channel_slug, status: "queued", pct: 0, text: "Queued" });
       $("edNote").value = "";
       toast("Gold edit queued — saved as a chosen DPO example when rendered");
-    } catch (err) { toast(err.message); }
+    } catch (err) { pane.edit.sent = false; toast(err.message); }
   });
 
   // ---------------------------------------------------------------- publish
   const LIMITS = { youtube_shorts: { title: 100, body: 5000, label: "YouTube Shorts" }, tiktok: { title: 0, body: 2200, label: "TikTok" }, instagram_reels: { title: 0, body: 2200, label: "Instagram Reels" } };
-  async function loadPublish() {
-    if (!S.selectedClipId) return;
+  /** `news`: a new package was written. `again`: load it even if this clip is already shown. */
+  async function loadPublish(news = false, again = false) {
+    const c = S.clips.find((x) => x.id === S.selectedClipId), P = pane.publish;
+    if (!c || keepPane(P, c, news, again || P.version !== c.version)) return;
+    const ask = P.ask = {};
     let d;
-    try { d = await api(`/api/publish/${S.selectedClipId}`); } catch (err) { toast(err.message); return; }
+    try { d = await api(`/api/publish/${c.id}`); } catch (err) { toast(err.message); return; }
+    if (P.ask !== ask || S.selectedClipId !== c.id || (P.id === c.id && P.dirty && keepPane(P, c, news))) return;
+    paneLoaded(P, c);
     S.publish = d;
     $("pubThumb").src = d.thumbnail_url ? `${d.thumbnail_url}?t=${Date.now()}` : "";
     $("pubThumb").alt = d.thumbnail_url ? "Selected thumbnail frame" : "No thumbnail yet — generate the package";
@@ -1104,7 +1163,8 @@
       const el = card.querySelector('[data-c="description"]'); el.textContent = `${n} / ${lim.body} incl. hashtags`; el.classList.toggle("over", n > lim.body);
     });
   }
-  $("pubPlatforms").addEventListener("input", updateCounts);
+  $("pubPlatforms").addEventListener("input", () => { pane.publish.dirty = true; updateCounts(); });
+  $("pubNewsLoad").addEventListener("click", () => { pane.publish.id = null; loadPublish(); });
   function collectPackage() {
     const base = (S.publish && S.publish.package) || {};
     const platforms = {};
@@ -1117,30 +1177,40 @@
     });
     return { ...base, platforms };
   }
+  /** Saves the words on screen to the clip they were written for, and returns that clip's id. */
+  async function savePackage() {
+    const P = pane.publish, id = P.id;
+    if (!id) throw new Error("Open a clip first");
+    const pkg = collectPackage();
+    await api(`/api/publish/${id}`, { method: "PUT", body: JSON.stringify({ package: pkg }) });
+    if (P.id === id && JSON.stringify(collectPackage().platforms) === JSON.stringify(pkg.platforms)) P.dirty = false;
+    return id;
+  }
   $("pubGenerate").addEventListener("click", async () => {
-    try { const r = await api(`/api/publish/${S.selectedClipId}/package`, { method: "POST", body: "{}" }); onJobEvent({ job_id: r.job.id, kind: "publish_package", clip_id: S.selectedClipId, status: "queued", pct: 0, text: "Queued" }); toast("Writing platform copy & picking a thumbnail…"); } catch (err) { toast(err.message); }
+    const id = S.selectedClipId;
+    try { const r = await api(`/api/publish/${id}/package`, { method: "POST", body: "{}" }); onJobEvent({ job_id: r.job.id, kind: "publish_package", clip_id: id, status: "queued", pct: 0, text: "Queued" }); toast("Writing platform copy & picking a thumbnail…"); } catch (err) { toast(err.message); }
   });
   $("pubSave").addEventListener("click", async () => {
-    try { await api(`/api/publish/${S.selectedClipId}`, { method: "PUT", body: JSON.stringify({ package: collectPackage() }) }); toast("Saved (platform limits re-applied)"); loadPublish(); } catch (err) { toast(err.message); }
+    try { await savePackage(); toast("Saved (platform limits re-applied)"); loadPublish(false, true); } catch (err) { toast(err.message); }
   });
   $("pubBundle").addEventListener("click", async () => {
     try {
-      await api(`/api/publish/${S.selectedClipId}`, { method: "PUT", body: JSON.stringify({ package: collectPackage() }) });
+      const id = await savePackage();
       toast("Building bundle…");
-      const r = await api(`/api/publish/${S.selectedClipId}/bundle`, { method: "POST", body: "{}" });
+      const r = await api(`/api/publish/${id}/bundle`, { method: "POST", body: "{}" });
       const a = document.createElement("a"); a.href = r.zip_url; a.download = ""; document.body.appendChild(a); a.click(); a.remove();
-      loadPublish();
+      loadPublish(false, true);
     } catch (err) { toast(err.message); }
   });
   async function push(target) {
     const names = { webhook: "the configured webhook", buffer: "your Buffer queue", youtube: "YouTube (privacy from Providers, default private)" };
-    if (!window.confirm(`Send ${S.selectedClipId} to ${names[target]}?`)) return;
+    if (!window.confirm(`Send ${pane.publish.id} to ${names[target]}?`)) return;
     try {
-      await api(`/api/publish/${S.selectedClipId}`, { method: "PUT", body: JSON.stringify({ package: collectPackage() }) });
-      const r = await api(`/api/publish/${S.selectedClipId}/push`, { method: "POST", body: JSON.stringify({ target }) });
+      const id = await savePackage();
+      const r = await api(`/api/publish/${id}/push`, { method: "POST", body: JSON.stringify({ target }) });
       toast(`Sent to ${target}${r.result?.url ? `: ${r.result.url}` : ""}`);
     } catch (err) { toast(err.message, 7000); }
-    loadPublish();
+    loadPublish(false, true);
   }
   $("pubWebhook").addEventListener("click", () => push("webhook"));
   $("pubBuffer").addEventListener("click", () => push("buffer"));
