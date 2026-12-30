@@ -506,37 +506,29 @@ pub async fn run_title_maker(channel_slug: &str, topic: &str, clip_id: Option<&s
     let ep = endpoint_for_role("title_maker", profile.as_ref());
     let system = format!("{soul}\n\n{mem}\nReturn ONLY valid JSON.");
     let user = format!(
-        "Channel: {channel_slug}\nTopic/Clip: {topic}\nCount: {count}\nVault:\n{vault}\nPast memory hits: {recall:?}\n\n\
-         Return JSON: {{\"titles\":[{{\"title\":\"...\",\"angle\":\"curiosity|shock|challenge|payoff\",\"estimated_ctr_score\":88}}],\"ab_pair\":[\"variant A\",\"variant B\"]}}"
+        "Channel: {channel_slug}\nTopic/Clip: {topic}\nCount: {count}\nVault:\n{vault}\nPast memory hits: {recall:?}\n\n{}\n\
+         Return JSON: {{\"titles\":[{{\"title\":\"...\"}}],\"ab_pair\":[\"variant A\",\"variant B\"]}}",
+        crate::titles::RULES
     );
     let (out, engine) = match ask_json(&ep, &system, &user, 0.75).await {
         Ok((v, eng)) if v["titles"].is_array() => (v, eng),
-        _ => (deterministic_titles(topic, count), "deterministic-fallback".into()),
+        _ => {
+            let clip = clip_id.and_then(db::get_clip);
+            let said = clip.map(|c| crate::titles::from_clip(&crate::titles::material(&c)).titles).unwrap_or_default();
+            (plain_titles(said, topic, count), "deterministic-fallback".into())
+        }
     };
     let run_id = db::log_agent_run("title_maker", channel_slug, clip_id.unwrap_or(""), &format!("Titles: {topic}"), &out, &engine, "done");
     json!({"ok": true, "run_id": run_id, "engine": engine, "result": out})
 }
 
-fn deterministic_titles(topic: &str, count: usize) -> Value {
-    let clean = if topic.trim().is_empty() { "this wild moment" } else { topic.trim() };
-    let templates = [
-        (format!("Wait until you see {clean}…"), "curiosity", 91),
-        (format!("Nobody expected {clean} to end like this"), "shock", 89),
-        (format!("Why {clean} actually works (explained fast)"), "payoff", 87),
-        (format!("Bro really tried {clean} 💀"), "challenge", 90),
-        (format!("The 3-second mistake in {clean}"), "curiosity", 86),
-        (format!("How {clean} breaks every rule"), "shock", 85),
-        (format!("Watch closely at 0:04 — {clean}"), "curiosity", 88),
-        (format!("{clean}: genius or pure luck?"), "challenge", 84),
-    ];
-    let titles: Vec<Value> = templates
-        .into_iter()
-        .take(count)
-        .map(|(t, a, s)| json!({"title": t, "angle": a, "estimated_ctr_score": s}))
-        .collect();
-    let a = titles.first().and_then(|v| v["title"].as_str()).unwrap_or(clean).to_string();
-    let b = titles.get(1).and_then(|v| v["title"].as_str()).unwrap_or(clean).to_string();
-    json!({"titles": titles, "ab_pair": [a, b]})
+/// Titles without an AI: what was said in the clip first, then the topic as it was typed. Nothing is
+/// promised that nobody checked.
+fn plain_titles(said: Vec<String>, topic: &str, count: usize) -> Value {
+    let topic = if topic.trim().is_empty() { "This moment" } else { topic.trim() };
+    let plain = ["", "The moment: ", "What happened: ", "One clip: ", "Short version: ", "About: "].map(|p| format!("{p}{topic}"));
+    let titles: Vec<String> = said.into_iter().chain(plain).take(count).collect();
+    json!({"titles": titles.iter().map(|t| json!({"title": t})).collect::<Vec<_>>(), "ab_pair": &titles[..2]})
 }
 
 pub async fn run_description_maker(channel_slug: &str, title: &str, transcript: &str, clip_id: Option<&str>) -> Value {
@@ -561,16 +553,16 @@ pub async fn run_description_maker(channel_slug: &str, title: &str, transcript: 
             (
                 json!({
                     "youtube_shorts": {
-                        "description": format!("{short_body}\n\nSubscribe for daily drops! #Shorts {niche_tag}"),
+                        "description": format!("{short_body}\n\n#Shorts {niche_tag}"),
                         "hashtags": ["#Shorts", niche_tag.clone(), "#fyp"],
-                        "pinned_comment": "Would you have done this differently? Drop your take below 👇"
+                        "pinned_comment": "What would you have done?"
                     },
                     "tiktok": {
-                        "caption": format!("{title} — watch till the end 👀 #fyp {niche_tag} #viral"),
+                        "caption": format!("{title} #fyp {niche_tag}"),
                         "hashtags": ["#fyp", niche_tag.clone(), "#viral", "#shorts"]
                     },
                     "instagram_reels": {
-                        "caption": format!("{short_body}\n\nSave this & follow for more!\n\n#reels {niche_tag} #explore #viral #trending"),
+                        "caption": format!("{short_body}\n\n#reels {niche_tag} #explore #viral #trending"),
                         "hashtags": ["#reels", niche_tag, "#explore", "#viral", "#trending"]
                     },
                     "seo_keywords": crate::publisher::extract_keywords(&format!("{title} {transcript}"), 8)
@@ -681,9 +673,12 @@ mod tests {
     fn deterministic_agents_produce_valid_outputs() {
         let n = deterministic_niches("drag racing cars", 4);
         assert!(n["niches"].as_array().unwrap().len() >= 2);
-        let t = deterministic_titles("turbo launch", 5);
+        let t = plain_titles(vec!["I have never missed this jump".into()], "turbo launch", 5);
         assert_eq!(t["titles"].as_array().unwrap().len(), 5);
-        assert_eq!(t["ab_pair"].as_array().unwrap().len(), 2);
+        assert_eq!(t["ab_pair"], json!(["I have never missed this jump", "turbo launch"]), "what was said leads");
+        for v in plain_titles(vec![], "turbo launch", 12)["titles"].as_array().unwrap() {
+            assert!(v["estimated_ctr_score"].is_null() && crate::titles::problem(v["title"].as_str().unwrap(), &Default::default(), 100) != Some("empty hype"), "{v}");
+        }
     }
 
     #[test]

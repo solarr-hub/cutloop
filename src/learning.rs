@@ -6,7 +6,6 @@ use crate::audio_lib::resolve_asset;
 use crate::captions::Segment;
 use crate::config::{exports_dir, uploads_dir};
 use crate::db::{self, ClipRecord, FeedbackEvent};
-use crate::harvester::parse_ytdlp_progress;
 use crate::jobs::JobCtx;
 use crate::probes::run_signal_probes;
 use crate::renderer::{RenderReport, default_plan, render_plan};
@@ -21,7 +20,6 @@ use serde_json::{Map, Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::LazyLock;
 use uuid::Uuid;
 
@@ -730,7 +728,7 @@ pub async fn job_import_render(ctx: &JobCtx, payload: &Value) -> Result<Value, S
     let clip_id = payload["clip_id"].as_str().map(String::from).unwrap_or_else(|| new_clip_id(&cslug));
     let title = payload["title"].as_str().unwrap_or("Imported Short").to_string();
     let pipeline = payload["pipeline"].as_str().unwrap_or("vod_clip").to_string();
-    let layout = payload["layout_mode"].as_str().unwrap_or("full_action").to_string();
+    let layout = payload["layout_mode"].as_str().unwrap_or("auto").to_string();
     let src = payload["source_path"].as_str().ok_or("source_path missing")?.to_string();
     if !Path::new(&src).is_file() {
         return Err(format!("Source file not found: {src}"));
@@ -1148,29 +1146,11 @@ pub async fn job_manual_edit(ctx: &JobCtx, payload: &Value) -> Result<Value, Str
 // ---------------------------------------------------------------------------
 
 async fn ytdlp_download(ctx: &JobCtx, url: &str, out_mp4: &Path, pct_from: f64, pct_to: f64) -> Result<(), String> {
-    let mut child = crate::util::tokio_cmd("yt-dlp")
-        .args(["--newline", "--no-playlist", "-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best", "--merge-output-format", "mp4", "-o"])
-        .arg(out_mp4)
-        .arg("--")
-        .arg(crate::util::validate_remote_media_url(url)?)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("yt-dlp not found on PATH: {e}"))?;
-    let stdout = child.stdout.take().ok_or("no yt-dlp stdout")?;
-    let progress = crate::harvester::each_line(stdout, |line| {
-        if let Some(p) = parse_ytdlp_progress(line) {
-            ctx.progress(pct_from + (pct_to - pct_from) * p / 100.0, &format!("Downloading {p:.0}%"));
-        }
-    });
-    let (_, out) = tokio::join!(progress, child.wait_with_output());
-    let out = out.map_err(|e| e.to_string())?;
-    if !out.status.success() || !out_mp4.exists() {
-        return Err(format!("yt-dlp download failed: {}", String::from_utf8_lossy(&out.stderr).chars().take(400).collect::<String>()));
-    }
-    Ok(())
+    // Only ever measured, never played, so the smaller file is the better one.
+    let hear = |p: f64| ctx.progress(pct_from + (pct_to - pct_from) * p / 100.0, &format!("Downloading {p:.0}%"));
+    crate::harvester::ytdlp_fetch(url, crate::harvester::formats(false), out_mp4, hear)
+        .await
+        .map_err(|e| format!("yt-dlp download failed: {}", e.chars().take(400).collect::<String>()))
 }
 
 pub async fn job_reference_clone(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {

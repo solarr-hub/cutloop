@@ -73,6 +73,15 @@ fn watching(cfg: &Value) -> bool {
     cfg["enabled"].as_bool().unwrap_or(false) && cfg["auto_download"].as_bool().unwrap_or(true)
 }
 
+/// The shape automatic clips get. The front page used to write `full_action` for everybody, which
+/// crops the webcam off. It only counts as somebody's choice once automatic clips were turned on.
+pub fn layout_of(cfg: &Value) -> &str {
+    match cfg["layout_mode"].as_str().unwrap_or("auto") {
+        "full_action" if cfg["auto_clip"] == false && cfg["layout_chosen"] != true => "auto",
+        l => l,
+    }
+}
+
 async fn run_due(now: f64) {
     for ch in vault::list_channels() {
         let (Some(slug), cfg) = (ch["slug"].as_str(), &ch["autopilot"]) else { continue };
@@ -110,8 +119,7 @@ async fn queue_new(channel: &str, url: &str, cfg: &Value, seen: &mut Vec<String>
     }
     let listed = if harvester::looks_like_channel(url) { harvester::recent_vods(url, 8).await? } else { vec![(url.to_string(), String::new())] };
     // Anything pasted in by hand counts as seen too.
-    let have: Vec<String> = db::list_vods(Some(channel)).into_iter().map(|v| v.source_url).collect();
-    let known: Vec<String> = seen.iter().cloned().chain(have).collect();
+    let known: Vec<String> = seen.iter().cloned().chain(db::stream_urls(channel)).collect();
     // A stream that's still on isn't marked as seen, so a later check takes it once it's over.
     let (mut new, mut live) = (Vec::new(), Vec::new());
     for v in pick_new(&listed, &known, first) {
@@ -120,7 +128,7 @@ async fn queue_new(channel: &str, url: &str, cfg: &Value, seen: &mut Vec<String>
     for (u, _) in &new {
         let payload = json!({
             "channel_slug": channel, "url": u, "auto_clip": cfg["auto_clip"].as_bool().unwrap_or(true), "auto_upload": cfg["auto_upload"].as_bool().unwrap_or(false),
-            "clip_count": cfg["clip_count"], "min_sec": cfg["min_sec"], "max_sec": cfg["max_sec"], "layout_mode": cfg["layout_mode"].as_str().unwrap_or("full_action"),
+            "clip_count": cfg["clip_count"], "min_sec": cfg["min_sec"], "max_sec": cfg["max_sec"], "layout_mode": layout_of(cfg),
         });
         jobs::enqueue("vod_autopilot", channel, "", payload).await?;
         seen.push(u.clone());
@@ -145,6 +153,19 @@ async fn queue_new(channel: &str, url: &str, cfg: &Value, seen: &mut Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_old_default_shape_is_not_a_choice() {
+        for (cfg, shape) in [
+            (json!({}), "auto"),
+            (json!({"auto_clip": false, "layout_mode": "full_action"}), "auto"),
+            (json!({"auto_clip": true, "layout_mode": "full_action"}), "full_action"),
+            (json!({"auto_clip": false, "layout_mode": "full_action", "layout_chosen": true}), "full_action"),
+            (json!({"auto_clip": false, "layout_mode": "split_facecam"}), "split_facecam"),
+        ] {
+            assert_eq!(layout_of(&cfg), shape, "{cfg}");
+        }
+    }
 
     fn l(ids: &[&str]) -> Vec<(String, String)> {
         ids.iter().map(|i| (i.to_string(), String::new())).collect()

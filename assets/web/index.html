@@ -139,6 +139,7 @@
                   <div>
                     <label class="fl" for="impLayout">Screen Framing</label>
                     <select id="impLayout">
+                      <option value="auto">Pick for me (keeps the face in)</option>
                       <option value="full_action">Full-Screen Vertical (Action / General)</option>
                       <option value="split_facecam">Facecam on Top + Gameplay Below</option>
                       <option value="full_facecam">Talking Head / Selfie Vertical</option>
@@ -345,6 +346,7 @@
                       <div>
                         <label class="fl" for="chLayout">Default Screen Framing</label>
                         <select id="chLayout">
+                          <option value="auto">Pick for me (keeps the face in)</option>
                           <option value="full_action">Full-Screen Vertical</option>
                           <option value="split_facecam">Facecam on Top + Gameplay Below</option>
                           <option value="full_facecam">Talking Head Vertical</option>
@@ -479,6 +481,7 @@
                   <div>
                     <label class="fl" for="apLayout">Screen Framing</label>
                     <select id="apLayout">
+                      <option value="auto">Pick for me (keeps the face in)</option>
                       <option value="full_action">Full-Screen Vertical</option>
                       <option value="split_facecam">Facecam Top + Gameplay Bottom</option>
                       <option value="full_facecam">Talking Head / Selfie</option>
@@ -576,9 +579,9 @@
               </div>
               <div id="vodDetail" class="card hidden" style="margin-top:14px;">
                 <div class="card-head">
-                  <div><h3 id="vodTitle" class="card-title">--</h3><div id="vodMeta" class="sub mono">--</div></div>
+                  <div><h3 id="vodTitle" class="card-title">--</h3><div id="vodMeta" class="sub mono">--</div><div id="vodNote" class="sub"></div></div>
                   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                    <select id="vodLayout" style="width:auto;" aria-label="Layout for batch render"><option value="full_action">Full-Screen Vertical</option><option value="split_facecam">Facecam Top + Gameplay</option><option value="full_facecam">Talking Head Vertical</option></select>
+                    <select id="vodLayout" style="width:auto;" aria-label="Layout for batch render"><option value="auto">Pick for me</option><option value="full_action">Full-Screen Vertical</option><option value="split_facecam">Facecam Top + Gameplay</option><option value="full_facecam">Talking Head Vertical</option></select>
                     <button id="btnVodRender" class="btn btn-primary btn-sm" type="button">🎬 Cut Selected Clips</button>
                   </div>
                 </div>
@@ -1057,19 +1060,17 @@
           </div>
         </section>
 
-        <!-- PHASE 8 AUTOMATIONS, CHROME CDP SCHEDULER & NEXT-10 POWER TOOLS -->
+        <!-- PHASE 8 AUTOMATIONS & NEXT-10 POWER TOOLS -->
         <section id="tab-automations" class="view hidden">
           <div class="grid-2">
             <div class="card">
               <div class="card-head">
-                <h3 class="card-title">⚡ Durable Workflow Engine &amp; Chrome Auto-Scheduler</h3>
-                <span id="wfChromeBadge" class="tag">Chrome --</span>
+                <h3 class="card-title">⚡ Check and line up a clip</h3>
               </div>
-              <p class="sub">Checks a clip step by step (<code>HookGate → TitleTagAgent → SafeZone → Dedupe → SchedulePost → MetricsSync24h</code>). A dry run tries the steps and posts nothing. A live run puts the clip on your posting schedule, using the accounts you connected on <a href="/">your clips page</a>. The browser sign-in here is only used by dry runs.</p>
+              <p class="sub">Checks the opening, the safe area and whether this clip already went out, then puts it on your posting schedule for every account you connected on <a href="/" style="color:inherit">your clips page</a>. Trying it first shows what would happen and posts nothing.</p>
               <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
-                <button id="btnOpenLoginBrowser" class="btn btn-primary btn-sm" type="button">🌐 Sign in for dry runs</button>
-                <button id="btnRunWfDry" class="btn btn-sm" type="button">🧪 Dry-Run Selected Clip</button>
-                <button id="btnRunWfLive" class="btn btn-purple btn-sm" type="button">🚀 Run Live Pipeline</button>
+                <button id="btnRunWfDry" class="btn btn-sm" type="button">🧪 Try it, post nothing</button>
+                <button id="btnRunWfLive" class="btn btn-purple btn-sm" type="button">🚀 Line it up</button>
                 <button id="btnMobilePack" class="btn btn-sm" type="button">📱 1-Tap Mobile Export Pack</button>
               </div>
               <div class="form-row" style="margin-bottom:10px;">
