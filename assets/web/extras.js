@@ -115,7 +115,7 @@
     $("wUms").hidden = !words.some((w) => w.um && !w.cut); $("wLoud").hidden = !words.some((w) => w.swear);
   }
   // The same word, however it was written down. CutLoop compares them like this too.
-  const plain = (s) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "") || s.trim().toLowerCase();
+  const plain = (s) => s.toLowerCase().replace(/[^\p{Alphabetic}\p{N}]/gu, "") || s.trim().toLowerCase();
   const mark = (i, on) => { words[i].cut = on; const b = $("wWords").querySelector(`[data-w="${i}"]`); b.classList.toggle("x", on); b.setAttribute("aria-pressed", on); };
   async function openWords(c, b) {
     clip = c; const was = b.textContent; b.disabled = true; b.textContent = "Listening";

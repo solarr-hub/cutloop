@@ -18,6 +18,7 @@
   const opened = new Set();           // clips with their "Change something" list open
   const live = new Map();             // job id -> progress
   const failed = new Map();           // job id -> message, until dismissed
+  const anyones = new Set();          // the ones of those that belong to no channel, like an install
   const ups = new Map();              // files being copied: row id -> its request
   const kept = [];                    // boxes a login that ran out closed, to open again after it
   let maxMb = 0;                      // the biggest file this address takes
@@ -94,7 +95,7 @@
     const before = W, had = new Set(live.keys());
     W = w;
     if (before && before.channel !== w.channel) {  // what went wrong was about the other channel
-      for (const id of failed.keys()) if (!id.startsWith("up-")) failed.delete(id);
+      for (const id of failed.keys()) if (!id.startsWith("up-") && !anyones.has(id)) failed.delete(id);
       toldBad = null; dry.clear(); pastFailures().catch(() => {});
     }
     if (cur && !cur.found) cur = find(key(cur)) || cur;  // same moment, new object
@@ -334,7 +335,7 @@
   function unheard(c) {
     const s = c.captions; if (!s || (s.state === "ok" && !s.bleep_missing)) return "";
     const why = s.state === "skipped" ? "There was nothing on this PC to listen with." : "Listening to it didn't work.";
-    const act = s.state === "skipped" && !W.tools.words ? `<button class="btn" type="button" data-do="listener">Install the listener</button>` : s.can_redo ? `<button class="btn" type="button" data-do="redo">Make it again</button>` : "";
+    const act = !W.tools.words ? `<button class="btn" type="button" data-do="listener">Install the listener</button>` : s.can_redo ? `<button class="btn" type="button" data-do="redo">Make it again</button>` : "";
     return `<div class="miss${s.bleep_missing ? " loud" : ""}"><p><b>${s.bleep_missing ? "Swearing isn't bleeped in this one" : "No captions on this one"}</b>${why}</p>${act}</div>`;
   }
   function clipCard(c) {
@@ -715,7 +716,7 @@
   function postRow(p) {
     const b = (what, label, c = "quiet") => `<button class="${c}" type="button" data-post="${what}">${label}</button>`;
     const act = { scheduled: b("cancel", "Cancel"), handed: b("cancel", "Cancel"), ready: b("help", "Post it", "btn go") + b("cancel", "Skip"), failed: (binned(p) ? "" : b("again", "Try again")) + b("cancel", "Remove"), unknown: b("done", "It's posted") + b("again", "Try again") + b("cancel", "Remove"), posted: (/^https:/.test(p.url) ? `<a class="quiet" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">Watch it</a>` : "") + (counting === p.id ? "" : b("count", p.seen?.views == null ? "Add views" : "Update views")) }[p.status] || "";
-    return `<li class="post" data-id="${esc(p.id)}"><time>${esc(p.status === "posted" || isBad(p) ? new Date(p.when * 1000).toLocaleDateString([], { month: "short", day: "numeric" }) : clock(p.when))}</time>${p.thumb ? `<img loading="lazy" alt="" src="${esc(p.thumb)}">` : "<span></span>"}<div><b>${esc(p.title || p.clip_title || "A clip that was deleted")}</b><small>${esc(via(p))}</small>${p.seen?.views == null || counting === p.id ? status(p) : ""}${behind(p) ? `<small class="warn">${esc(holder(p))} has the version from before your last change. To send the new one, ${["youtube", "vidiq"].includes(p.service) ? `delete it on ${p.service === "youtube" ? "YouTube" : "vidIQ's site"}` : "cancel this"} and post the clip again.</small>` : ""}${seen(p)}</div><div class="do">${act}</div></li>`;
+    return `<li class="post" data-id="${esc(p.id)}"><time>${esc(p.status === "posted" || isBad(p) ? new Date(p.when * 1000).toLocaleDateString([], { month: "short", day: "numeric" }) : clock(p.when))}</time>${p.thumb ? `<img loading="lazy" alt="" src="${esc(p.thumb)}">` : "<span></span>"}<div><b>${esc(p.title || p.clip_title || "A clip that was deleted")}</b><small>${esc(via(p))}</small>${p.seen?.views == null || counting === p.id ? status(p) : ""}${behind(p) ? `<small class="warn">${esc(holder(p))} has the version from before your last change. To send the new one, ${["youtube", "vidiq"].includes(p.service) ? `delete it on ${p.service === "youtube" ? "YouTube" : "vidIQ's site"}, then cancel it here` : "cancel this"} and post the clip again.</small>` : ""}${seen(p)}</div><div class="do">${act}</div></li>`;
   }
   function topPosts(done) {
     const t = P.top; if (!t || !done.length) return "";
@@ -1060,9 +1061,9 @@
     stopHover(); await api(`/api/wall/streams/${encodeURIComponent(id)}`, null, "DELETE"); load();
   });
   const halt = guard(async (b) => {
-    const id = b.dataset.stop, up = ups.get(id); if (up) return up.abort();
+    const id = b.dataset.stop, up = ups.get(id), vod = live.get(id)?.vod_id; if (up) return up.abort();
     b.disabled = true;
-    try { await api(`/api/wall/jobs/${encodeURIComponent(id)}/stop`, {}); toast("Stopped."); } finally { b.disabled = false; load(); }
+    try { await api(`/api/wall/jobs/${encodeURIComponent(id)}/stop`, {}); toast("Stopped."); asked.delete(vod); } finally { b.disabled = false; load(); }
   });
   const rescan = guard(async (id) => { await api(`/api/wall/streams/${encodeURIComponent(id)}/rescan`, {}); load(); });
   const twOpen = (on) => { $("twForm").hidden = !on; $("twAsk").hidden = on; if (on) { $("twName").value = W.twitch || ""; $("twName").focus(); } };
@@ -1076,7 +1077,7 @@
   $("speak").innerHTML = `<option value="">Work it out</option>` + "en es pt fr de it nl pl tr ru uk ar hi bn id vi th ja ko zh sv da no fi el cs sk hu ro bg hr sr he fa ur ta te ms tl ca my km lo".split(" ").map((c) => [c, tongues.of(c)]).sort((x, y) => x[1].localeCompare(y[1])).map(([c, n]) => `<option value="${c}">${esc(n)}</option>`).join("");
   $("speak").addEventListener("change", guard(async () => {
     const v = hero(), c = $("speak").value;
-    try { await api(`/api/wall/streams/${encodeURIComponent(v.id)}/language`, { language: c }); v.language = c; } finally { drawReel(); }
+    try { await api(`/api/wall/streams/${encodeURIComponent(v.id)}/language`, { language: c }); for (const x of W.vods) if (x.id === v.id) x.language = c; load(); } finally { drawReel(); }
     toast(c ? `Saved. New clips from this stream are heard as ${tongues.of(c)}. Press Scan again to pick its moments that way too.` : "Saved. CutLoop works it out the next time it listens.", 8000);
   }));
   $("work").addEventListener("click", (e) => { const d = e.target.dataset; if (d.dismiss) { failed.delete(d.dismiss); hush("cl.hushjobs", [d.dismiss]); drawJobs(); } else if (d.stop) halt(e.target); else if (d.queue) { allJobs = !allJobs; drawJobs(); } else if (d.retry) rescan(d.retry); else if (d.dropvod) dropVod(d.dropvod); });
@@ -1126,7 +1127,7 @@
       live.delete(d.job_id);
       const away = elsewhere({ channel_slug: d.channel_slug });
       if (d.status === "failed" && away) toast(`On ${away}: ${(kindName[d.kind] || "A job").toLowerCase()} didn't work.`, 7000);
-      else if (d.status === "failed" && d.kind !== "vod_harvest") failed.set(d.job_id, `${kindName[d.kind] || "A job"} didn't work: ${d.error || d.text || "unknown problem"}`);
+      else if (d.status === "failed" && d.kind !== "vod_harvest") { failed.set(d.job_id, `${kindName[d.kind] || "A job"} didn't work: ${d.error || d.text || "unknown problem"}`); if (!d.channel_slug) anyones.add(d.job_id); }
       if (d.status === "done" && failed.size) pastFailures().catch(() => {});
       if (d.status === "done" && d.kind === "import_render") toast(away ? `Clip finished on ${away}.` : "Clip finished. It's under Finished.");
       const c = W.clips.find((x) => x.id === d.clip_id);

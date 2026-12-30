@@ -62,11 +62,11 @@ export class Mock {
       r.writeHead(m ? 206 : 200, { "content-type": f.endsWith("m4a") ? "audio/mp4" : "video/mp4", "accept-ranges": "bytes", "content-length": z - a + 1, ...(m ? { "content-range": `bytes ${a}-${z}/${d.length}` } : {}) }); if (this.cut && x[1]) { const half = Math.min(z + 1, a + Math.floor(d.length / 6)); r.write(d.subarray(a, half)); setTimeout(() => r.destroy(), 1500); return; } return r.end(d.subarray(a, z + 1));
     }
     x = p.match(/^\/api\/wall\/jobs\/(.+)\/stop$/);
-    if (x) { const j = s.jobs.find((y) => y.id === x[1]); if (!j) return J({ ok: false, error: "That's already finished." }, 409); s.jobs = s.jobs.filter((y) => y !== j); const v = s.vods.find((y) => y.id === j.vod_id); if (v) Object.assign(v, { status: "failed", error: "You stopped this before it finished." }); this.emit("job", { job_id: j.id, kind: j.kind, clip_id: j.clip_id, channel_slug: s.channel, status: "cancelled", text: "Stopped" }); return J({ ok: true }); }
+    if (x) { const j = s.jobs.find((y) => y.id === x[1]); if (!j) return J({ ok: false, error: "That's already finished." }, 409); s.jobs = s.jobs.filter((y) => y !== j); const v = s.vods.find((y) => y.id === j.vod_id); if (v) Object.assign(v, s.moments.some((y) => y.vod_id === v.id) ? { status: "ready" } : { status: "failed", error: "You stopped this before it finished." }); this.emit("job", { job_id: j.id, kind: j.kind, clip_id: j.clip_id, channel_slug: s.channel, status: "cancelled", text: "Stopped" }); return J({ ok: true }); }
     x = p.match(/^\/api\/wall\/clips\/(.+)\/redo$/);
     if (x) { if (s.jobs.some((j) => j.clip_id === x[1])) return J({ ok: false, error: "This clip is already being changed. Try again when that's done." }, 409); s.jobs.push({ id: `r-${x[1]}`, kind: "manual_edit", clip_id: x[1], vod_id: null, status: "queued", pct: 0, text: "" }); return J({ ok: true, job_id: `r-${x[1]}` }, 202); }
     x = p.match(/^\/api\/wall\/streams\/([^/]+)\/language$/);
-    if (x) { s.vods.find((y) => y.id === x[1]).language = b.language || null; return J({ ok: true, language: b.language || null }); }
+    if (x) { if (s.slowly) await new Promise((k) => setTimeout(k, s.slowly)); s.vods.find((y) => y.id === x[1]).language = b.language || null; return J({ ok: true, language: b.language || null }); }
     x = p.match(/^\/api\/wall\/streams\/([^/]+)$/);
     if (x && q.method === "DELETE") { s.vods = s.vods.filter((y) => y.id !== x[1]); s.moments = s.moments.filter((y) => y.vod_id !== x[1]); s.space.streams = s.space.streams.filter((y) => y.id !== x[1]); return J({ ok: true }); }
     if (p === "/api/wall/posting/auto") { s.accounts.find((y) => y.id === b.account).auto_post = b.on; return J({ ok: true }); }

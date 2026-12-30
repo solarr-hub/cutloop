@@ -135,6 +135,9 @@ t("posts: a waiting one with the old version says so, a posted one doesn't, and 
   await load(p); await p.click('[data-tab="clips"]'); assert.match(await p.ev(() => document.querySelector("#wall").textContent), /Buffer has the version from before your last change/);
   await p.click('[data-do="why"]'); await sleep(200);
   assert.deepEqual(await p.ev(() => [...document.querySelectorAll("#cal .post")].filter((x) => /before your last change/.test(x.textContent)).map((x) => x.dataset.id)), ["p2"]); assert.deepEqual(m.sent, []);
+  const how = () => p.ev(() => document.querySelector('[data-id="p2"] .warn').textContent); assert.match(await how(), /cancel this and post the clip again/);
+  // YouTube keeps its copy, and CutLoop won't line the clip up twice, so both have to go first.
+  m.s.posts[1].service = "youtube"; m.emit("posting", {}); await sleep(700); assert.match(await how(), /delete it on YouTube, then cancel it here and post the clip again/);
 });
 t("trash: names what is still going out", async (m, p) => { m.s.clips = [clip("a"), clip("b")]; m.s.still = ["Buffer: me"]; await load(p); await p.click('[data-tab="clips"]'); const bin = () => p.ev(() => document.querySelector('[data-do="trash"]').click()); await bin(); await sleep(400); assert.match(await p.ev(() => document.querySelector("#toast").textContent), /may still go out on Buffer: me/); m.s.still = null; await sleep(500); await bin(); await sleep(300); assert.equal(await p.ev(() => document.querySelector("#toast").textContent), "Thrown away."); });
 t("#connect opens Services for the chosen channel, once", async (m, p) => { await p.go(U + "static/icon.svg"); await p.ev(() => localStorage.setItem("cl.channel", "other")); m.s.channel = "other"; await p.go(U + "#connect"); await p.until(() => document.querySelector("#services").open); assert.equal(await p.ev(() => location.hash), ""); assert.equal(await p.ev(() => window.cutloop.state().channel), "other"); });

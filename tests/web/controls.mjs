@@ -50,6 +50,14 @@ t("stop: a scan stops, says so calmly, and stays that way after a reload", async
   await p.click('[data-stop="h1"]'); await says(p, /Stopped/); assert.deepEqual(m.sent.map((x) => x.path), ["/api/wall/jobs/h1/stop"]); await sleep(700);
   for (let i = 0; i < 2; i++) { assert.match(await p.ev(work), /You stopped this before it finished/); assert.ok(!(await p.ev(() => document.querySelector("#work .err,[data-stop]")))); await load(p); }
 });
+t("stop: a rescan that's stopped isn't called ready, and the page stays on the stream it was on", async (m, p) => {
+  m.s.vods.push(vod("B", { status: "analyzing" })); m.s.moments.push(moment("B", 33, 5)); m.s.jobs = [{ id: "h1", kind: "vod_harvest", clip_id: "", vod_id: "B", status: "running", pct: 12, text: "Listening" }]; await load(p); await tab(p, "clips");
+  await p.click('[data-stop="h1"]'); await says(p, /Stopped/); await p.until(() => !document.querySelector("[data-stop]")); await sleep(900); assert.equal(await p.ev(toast), "Stopped."); await tab(p, "new"); assert.equal(await p.ev(() => document.querySelector("[data-stream][aria-pressed=true]").dataset.stream), "");
+});
+t("jobs: an install that failed is still said on another channel, a clip that failed isn't", async (m, p) => {
+  await load(p); m.emit("job", { job_id: "i1", kind: "install_deps", clip_id: "", channel_slug: "", status: "failed", error: "The disk is full" }); m.emit("job", { job_id: "r1", kind: "import_render", clip_id: "x", channel_slug: "mine", status: "failed", error: "It broke" });
+  await p.until(() => /disk is full.*It broke/s.test(document.querySelector("#work").textContent)); m.s.channel = "other"; m.emit("clip", {}); await sleep(900); assert.match(await p.ev(work), /disk is full/); assert.doesNotMatch(await p.ev(work), /It broke/);
+});
 t("stop: too late says why, and the row goes with the job", async (m, p) => {
   m.s.jobs = [{ id: "r1", kind: "import_render", clip_id: "zz", vod_id: null, status: "running", pct: 90, text: "Rendering" }]; await load(p); m.s.jobs = [];
   await p.click('[data-stop="r1"]'); await says(p, /already finished/); await p.until(() => !document.querySelector("[data-stop]"));
@@ -84,8 +92,10 @@ t("captions: a clip that got none can be made again, a loud one says it louder, 
   await p.click('[data-clip="a"] [data-do="redo"]'); await says(p, /Making it again/); assert.equal(m.sent.at(-1).path, "/api/wall/clips/a/redo"); await load(p); await tab(p, "clips"); assert.match(await text(p, '[data-clip="a"]'), /Updating a clip/);
 });
 t("captions: busy says why, and with nothing to listen with it offers the listener", async (m, p) => {
-  m.s.tools.words = false; m.s.clips = [clip("a", { captions: { state: "failed", bleep_missing: false, can_redo: true } }), clip("b", { captions: { state: "skipped", bleep_missing: true, can_redo: false } })]; m.s.fail = { "/api/wall/clips/a/redo": [409, "This clip is already being changed. Try again when that's done."] };
+  m.s.clips = [clip("a", { captions: { state: "failed", bleep_missing: false, can_redo: true } }), clip("b", { captions: { state: "skipped", bleep_missing: true, can_redo: false } })]; m.s.fail = { "/api/wall/clips/a/redo": [409, "This clip is already being changed. Try again when that's done."] };
   await load(p); await tab(p, "clips"); await p.click('[data-do="redo"]'); await says(p, /already being changed/); assert.ok(!(await p.ev(() => document.querySelector('[data-do="redo"]').disabled)));
+  // The listener can go missing after it failed, when an antivirus takes it.
+  m.s.tools.words = false; m.s.clips[0].captions.can_redo = false; await load(p); await tab(p, "clips"); assert.match(await text(p, '[data-clip="a"] .miss'), /Install the listener/);
   await p.click('[data-clip="b"] [data-do="listener"]'); await says(p, /Installing/); assert.deepEqual(m.sent.at(-1).body, { components: ["whisper"] });
 }, { errors: true });
 t("fix it: promises only what's done, then says what carried over or why nothing changed", async (m, p) => {
@@ -102,6 +112,10 @@ t("words: Don't bleep this word is sent for every time it's said, and is there n
   await p.click("#wGo"); await sleep(300); assert.deepEqual(m.sent.at(-1).body.no_bleep, ["Shit!", "shit"]); m.s.noBleep = ["shit"]; for (const w of m.s.words.a) w.bleep = false;
   await load(p); await tab(p, "clips"); await open(); await p.ev(() => document.querySelector('[data-w="3"]').focus()); await p.key("e"); assert.ok(await p.ev(() => document.querySelector("#wLet").checked));
 });
+t("words: a word with vowel signs is still known as not bleeped next time", async (m, p) => {
+  m.s.clips = [clip("a")]; m.s.noBleep = ["हिन्दी".replace("्", "")]; m.s.words.a = [{ at: 0, end: 0.5, heard: "हिन्दी!", text: "हिन्दी!", cut: false, um: false, bleep: false }]; await load(p); await tab(p, "clips");
+  await p.ev(() => document.querySelector('[data-do="words"]').click()); await p.until(() => document.querySelector("#script").open); await p.click("#wGo"); await sleep(300); assert.deepEqual(m.sent.at(-1).body.no_bleep, ["हिन्दी!"]);
+});
 t("words: half-done work is still there after logging in again", async (m, p) => {
   m.s.clips = [clip("a")]; m.s.words.a = ["one", "two"].map((w, i) => ({ at: i, end: i + 0.5, heard: w, text: w, cut: false, um: false, bleep: false })); await load(p); await tab(p, "clips");
   await p.ev(() => document.querySelector('[data-do="words"]').click()); await p.until(() => document.querySelector("#script").open); await p.ev(() => document.querySelector('[data-w="1"]').focus()); await p.key(" "); m.s.auth = false; await p.click("#wGo");
@@ -116,6 +130,9 @@ t("they speak: saved, still there after a reload, and put back when it can't be 
   m.s.fail = { "/api/wall/streams/A/language": [409, "This stream's video isn't on this computer."] }; await pick("fr"); await says(p, /isn't on this computer/); assert.equal(await p.ev(now), "es");
   m.s.fail = {}; await pick(""); await sleep(200); assert.deepEqual(m.sent.at(-1).body, { language: "" });
 }, { errors: true });
+t("they speak: the choice stays when the page refreshes while it's being saved", async (m, p) => {
+  await load(p); m.s.slowly = 1200; await p.ev(() => { const s = document.querySelector("#speak"); s.value = "es"; s.dispatchEvent(new Event("change", { bubbles: true })); }); await sleep(100); m.emit("clip", {}); await says(p, /Spanish/); assert.equal(await p.ev(() => document.querySelector("#speak").value), "es");
+});
 t("more: only the stream on screen is used up", async (m, p) => {
   m.s.vods.push(vod("B")); m.s.moments = [moment("B", 30, 50)]; await load(p); await p.click('[data-stream="A"]'); await p.click("#more"); await says(p, /This stream is used up/); assert.ok(await p.ev(() => document.querySelector("#more").hidden));
   await p.click('[data-stream="B"]'); await sleep(100); assert.deepEqual(await p.ev(cards), ["30"]);
@@ -127,6 +144,7 @@ const pickBig = (p, bytes) => p.ev((n) => { const f = new File(["x"], "ten <b>ho
 t("too big: refused with nothing sent, on the PC and through a web address", async (m, p) => {
   await load(p); await pickBig(p, 9 * 2 ** 30); assert.match(await p.ev(work), /This video is 9 GB\. CutLoop takes up to 8 GB/); assert.equal(m.count(/upload/), 0);
   m.s.maxMb = 95; await load(p); await p.ev(() => { document.querySelector("#work").textContent = ""; }); await pickBig(p, 200 * 2 ** 20); assert.match(await p.ev(work), /This video is 200 MB/); assert.equal(m.count(/upload/), 0); assert.deepEqual(m.sent, []);
+  await p.go(U.replace("127.0.0.1", "pc.localhost")); await p.until(() => !document.querySelector("#app").hidden); await pickBig(p, 200 * 2 ** 20); assert.match(await p.ev(work), /Through your web address the limit is about 95 MB\. Add it on your PC/); assert.deepEqual(m.sent, []);
 });
 t("too big: said in plain words when only the web address noticed", async (m, p) => { m.s.cloudflare413 = true; await load(p); await pickBig(p, 9e6); await p.until(() => /too big to send through this address/.test(document.querySelector("#work").textContent)); assert.doesNotMatch(await p.ev(work), /413/); }, { errors: true });
 
