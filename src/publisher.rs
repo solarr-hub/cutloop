@@ -799,16 +799,18 @@ pub async fn push_buffer_channel(
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or(title);
+    let clean = |s: &str| if p_key == "youtube_shorts" { no_brackets(s) } else { s.to_string() };
+    let (title, text) = (clean(title), clean(text));
     let video_url = buffer_media_url(clip, "video");
     let thumb_url = buffer_media_url(clip, "thumb");
 
     let gql_payload = build_buffer_create_post_payload(
         channel_id,
-        text,
+        &text,
         video_url.as_deref(),
         thumb_url.as_deref(),
         due_at_iso,
-        Some(title),
+        Some(&title),
         service_hint,
     );
     if dry_run {
@@ -1188,7 +1190,7 @@ async fn push_instagram_account(clip: &ClipRecord, pkg: &Value, creds: &Value) -
 /// Schedule a clip across every enabled social account for its channel with natural spacing + jitter.
 pub fn auto_schedule_clip(clip: &ClipRecord, posts_per_day: u32, jitter_min: u32) -> Vec<db::ScheduledPost> {
     let accounts: Vec<db::SocialAccount> = db::list_social_accounts(Some(&clip.channel_slug)).into_iter().filter(|a| a.enabled && a.platform != "reminder").collect();
-    let existing = db::list_scheduled_posts(Some(&clip.channel_slug), 200);
+    let existing = db::scheduled_posts_in(&["scheduled", "posting", "handed"]);
     let interval_sec = (86_400.0 / (posts_per_day.max(1) as f64)).max(1800.0);
     let now = db::now_f64();
     let mut created = Vec::new();
@@ -1198,7 +1200,7 @@ pub fn auto_schedule_clip(clip: &ClipRecord, posts_per_day: u32, jitter_min: u32
         }
         let last_for_acc = existing
             .iter()
-            .filter(|p| p.account_id == acc.id && matches!(p.status.as_str(), "scheduled" | "posting" | "handed"))
+            .filter(|p| p.account_id == acc.id)
             .map(|p| p.scheduled_for)
             .fold(now, f64::max);
         let jitter = ((idx as u32 * 7 + 3) % jitter_min.max(1)) as f64 * 60.0;

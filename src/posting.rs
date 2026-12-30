@@ -142,10 +142,11 @@ async fn ask(name: &str, req: RequestBuilder, creates: bool) -> Result<(HeaderMa
     let why = said(&v);
     let tail = if why.is_empty() { String::new() } else { format!(" It said: {why}") };
     // Google says no with a 400 or 403 when the day's allowance is gone. There's room again tomorrow.
+    // Its own words for this have web code in them, so they stay out of the note.
     let spent = matches!(v["error"]["errors"][0]["reason"].as_str(), Some("quotaExceeded" | "dailyLimitExceeded" | "uploadLimitExceeded" | "rateLimitExceeded" | "userRateLimitExceeded"));
     match code {
         200..=299 => Ok((head, v)),
-        400 | 403 if spent => Err(Wait(format!("{name}'s limit is used up for now. CutLoop will send this by itself when there's room.{tail}"))),
+        400 | 403 if spent => Err(Wait(format!("{name}'s limit is used up for now. CutLoop will send this by itself when there's room."))),
         401 => Err(Stop(format!("{name} didn't accept your sign-in. Connect it again.{tail}"))),
         402 => Err(Stop(format!("{name} wants a paid plan for this.{tail}"))),
         408 | 500..=599 => Err(lost(format!("{name} is having problems (error {code})."))),
@@ -817,6 +818,7 @@ async fn send_direct(p: &ScheduledPost, acc: &SocialAccount, clip: &ClipRecord, 
             let id = r["id"].as_str().or_else(|| r["publish_id"].as_str()).unwrap_or("").to_string();
             let note = match place(acc) {
                 Some("tiktok") if r["mode"] == "inbox" => "It's in your TikTok inbox. Open TikTok to finish posting it.",
+                _ if thrown_away(&clip.id) => "You threw this clip away while it was being sent, so it went out anyway. Delete it there if you don't want it up.",
                 Some("youtube") if r["privacy"] == "private" => "It's on YouTube as private, so only you can watch it.",
                 _ => "",
             };
@@ -1219,8 +1221,8 @@ pub fn state(channel: &str) -> Value {
         }.to_string())
     });
     let shine: Vec<&str> = top["posts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    // One that didn't go out stays longer, until the same clip gets there after all.
-    let open = |p: &ScheduledPost| matches!(p.status.as_str(), "failed" | "unknown") && p.scheduled_for > floor - 46.0 * DAY && !all.iter().any(|x| x.status == "posted" && x.clip_id == p.clip_id && x.account_id == p.account_id && x.created_at > p.created_at);
+    // One that didn't go out stays longer, until the same clip gets there after all or is thrown away.
+    let open = |p: &ScheduledPost| matches!(p.status.as_str(), "failed" | "unknown") && p.scheduled_for > floor - 46.0 * DAY && !all.iter().any(|x| x.status == "posted" && x.clip_id == p.clip_id && x.account_id == p.account_id && x.created_at > p.created_at) && !thrown_away(&p.clip_id);
     let posts: Vec<Value> = all
         .iter()
         .filter(|p| p.scheduled_for > floor || open(p) || shine.contains(&p.id.as_str()) || matches!(p.status.as_str(), "scheduled" | "posting" | "handed" | "ready"))

@@ -25,7 +25,7 @@ struct World {
 }
 type W = Arc<Mutex<World>>;
 
-/// Is the test keeping uploads to Buffer from finishing?
+/// Is the test keeping uploads to Buffer and the webhook from finishing?
 fn held(w: &W) -> bool {
     w.lock().unwrap().set.get("hold").is_some_and(|v| v == "yes")
 }
@@ -38,7 +38,7 @@ async fn fake(State(w): State<W>, req: Request) -> Response {
         (h("authorization"), h("idempotency-key"), h("upload-metadata"))
     };
     let body = String::from_utf8_lossy(&axum::body::to_bytes(req.into_body(), 64 << 20).await.unwrap()).to_string();
-    while uri == "/uploads" && held(&w) {
+    while matches!(uri.as_str(), "/uploads" | "/hook") && held(&w) {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     let mut w = w.lock().unwrap();
@@ -143,7 +143,7 @@ async fn fake(State(w): State<W>, req: Request) -> Response {
         ("GET", "/youtube/v3/channels") => j(json!({"items": [{"id": "UCme", "snippet": {"title": "Me"}}]})),
         ("POST", "/upload/youtube/v3/videos") if !set("yt_no").is_empty() => {
             let code = if set("yt_no") == "uploadLimitExceeded" { StatusCode::BAD_REQUEST } else { StatusCode::FORBIDDEN };
-            (code, axum::Json(json!({"error": {"code": code.as_u16(), "message": "No more today", "errors": [{"reason": set("yt_no")}]}}))).into_response()
+            (code, axum::Json(json!({"error": {"code": code.as_u16(), "message": "You have exceeded your <a href=\"/youtube/v3/getting-started#quota\">quota</a>.", "errors": [{"reason": set("yt_no")}]}}))).into_response()
         }
         ("POST", "/upload/youtube/v3/videos") => ([("location", format!("{base}/ytput"))], StatusCode::OK).into_response(),
         ("PUT", "/ytput") => j(json!({"id": "yt123"})),
@@ -273,6 +273,12 @@ async fn a_dry_run_only_looks_and_a_real_run_counts_what_it_queued() {
     assert_eq!(db::get_package(&one.id), Some(mine), "a real run keeps the person's words too");
     let r = run(&one.id, false).await;
     assert_eq!((&r["queued"], r["skipped"].as_array().unwrap().len()), (&json!(0), 4), "never lined up twice");
+    // Cancelled since: still not lined up again by itself, and it doesn't claim the clip is there.
+    let hooked = db::list_scheduled_posts(Some(DRY), 99).into_iter().find(|p| p.account_id == "d-hook").unwrap();
+    posting::cancel(&hooked.id).await.unwrap();
+    let r = run(&one.id, false).await;
+    let why = r["skipped"].as_array().unwrap().iter().find(|s| s["account"] == "My d-hook").unwrap()["why"].as_str().unwrap();
+    assert!(why.contains("before") && !why.contains("already"), "{why}");
     // The same video under another id is already out there too, so use a different one.
     std::fs::write(home.join("dry2.mp4"), vec![8u8; 6000]).unwrap();
     db::upsert_clip(&db::ClipRecord { export_path: home.join("dry2.mp4").to_string_lossy().into(), ..two.clone() }).unwrap();
@@ -326,6 +332,18 @@ async fn a_thrown_away_clip_is_never_posted() {
             }
         }
     }
+
+    // A place that posts the moment it's called can't give it back, so it says so.
+    let hook = format!("{}/hook", w.lock().unwrap().base);
+    let hook = account(TR, "t-hook", "webhook", "", json!({"webhook_url": hook}), "");
+    set("hold", "yes");
+    clip_in(TR, "T4", &home);
+    let p = line_up("T4", &hook, now, json!({}));
+    wait_for(&p, "the webhook to be called", |p| p.status == "posting").await;
+    throw_away("T4");
+    set("hold", "no");
+    let p = wait_for(&p, "the webhook to answer", |p| p.status == "posted").await;
+    assert!(p.last_error.contains("went out anyway"), "{}", p.last_error);
 }
 
 #[tokio::test]
@@ -352,6 +370,11 @@ async fn studio_accounts_keep_only_me_private_and_its_buttons_dont_post_twice() 
     let pkg = json!({"platforms": {}});
     assert!(publisher::push_youtube(&posted, &pkg).await.unwrap_err().contains("already lined up or posted on My s-yt"));
     assert!(publisher::push_youtube(&fresh, &pkg).await.unwrap_err().contains("YOUTUBE_CLIENT_ID"), "a new clip gets past the check");
+    let hearts = json!({"platforms": {"youtube_shorts": {"title": "2 > 1", "caption": "ty <3"}, "tiktok": {"title": "", "caption": "ty <3"}}});
+    let input = async |to: &str| publisher::push_buffer_channel("k", "c", to, &fresh, &hearts, None, true).await.unwrap()["payload"].to_string();
+    let (to_youtube, to_tiktok) = (input("youtube_shorts").await, input("tiktok").await);
+    assert!(to_youtube.contains("ty \u{2665}") && to_youtube.contains("2  1") && !to_youtube.contains(['<', '>']), "{to_youtube}");
+    assert!(to_tiktok.contains("ty <3"), "{to_tiktok}");
     let hook = account(ST, "s-hook", "webhook", "", json!({}), "");
     line_up("ST3", &hook, db::now_f64() + 9000.0, json!({}));
     assert!(publisher::push_webhook(&fresh, &pkg).await.unwrap_err().contains("already lined up"));
@@ -360,6 +383,15 @@ async fn studio_accounts_keep_only_me_private_and_its_buttons_dont_post_twice() 
     let auto = |id: &str| publisher::auto_schedule_clip(&db::get_clip(id).unwrap(), 2, 1).iter().any(|p| p.account_id == yt.id);
     db::log_publication("ST3", "youtube_shorts", "youtube", "ok", &json!({}));
     assert!(!auto("ST3"));
+    // A long history doesn't hide the newest posts: the next one still goes after them.
+    for i in 0..210 {
+        db::update_scheduled_post(&line_up("ST2", &yt, db::now_f64() - 9e6 + i as f64, json!({})), "posted", 1, "", "", "", None);
+    }
+    let last = db::now_f64() + 700_000.0;
+    line_up("ST1", &yt, last, json!({}));
+    clip_in(ST, "ST5", &home);
+    let next = publisher::auto_schedule_clip(&db::get_clip("ST5").unwrap(), 2, 1).into_iter().find(|p| p.account_id == yt.id).unwrap();
+    assert!(next.scheduled_for > last, "{} is before {last}", next.scheduled_for);
     clip_in(ST, "ST4", &home);
     db::log_publication("ST4", "youtube_shorts", "youtube", "failed", &json!({}));
     assert!(auto("ST4"));
@@ -381,7 +413,7 @@ async fn a_used_up_youtube_day_waits_and_an_edited_clip_is_noticed() {
         for id in &ids {
             let p = db::get_scheduled_post(id).unwrap();
             assert_eq!((p.status.as_str(), p.attempts), ("scheduled", 0), "{}", p.last_error);
-            assert!(p.next_try > now && p.last_error.contains("limit is used up"), "{}", p.last_error);
+            assert!(p.next_try > now && p.last_error.contains("limit is used up") && !p.last_error.contains('<'), "{}", p.last_error);
         }
         set("yt_no", "");
         for id in &ids {
@@ -467,6 +499,9 @@ async fn a_lost_answer_is_never_sent_again_whoever_it_was() {
     };
     let (weeks, months) = (failed(20.0), failed(90.0));
     assert!(shown(&weeks) && !shown(&months));
+    throw_away(&c);
+    assert!(!shown(&weeks), "nothing left to do about a clip that was thrown away");
+    clip_in(LO, "L-old", &home);
     let id = line_up(&c, &buf, db::now_f64(), json!({}));
     db::update_scheduled_post(&id, "posted", 1, "", "", "", None);
     assert!(!shown(&weeks));

@@ -149,8 +149,11 @@ pub async fn run_workflow_for_clip(workflow_id: &str, clip_id: &str, dry_run: bo
                     outcomes.push(browser_publisher::build_mobile_ready_pack(&clip, &pkg, "youtube_shorts"));
                 } else {
                     for acc in &accounts {
-                        let why = if publisher::already_there(&clip.id, acc) || db::check_and_record_published_hash(&hash, &acc.id, &clip.id, &acc.platform, false) {
+                        let why = if publisher::already_there(&clip.id, acc) {
                             Some("This clip is already lined up or posted there.")
+                        } else if db::check_and_record_published_hash(&hash, &acc.id, &clip.id, &acc.platform, false) {
+                            // That post may have been cancelled or failed since, so don't say it's there.
+                            Some("CutLoop lined this same video up there before. To send it again, use Post it on the clip.")
                         } else if posting::needs_person(acc) {
                             Some("TikTok wants a person to choose who can watch. Use Post it on the clip.")
                         } else {
