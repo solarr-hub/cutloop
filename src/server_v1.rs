@@ -688,7 +688,7 @@ async fn api_brain_export(AxPath(slug): AxPath<String>) -> Response {
 async fn one_file(mut mp: Multipart) -> Result<Option<axum::body::Bytes>, Response> {
     let failed = |e: axum::extract::multipart::MultipartError| {
         if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({"error": "That file is too big. It can be up to 64 MB."}))).into_response()
+            bad("That file is too big. It can be up to 64 MB.")
         } else {
             bad("The connection dropped before the whole file arrived. Try again.")
         }

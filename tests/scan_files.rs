@@ -416,7 +416,7 @@ async fn the_routes_for_the_old_browser_are_gone_and_big_files_say_so() {
     let big = vec![0u8; 65 * 1024 * 1024];
     for uri in ["/api/brains/x/import", "/api/clips/x/voice-critique"] {
         let r = send(&app, multipart(uri, &[], Some(("big.zip", &big)))).await;
-        assert_eq!(r.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE, "{uri}");
+        assert_eq!(r.status(), axum::http::StatusCode::BAD_REQUEST, "{uri}");
         assert!(body_json(r).await["error"].as_str().unwrap().contains("too big"), "{uri}");
     }
 }
