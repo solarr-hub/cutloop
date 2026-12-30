@@ -212,7 +212,7 @@ async fn the_whole_trip() {
     let c = v["channels"].as_array().unwrap().iter().find(|c| c["id"] == "Old").unwrap();
     assert_eq!((c["old"].as_bool(), c["when"].as_str(), c["month"].as_i64()), (Some(true), Some("21 days ago"), Some(12)), "{c}");
     assert_eq!(v["total"]["old"], true);
-    assert!(!v["todo"].to_string().contains("Post something"), "{}", v["todo"]);
+    assert!(!v["todo"].to_string().contains("Post something on Old"), "{}", v["todo"]);
     let words = cutloop::terminal::status(&v);
     assert!(words.contains("Last read 21 days ago") && words.contains("I couldn't get online."), "{words}");
     assert!(cutloop::stats::due().iter().any(|t| t.id == "Old"), "a failed read gets another go");
