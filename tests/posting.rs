@@ -441,6 +441,7 @@ async fn a_lost_answer_is_never_sent_again_whoever_it_was() {
         let p = db::get_scheduled_post(&id).unwrap();
         assert_eq!(p.status, "failed", "{}: {}", acc.platform, p.last_error);
         assert!(p.last_error.contains("may have gone out") && db::has_live_post(&c, &acc.id), "{}: {}", acc.platform, p.last_error);
+        assert_eq!(p.options["clip_version"], 1, "{} remembers which version went", acc.platform);
         // Postiz takes the video itself at /upload too, so count its posts only.
         assert_eq!(calls(&w, create).len(), 1, "{}", acc.platform);
     }
