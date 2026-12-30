@@ -215,7 +215,21 @@ async fn health() -> impl IntoResponse {
 }
 
 async fn auth_status(headers: HeaderMap) -> impl IntoResponse {
-    Json(json!({"password_enabled": is_password_enabled(), "authenticated": verify_headers_session(&headers)}))
+    let limit = upload_limit_mb(load_settings().max_upload_mb, headers.contains_key("cf-ray"));
+    Json(status_view(is_password_enabled(), verify_headers_session(&headers), limit))
+}
+
+/// Cloudflare turns away anything over 100 MB before it gets here. A little under that leaves room for the rest of the form.
+fn upload_limit_mb(own: u64, through_cloudflare: bool) -> u64 {
+    if through_cloudflare { own.min(95) } else { own }
+}
+
+fn status_view(password_enabled: bool, authenticated: bool, limit_mb: u64) -> Value {
+    let mut v = json!({"password_enabled": password_enabled, "authenticated": authenticated});
+    if authenticated {
+        v["upload_max_mb"] = json!(limit_mb);
+    }
+    v
 }
 
 #[derive(Deserialize)]
@@ -541,58 +555,170 @@ async fn api_ref_url(Json(body): Json<RefUrlReq>) -> ApiResult {
     accepted(json!({"ok": true, "job": job}))
 }
 
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+/// Kept free while a file comes in, because everything else CutLoop saves needs room too.
+const SPARE: u64 = GIB;
+/// How often the free space is looked at again while a file comes in.
+const LOOK_EVERY: u64 = 256 * MIB;
+/// The words sent along with a file (channel, title and so on) are never longer than this.
+const FIELD_MAX: usize = 64 * 1024;
+
+/// A size the way the computer's own file window shows it.
+fn size_text(bytes: u64) -> String {
+    if bytes >= GIB { format!("{:.1} GB", bytes as f64 / GIB as f64) } else { format!("{} MB", bytes.div_ceil(MIB)) }
+}
+
+fn too_big(max: u64) -> ApiErr {
+    err(StatusCode::PAYLOAD_TOO_LARGE, format!("This file is too big. CutLoop takes up to {} at a time. The limit is MAX_UPLOAD_MB in the .env file.", size_text(max)))
+}
+
+fn disk_full() -> ApiErr {
+    err(StatusCode::INSUFFICIENT_STORAGE, "The disk is full, so the upload stopped. Free up some space, then try again.")
+}
+
+fn cut_off() -> ApiErr {
+    bad("The connection dropped before the whole file arrived. Try again.")
+}
+
+fn save_failed(e: std::io::Error) -> ApiErr {
+    if e.kind() == std::io::ErrorKind::StorageFull {
+        return disk_full();
+    }
+    err(StatusCode::INTERNAL_SERVER_ERROR, format!("Couldn't save the file: {e}"))
+}
+
+/// Why an upload of `len` bytes would never fit, said before any of it is copied.
+fn wont_fit(len: u64, max: u64, free: u64) -> Option<ApiErr> {
+    // `len` counts the rest of the form too.
+    if len > max.saturating_add(MIB) {
+        return Some(too_big(max));
+    }
+    let need = len.saturating_add(SPARE);
+    (need > free).then(|| {
+        err(
+            StatusCode::INSUFFICIENT_STORAGE,
+            format!("This file needs {} of free space, and there's {} left. Free up some space, then try again.", size_text(need), size_text(free)),
+        )
+    })
+}
+
+async fn free_bytes() -> u64 {
+    let gb = tokio::task::spawn_blocking(|| crate::installer::free_disk_gb(&uploads_dir())).await.unwrap_or(f64::MAX);
+    (gb * 1e9) as u64
+}
+
+/// A file that is still arriving. It is deleted when this goes away, so an upload that breaks off
+/// leaves nothing behind. Once `move_into` has moved it there is nothing left to delete.
+struct Incoming(PathBuf);
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Delete what a crash or a power cut left half copied. Anything younger may still be arriving.
+fn sweep_incoming(dir: &Path) {
+    let old = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(24 * 3600));
+    for p in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && old(p)) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 /// Stream one multipart file field straight to disk (no full-file buffering in RAM).
-async fn save_field(mut field: axum::extract::multipart::Field<'_>, dest: &Path) -> Result<u64, String> {
+async fn save_field(mut field: axum::extract::multipart::Field<'_>, dest: &Path, max: u64) -> Result<u64, ApiErr> {
     if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
+        tokio::fs::create_dir_all(parent).await.map_err(save_failed)?;
     }
-    let mut f = tokio::fs::File::create(dest).await.map_err(|e| e.to_string())?;
-    let mut total = 0u64;
-    while let Some(chunk) = field.chunk().await.map_err(|e| format!("Upload interrupted: {e}"))? {
+    let mut f = tokio::fs::File::create(dest).await.map_err(save_failed)?;
+    let (mut total, mut look_at) = (0u64, LOOK_EVERY);
+    while let Some(chunk) = field.chunk().await.map_err(|_| cut_off())? {
         total += chunk.len() as u64;
-        f.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        if total > max {
+            return Err(too_big(max));
+        }
+        if total >= look_at {
+            look_at = total + LOOK_EVERY;
+            if free_bytes().await < SPARE {
+                return Err(disk_full());
+            }
+        }
+        f.write_all(&chunk).await.map_err(save_failed)?;
     }
-    f.flush().await.map_err(|e| e.to_string())?;
+    f.flush().await.map_err(save_failed)?;
     Ok(total)
 }
 
+/// The text fields of a form, and its file with the name it came with.
+type Upload = (HashMap<String, String>, Option<(Incoming, String)>);
+
 /// Read a multipart form: text fields into a map, the `file` field streamed into `incoming/`.
-async fn read_upload(mut mp: Multipart) -> Result<(HashMap<String, String>, Option<(PathBuf, String)>), String> {
+async fn read_upload(headers: &HeaderMap, mut mp: Multipart) -> Result<Upload, ApiErr> {
+    let got = take_upload(headers, &mut mp).await;
+    if got.is_err() {
+        // A browser only looks at the answer once it has sent everything. Hanging up on it would show
+        // "the upload stopped" instead of why, so let it finish for a while and keep none of it.
+        tokio::spawn(tokio::time::timeout(Duration::from_secs(60), async move {
+            while let Ok(Some(mut field)) = mp.next_field().await {
+                while let Ok(Some(_)) = field.chunk().await {}
+            }
+        }));
+    }
+    got
+}
+
+async fn take_upload(headers: &HeaderMap, mp: &mut Multipart) -> Result<Upload, ApiErr> {
+    let dir = uploads_dir().join("incoming");
+    let d = dir.clone();
+    let _ = tokio::task::spawn_blocking(move || sweep_incoming(&d)).await;
+    let max = load_settings().max_upload_mb.saturating_mul(MIB);
+    let len = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    if let Some(why) = wont_fit(len, max, free_bytes().await) {
+        return Err(why);
+    }
     let mut fields = HashMap::new();
-    let mut file: Option<(PathBuf, String)> = None;
-    while let Some(field) = mp.next_field().await.map_err(|e| format!("Bad multipart body: {e}"))? {
+    let mut file: Option<(Incoming, String)> = None;
+    while let Some(mut field) = mp.next_field().await.map_err(|_| cut_off())? {
         let name = field.name().unwrap_or("").to_string();
         if name == "file" {
             let fname = sanitize_filename(field.file_name().unwrap_or("upload.mp4"));
-            let dest = uploads_dir().join("incoming").join(format!("{}_{fname}", &Uuid::new_v4().simple().to_string()[..8]));
-            let n = save_field(field, &dest).await?;
-            if n == 0 {
-                let _ = tokio::fs::remove_file(&dest).await;
-                return Err("Uploaded file is empty".into());
+            let dest = Incoming(dir.join(format!("{}_{fname}", &Uuid::new_v4().simple().to_string()[..8])));
+            if save_field(field, &dest.0, max).await? == 0 {
+                return Err(bad("Uploaded file is empty"));
             }
             file = Some((dest, fname));
         } else {
-            fields.insert(name, field.text().await.unwrap_or_default());
+            let mut text = Vec::new();
+            while let Some(chunk) = field.chunk().await.map_err(|_| cut_off())? {
+                text.extend_from_slice(&chunk);
+                if text.len() > FIELD_MAX {
+                    return Err(bad("One of the words sent with the file is far too long."));
+                }
+            }
+            fields.insert(name, String::from_utf8_lossy(&text).into_owned());
         }
     }
     Ok((fields, file))
 }
 
-async fn move_into(src: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
-    tokio::fs::create_dir_all(dir).await.map_err(|e| e.to_string())?;
+async fn move_into(src: Incoming, dir: &Path, name: &str) -> Result<PathBuf, ApiErr> {
+    tokio::fs::create_dir_all(dir).await.map_err(save_failed)?;
     let dest = dir.join(name);
-    if tokio::fs::rename(src, &dest).await.is_err() {
-        tokio::fs::copy(src, &dest).await.map_err(|e| e.to_string())?;
-        let _ = tokio::fs::remove_file(src).await;
+    if tokio::fs::rename(&src.0, &dest).await.is_err()
+        && let Err(e) = tokio::fs::copy(&src.0, &dest).await
+    {
+        let _ = tokio::fs::remove_file(&dest).await;
+        return Err(save_failed(e));
     }
     Ok(dest)
 }
 
-async fn api_ref_upload(mp: Multipart) -> ApiResult {
-    let (f, file) = read_upload(mp).await.map_err(bad)?;
+async fn api_ref_upload(headers: HeaderMap, mp: Multipart) -> ApiResult {
+    let (f, file) = read_upload(&headers, mp).await?;
     let (tmp, fname) = file.ok_or_else(|| bad("Attach a video file"))?;
     let cslug = slugify(f.get("channel_slug").map(String::as_str).unwrap_or(""));
-    let dest = move_into(&tmp, &uploads_dir().join("references").join(&cslug), &format!("ref_{}_{fname}", &Uuid::new_v4().simple().to_string()[..8])).await.map_err(bad)?;
+    let dest = move_into(tmp, &uploads_dir().join("references").join(&cslug), &format!("ref_{}_{fname}", &Uuid::new_v4().simple().to_string()[..8])).await?;
     let job = jobs::enqueue(
         "reference_clone",
         &cslug,
@@ -654,12 +780,12 @@ async fn api_get_clip(AxPath(id): AxPath<String>) -> ApiResult {
     ok(json!({"clip": clip_json(&c)}))
 }
 
-async fn api_import_clip(mp: Multipart) -> ApiResult {
-    let (f, file) = read_upload(mp).await.map_err(bad)?;
+async fn api_import_clip(headers: HeaderMap, mp: Multipart) -> ApiResult {
+    let (f, file) = read_upload(&headers, mp).await?;
     let (tmp, fname) = file.ok_or_else(|| bad("Attach a video file"))?;
     let cslug = slugify(f.get("channel_slug").map(String::as_str).unwrap_or("starter"));
     let clip_id = learning::new_clip_id(&cslug);
-    let src = move_into(&tmp, &uploads_dir().join("sources").join(&cslug), &format!("{clip_id}_{fname}")).await.map_err(bad)?;
+    let src = move_into(tmp, &uploads_dir().join("sources").join(&cslug), &format!("{clip_id}_{fname}")).await?;
     let get = |k: &str, d: &str| f.get(k).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| d.to_string());
     let payload = json!({
         "clip_id": clip_id,
@@ -1207,21 +1333,15 @@ async fn api_assets(Query(q): Query<AssetQuery>) -> ApiResult {
     ok(json!({"assets": list}))
 }
 
-async fn api_asset_upload(mp: Multipart) -> ApiResult {
-    let (f, file) = read_upload(mp).await.map_err(bad)?;
+async fn api_asset_upload(headers: HeaderMap, mp: Multipart) -> ApiResult {
+    let (f, file) = read_upload(&headers, mp).await?;
     let (tmp, fname) = file.ok_or_else(|| bad("Attach an audio file"))?;
     let kind = f.get("kind").cloned().unwrap_or_else(|| "bgm".into());
     let ch = f.get("channel_slug").cloned().unwrap_or_default();
-    let dest = match audio_lib::upload_destination(&kind, if ch.is_empty() { None } else { Some(ch.as_str()) }, &fname) {
-        Ok(d) => d,
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(bad(e));
-        }
-    };
+    let dest = audio_lib::upload_destination(&kind, if ch.is_empty() { None } else { Some(ch.as_str()) }, &fname).map_err(bad)?;
     let parent = dest.parent().map(Path::to_path_buf).unwrap_or_default();
     let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(fname);
-    move_into(&tmp, &parent, &name).await.map_err(bad)?;
+    move_into(tmp, &parent, &name).await?;
     ok(json!({"ok": true, "assets": audio_lib::list_assets(if ch.is_empty() { None } else { Some(ch.as_str()) })}))
 }
 
@@ -1281,13 +1401,13 @@ async fn api_vod_url(Json(b): Json<VodUrlReq>) -> ApiResult {
     accepted(json!({"ok": true, "vod": vod, "job": job}))
 }
 
-async fn api_vod_upload(mp: Multipart) -> ApiResult {
-    let (f, file) = read_upload(mp).await.map_err(bad)?;
+async fn api_vod_upload(headers: HeaderMap, mp: Multipart) -> ApiResult {
+    let (f, file) = read_upload(&headers, mp).await?;
     let (tmp, fname) = file.ok_or_else(|| bad("Attach a long-form video file"))?;
     let ch = slugify(f.get("channel_slug").map(String::as_str).unwrap_or("starter"));
     ensure_channel_vault(&ch, &ch, "General", "vod_clip", &[], "full_action");
     let vod = harvester::create_vod(&ch, "", "", f.get("title").map(String::as_str).filter(|t| !t.is_empty()).unwrap_or(&fname)).map_err(bad)?;
-    let dest = move_into(&tmp, &harvester::vod_dir(&ch), &format!("{}_{fname}", vod.id)).await.map_err(bad)?;
+    let dest = move_into(tmp, &harvester::vod_dir(&ch), &format!("{}_{fname}", vod.id)).await?;
     let mut v = vod.clone();
     v.source_path = dest.to_string_lossy().to_string();
     db::upsert_vod(&v).map_err(bad)?;
@@ -1457,7 +1577,8 @@ async fn api_publish_push(AxPath(clip_id): AxPath<String>, Json(b): Json<PushReq
 /// Default request-body cap: JSON routes never buffer more than 2 MB into RAM.
 pub const JSON_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
-/// Large streaming-upload cap (`MAX_UPLOAD_MB`, default 8 GB) for multipart upload routes only.
+/// `MAX_UPLOAD_MB` as a body cap, for upload routes that don't go through `read_upload`, which
+/// counts for itself.
 pub fn upload_body_limit() -> DefaultBodyLimit {
     DefaultBodyLimit::max((load_settings().max_upload_mb as usize).saturating_mul(1024 * 1024))
 }
@@ -1489,9 +1610,9 @@ pub fn build_router() -> Router {
         .route("/api/channels/{slug}", put(api_update_channel_meta))
         .route("/api/channels/{slug}/profile", put(api_update_profile))
         .route("/api/references/url", post(api_ref_url))
-        .route("/api/references/upload", post(api_ref_upload).layer(upload_body_limit()))
+        .route("/api/references/upload", post(api_ref_upload).layer(DefaultBodyLimit::disable()))
         .route("/api/clips", get(api_list_clips))
-        .route("/api/clips/import", post(api_import_clip).layer(upload_body_limit()))
+        .route("/api/clips/import", post(api_import_clip).layer(DefaultBodyLimit::disable()))
         .route("/api/clips/{id}", get(api_get_clip))
         .route("/api/clips/{id}/critique", post(api_critique))
         .route("/api/clips/{id}/versions", get(api_versions))
@@ -1516,11 +1637,11 @@ pub fn build_router() -> Router {
         .route("/api/providers", get(api_get_providers).post(api_save_providers))
         .route("/api/providers/test", post(api_test_provider))
         .route("/api/assets", get(api_assets).delete(api_asset_delete))
-        .route("/api/assets/upload", post(api_asset_upload).layer(upload_body_limit()))
+        .route("/api/assets/upload", post(api_asset_upload).layer(DefaultBodyLimit::disable()))
         .route("/api/assets/file", get(api_asset_file))
         .route("/api/vods", get(api_vods))
         .route("/api/vods/url", post(api_vod_url))
-        .route("/api/vods/upload", post(api_vod_upload).layer(upload_body_limit()))
+        .route("/api/vods/upload", post(api_vod_upload).layer(DefaultBodyLimit::disable()))
         .route("/api/vods/{id}", get(api_vod))
         .route("/api/vods/{id}/render", post(api_vod_render))
         .route("/api/publish/{id}", get(api_publish_get).put(api_publish_save))

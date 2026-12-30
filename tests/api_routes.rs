@@ -7,9 +7,10 @@ use common::*;
 use cutloop::db::{self, ClipRecord};
 use cutloop::vault::{NewRule, RuleSignal, get_compiled_context, record_learned_rule};
 use serde_json::{Value, json};
+use tokio_stream::StreamExt;
 
 fn init() -> axum::Router {
-    setup("routes", "");
+    setup("routes", "MAX_UPLOAD_MB=16");
     app()
 }
 
@@ -362,4 +363,121 @@ async fn setup_installer_endpoints_validate_and_dedupe() {
     let second = body_json(send(&app, json_req("POST", "/api/setup/install", &json!({}))).await).await;
     assert_eq!(second["already_running"], true);
     assert_eq!(second["job"]["id"].as_str().unwrap(), id, "only one install job at a time");
+}
+
+// ---------------------------------------------------------------------------
+// Uploads that don't make it
+// ---------------------------------------------------------------------------
+
+fn incoming() -> std::path::PathBuf {
+    cutloop::config::uploads_dir().join("incoming")
+}
+
+/// Is a file with this name still among the half-arrived ones?
+fn left_behind(name: &str) -> bool {
+    std::fs::read_dir(incoming()).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().contains(name))
+}
+
+const UPLOADS: [&str; 4] = ["/api/vods/upload", "/api/clips/import", "/api/references/upload", "/api/assets/upload"];
+
+fn form_start(name: &str) -> Vec<u8> {
+    format!("--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\r\n").into_bytes()
+}
+
+/// A body that arrives in pieces with a pause before each, the way a real one does. Without the
+/// pauses everything would be read before the file is even opened.
+fn in_pieces(chunks: Vec<Result<Vec<u8>, std::io::Error>>) -> impl tokio_stream::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send + 'static {
+    tokio_stream::iter(chunks).then(|c| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        c
+    })
+}
+
+fn streamed(uri: &str, len: Option<u64>, body: axum::body::Body) -> axum::http::Request<axum::body::Body> {
+    let mut b = axum::http::Request::builder().method("POST").uri(uri).header(header::CONTENT_TYPE, "multipart/form-data; boundary=b");
+    if let Some(n) = len {
+        b = b.header(header::CONTENT_LENGTH, n);
+    }
+    b.body(body).unwrap()
+}
+
+#[tokio::test]
+async fn an_upload_over_the_limit_leaves_nothing_behind() {
+    let app = init();
+    for uri in UPLOADS {
+        // The size is known up front: refused before any of it has arrived.
+        let nothing_yet = axum::body::Body::from_stream(tokio_stream::pending::<Result<Vec<u8>, std::io::Error>>());
+        let r = tokio::time::timeout(std::time::Duration::from_secs(20), send(&app, streamed(uri, Some(18 << 20), nothing_yet))).await.expect("waited for the file");
+        assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE, "{uri}");
+        assert!(body_json(r).await["error"].as_str().unwrap().contains("up to 16 MB"));
+        // It isn't: stopped on the way.
+        let mut chunks = vec![Ok(form_start("huge.mp4"))];
+        chunks.extend((0..18).map(|_| Ok(vec![0u8; 1 << 20])));
+        chunks.push(Ok(b"\r\n--b--\r\n".to_vec()));
+        let (pieces, taken) = (chunks.len(), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let t = taken.clone();
+        let body = in_pieces(chunks).map(move |c| {
+            t.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            c
+        });
+        let r = send(&app, streamed(uri, None, axum::body::Body::from_stream(body))).await;
+        assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE, "{uri}");
+        assert!(body_json(r).await["error"].as_str().unwrap().contains("up to 16 MB"));
+        assert!(!left_behind("huge.mp4"), "{uri}");
+        // The rest is still taken in, or a browser would never show the reason.
+        wait_until(|| taken.load(std::sync::atomic::Ordering::Relaxed) == pieces).await;
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_upload_leaves_nothing_behind() {
+    let app = init();
+    // The connection breaks and the server is told.
+    for uri in UPLOADS {
+        let chunks = vec![Ok(form_start("broken.mp4")), Ok(vec![0u8; 300_000]), Err(std::io::Error::other("reset"))];
+        let r = send(&app, streamed(uri, None, axum::body::Body::from_stream(in_pieces(chunks)))).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let e = body_json(r).await["error"].as_str().unwrap().to_string();
+        assert!(e.contains("connection dropped"), "{e}");
+        assert!(!left_behind("broken.mp4"), "{uri}");
+    }
+    // The whole request is thrown away halfway, which returns no error anywhere.
+    let start = in_pieces(vec![Ok(form_start("vanished.mp4")), Ok(vec![0u8; 300_000])]);
+    let body = axum::body::Body::from_stream(start.chain(tokio_stream::pending()));
+    let a = app.clone();
+    let going = tokio::spawn(async move { send(&a, streamed("/api/vods/upload", None, body)).await });
+    wait_until(|| left_behind("vanished.mp4")).await;
+    going.abort();
+    let _ = going.await;
+    wait_until(|| !left_behind("vanished.mp4")).await;
+}
+
+async fn wait_until(done: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("waited 10 seconds for nothing");
+}
+
+#[tokio::test]
+async fn old_leftovers_are_swept_and_new_ones_are_not() {
+    let app = init();
+    std::fs::create_dir_all(incoming()).unwrap();
+    for (name, hours) in [("stale.mp4", 25), ("fresh.mp4", 23)] {
+        let f = std::fs::File::create(incoming().join(name)).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600)).unwrap();
+    }
+    let r = send(&app, multipart("/api/assets/upload", &[("kind", "bgm")], Some(("sweeper.wav", b"RIFF....WAVEfmt ")))).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(!left_behind("stale.mp4") && left_behind("fresh.mp4"));
+    assert!(!left_behind("sweeper.wav"), "a finished one has moved on");
+}
+
+#[tokio::test]
+async fn the_page_is_told_how_big_a_file_can_be() {
+    let app = init();
+    assert_eq!(body_json(send(&app, get("/api/auth/status")).await).await["upload_max_mb"], 16);
 }
