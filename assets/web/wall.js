@@ -75,6 +75,10 @@
   function show(w) {
     const before = W, had = new Set(live.keys());
     W = w;
+    if (before && before.channel !== w.channel) {  // what went wrong was about the other channel
+      for (const id of failed.keys()) if (!id.startsWith("up-")) failed.delete(id);
+      toldBad = null; pastFailures().catch(() => {});
+    }
     if (cur && !cur.found) cur = find(key(cur)) || cur;  // same moment, new object
     for (const id of had) if (!id.startsWith("up-")) live.delete(id);  // a file being copied is only known here
     for (const j of w.jobs) { live.set(j.id, j); if (j.kind === "vod_harvest" && j.vod_id) asked.add(j.vod_id); }
@@ -94,7 +98,7 @@
   /** A stream somebody was waiting for is ready. Show it, unless that would pull the page out from under them. */
   function arrived(v) {
     asked.delete(v.id);
-    const busy = chose || asking.size || document.querySelector("dialog[open]") || ["good", "bad"].includes(tab) || [...$("app").querySelectorAll("input[type=text]")].some((i) => i.offsetParent && i.value.trim());
+    const busy = chose || asking.size || document.querySelector("dialog[open],#wall :focus-visible") || ["good", "bad"].includes(tab) || [...$("app").querySelectorAll("input[type=text]")].some((i) => i.offsetParent && i.value.trim());
     if (!busy && W.vods.filter((x) => x.status === "ready").length > 1) stream = v.id;
     if (busy || tab !== "new") toast(`“${v.title || "Your stream"}” is ready.`, 7000);
   }
@@ -221,7 +225,7 @@
     const v = W && hero(), hair = $("hair"); if (!v || !hair) return;
     const b = $("curve").getBoundingClientRect(), f = Math.max(0, Math.min(1, (e.clientX - b.left) / b.width)), c = v.curve || [], k = c[Math.min(c.length - 1, (f * c.length) | 0)] || 0;
     hair.setAttribute("x1", f * b.width); hair.setAttribute("x2", f * b.width); hair.setAttribute("visibility", "visible");
-    $("tip").hidden = false; $("tip").textContent = `${time(f * v.duration)}, excitement ${Math.round((k / Math.max(...c, 0.001)) * 100)}%. Click to clip it`;
+    $("tip").hidden = false; $("tip").textContent = `${time(f * v.duration)}, excitement ${Math.round((k / Math.max(...c, 0.001)) * 100)}%${e.target.closest(".pin") ? "" : ". Click to clip it"}`;
     const half = $("tip").offsetWidth / 2; $("tip").style.left = `${Math.max(half, Math.min(b.width - half, f * b.width))}px`;
   });
   /** Open any moment of the stream, whether it was suggested or not. */
@@ -478,7 +482,7 @@
     const src = V.dataset.src, say = (text) => { if (V.dataset.src === src) $("pNoSay").textContent = text; };
     say("This computer can't show this kind of video. You can still make the clip.");
     $("pNo").hidden = false; $("pNoPic").src = `${src}/frame?t=${(+cur.peak).toFixed(1)}`;
-    if (V.error) fetch(src, { headers: { Range: "bytes=0-0" } }).then((r) => { r.body?.cancel(); if (r.status === 404) say("This stream's video file is gone, so it can't be played or clipped."); }).catch(() => say(gone));
+    if (V.error) fetch(src, { headers: { Range: "bytes=0-0" } }).then((r) => { r.body?.cancel(); if (r.status === 401) lock(); else if (r.status === 404) say("This stream's video file is gone, so it can't be played or clipped."); else if (r.status >= 500) say(gone); }).catch(() => say(gone));
   }
   function reasonsBox() { $("pReasons").innerHTML = pask ? askBox(key(cur), pask, true) : ""; }
   function trimmed(seek) {
@@ -661,7 +665,7 @@
   function postRow(p) {
     const b = (what, label, c = "quiet") => `<button class="${c}" type="button" data-post="${what}">${label}</button>`;
     const act = { scheduled: b("cancel", "Cancel"), handed: b("cancel", "Cancel"), ready: b("help", "Post it", "btn go") + b("cancel", "Skip"), failed: b("again", "Try again") + b("cancel", "Remove"), unknown: b("done", "It's posted") + b("again", "Try again") + b("cancel", "Remove"), posted: (/^https:/.test(p.url) ? `<a class="quiet" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">Watch it</a>` : "") + (counting === p.id ? "" : b("count", p.seen?.views == null ? "Add views" : "Update views")) }[p.status] || "";
-    return `<li class="post" data-id="${esc(p.id)}"><time>${esc(p.status === "posted" ? new Date(p.when * 1000).toLocaleDateString([], { month: "short", day: "numeric" }) : clock(p.when))}</time>${p.thumb ? `<img loading="lazy" alt="" src="${esc(p.thumb)}">` : "<span></span>"}<div><b>${esc(p.title || p.clip_title || "A clip that was deleted")}</b><small>${esc(via(p))}</small>${p.seen?.views == null || counting === p.id ? status(p) : ""}${p.older_version === true ? "<small>This went out before your latest change to the clip.</small>" : ""}${seen(p)}</div><div class="do">${act}</div></li>`;
+    return `<li class="post" data-id="${esc(p.id)}"><time>${esc(p.status === "posted" || isBad(p) ? new Date(p.when * 1000).toLocaleDateString([], { month: "short", day: "numeric" }) : clock(p.when))}</time>${p.thumb ? `<img loading="lazy" alt="" src="${esc(p.thumb)}">` : "<span></span>"}<div><b>${esc(p.title || p.clip_title || "A clip that was deleted")}</b><small>${esc(via(p))}</small>${p.seen?.views == null || counting === p.id ? status(p) : ""}${p.older_version === true ? "<small>This went out before your latest change to the clip.</small>" : ""}${seen(p)}</div><div class="do">${act}</div></li>`;
   }
   function topPosts(done) {
     const t = P.top; if (!t || !done.length) return "";
@@ -685,8 +689,9 @@
   let told = new Set(), toldBad = null;
   const hushed = (name) => (store.get(name) || "").split(",").filter(Boolean);
   const hush = (name, ids) => store.set(name, [...new Set([...hushed(name), ...ids])].slice(-200).join(","));
+  const unread = () => { const quiet = hushed("cl.hushposts"); return missed().filter((p) => !quiet.includes(p.id)); };
   function drawMissed() {
-    const quiet = hushed("cl.hushposts"), l = missed().filter((p) => !quiet.includes(p.id));
+    const l = unread();
     $("missed").hidden = !l.length;
     if (l.length) fill($("missed"), `<span><b>${plural(l.length, "post")}</b> ${l.every((p) => p.status === "failed") ? "didn't go out." : "may not have gone out."}</span><button class="btn" type="button" data-why="1">See why</button><button class="quiet" type="button" data-hush="1">Dismiss</button>`);
     // Only what went wrong while the page was open pops up, not old news on every visit.
@@ -698,7 +703,7 @@
     const row = [...$("cal").querySelectorAll(".post")].find((x) => x.dataset.id === id) || $("cal");
     row.scrollIntoView({ block: "center" }); row.querySelector("button")?.focus({ preventScroll: true });
   }
-  $("missed").addEventListener("click", (e) => { if (e.target.dataset.why) openMissed(missed()[0]?.id); else if (e.target.dataset.hush) { hush("cl.hushposts", missed().map((p) => p.id)); drawMissed(); } });
+  $("missed").addEventListener("click", (e) => { if (e.target.dataset.why) openMissed(unread()[0]?.id); else if (e.target.dataset.hush) { hush("cl.hushposts", missed().map((p) => p.id)); drawMissed(); } });
   function drawDue() {
     drawMissed();
     const l = P.posts.filter((p) => p.status === "ready");
@@ -958,7 +963,7 @@
   $("channel").addEventListener("change", (e) => {
     let c = e.target.value;
     if (c === "+") return location.assign("/start");
-    store.set("cl.channel", c); stream = ""; chose = false; taught = 0; toldBad = null; asking.clear(); load();
+    store.set("cl.channel", c); stream = ""; chose = false; taught = 0; asking.clear(); load();
   });
   $("setup").addEventListener("click", guard(async (e) => { const b = e.target.closest("[data-install]"); if (!b) return; b.disabled = true; try { await api("/api/setup/install", { components: [b.dataset.install] }); } finally { b.disabled = false; } toast("Installing. Progress is shown above the wall."); load(); }));
   const dropVod = guard(async (id) => {
@@ -1009,6 +1014,7 @@
     ES.onerror = () => { if (es !== ES || $("app").hidden) return; if (up) liveSay(false, "Lost connection"); up = false; if (!liveT) later(check, calmer(5000, 15000)); };
     ES.addEventListener("job", (e) => {
       const d = JSON.parse(e.data).data; if (!W || !d?.job_id) return;
+      failed.delete(d.job_id);        // it's being tried again
       if (d.status === "running" || d.status === "queued") {
         const known = live.get(d.job_id);
         if (!known) return soon();
@@ -1017,6 +1023,7 @@
       }
       live.delete(d.job_id);
       if (d.status === "failed" && d.kind !== "vod_harvest") failed.set(d.job_id, `${kindName[d.kind] || "A job"} didn't work: ${d.error || d.text || "unknown problem"}`);
+      if (d.status === "done" && failed.size) pastFailures().catch(() => {});
       if (d.status === "done" && d.kind === "import_render") toast("Clip finished. It's under Finished.");
       const c = W.clips.find((x) => x.id === d.clip_id);
       if (d.status === "done" && c && (d.kind === "critique" || d.kind === "manual_edit")) toast(d.result?.clip ? `“${c.title}” is updated.` : "Nothing needed changing.");
@@ -1029,15 +1036,16 @@
   // For extras.js
   window.cutloop = { $, api, reach, toast, esc, guard, load, time, plural, store, open, make, state: () => W, busy: () => live.size, change: () => {} };
 
-  /** What went wrong while this page was closed, unless it was done again since. */
+  /** What went wrong in the last day, unless it was done again since. */
   async function pastFailures() {
-    const { jobs = [] } = await api("/api/jobs?limit=60"), quiet = hushed("cl.hushjobs"), of = (j) => (j.kind === "import_render" ? JSON.stringify(j.payload?.vod) : j.clip_id || j.kind);
+    const { jobs = [] } = await api("/api/jobs?limit=60"), quiet = hushed("cl.hushjobs"), of = (j) => { const v = j.kind === "import_render" && j.payload?.vod; return v ? `${v.vod_id}|${v.start}|${v.end}` : j.clip_id; };
     for (const j of jobs) {
       if (!["import_render", "critique", "manual_edit"].includes(j.kind) || !["failed", "interrupted"].includes(j.status) || j.channel_slug !== W.channel) continue;
-      if (j.finished_at < Date.now() / 1000 - 86400 || quiet.includes(j.id) || jobs.some((o) => o.created_at > j.created_at && o.kind === j.kind && of(o) === of(j))) continue;
+      if (jobs.some((o) => o.created_at > j.created_at && o.kind === j.kind && of(o) === of(j))) { failed.delete(j.id); continue; }
+      if (j.finished_at < Date.now() / 1000 - 86400 || quiet.includes(j.id)) continue;
       failed.set(j.id, `${kindName[j.kind]} didn't work: ${j.status === "interrupted" ? "CutLoop was closed before it finished" : j.error || "unknown problem"}`);
     }
-    if (failed.size) drawJobs();
+    drawJobs();
   }
 
   // ------------------------------------------------------------ opening the page
