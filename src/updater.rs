@@ -548,8 +548,9 @@ mod tests {
     fn pretend_helper() {
         let Some(more) = std::env::var_os("CUTLOOP_HELPER") else { return };
         if more == "2" {
-            let next = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "updater::tests::pretend_helper", "--nocapture"]).env("CUTLOOP_HELPER", "1").spawn().unwrap();
+            let mut next = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "updater::tests::pretend_helper", "--nocapture"]).env("CUTLOOP_HELPER", "1").spawn().unwrap();
             println!("next {}", next.id());
+            let _ = next.wait();
         }
         std::thread::sleep(Duration::from_secs(60));
     }

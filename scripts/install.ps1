@@ -52,9 +52,9 @@ function Get-OpenCutLoop([int]$Port) {
     if ($h.service -eq 'cutloop-rust') { if ($h.version) { "$($h.version)" } else { 'an old one' } }
 }
 
-# What this program says when it's asked its version, and how that ended. Up to 1.9.0, CutLoop set up a
-# folder even for that. In a throwaway one, so the next install doesn't find an empty CutLoop and take
-# it for the one in use.
+# What this program says when it's asked its version, and how that ended. Older ones set up a folder
+# even for that. In a throwaway one, so the next install doesn't find an empty CutLoop and take it for
+# the one in use.
 function Get-CutLoopAnswer([string]$Exe) {
     $was = $env:CUTLOOP_HOME
     $temp = Join-Path ([IO.Path]::GetTempPath()) "cutloop-$([guid]::NewGuid())"
