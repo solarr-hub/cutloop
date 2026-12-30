@@ -129,7 +129,8 @@ pub async fn envelope(src: &Path) -> Result<Vec<f32>, String> {
     let mut child = crate::util::tokio_cmd("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(src)
-        .args(["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"])
+        // Sound that is missing stays missing: without the filter everything after a gap moves up.
+        .args(["-vn", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

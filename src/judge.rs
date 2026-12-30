@@ -10,11 +10,18 @@ use crate::story;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// How many moments get read, best first.
 pub const MOST: usize = 24;
 /// Fewer words than this and there's nothing to judge.
 const ENOUGH_WORDS: usize = 8;
+/// Fewer marks than this can't put anything in order.
+const ENOUGH_MARKS: usize = 3;
+/// How long the reading may hold up a finished scan. On streams it had never seen the AI didn't pick
+/// better than the measurements, so it isn't worth a longer wait.
+const PATIENCE: Duration = Duration::from_secs(180);
+const TOO_SLOW: &str = "it took too long";
 /// The longest clip that can be pointed at, in seconds.
 const LONGEST: u32 = 180;
 /// Clips to go by that are remembered per channel.
@@ -70,26 +77,51 @@ fn marks_in(answer: &str, n: usize) -> Result<Vec<f64>, String> {
 
 /// Mark each window by what was said in it. Windows where almost nobody talks are left out: a
 /// silent moment can be a great one, and there's nothing here to read.
+///
+/// The likeliest are read first, and a slow PC may not get through them all: what it did read counts.
 pub async fn marks(ep: &Endpoint, words: &[Word], windows: &[(f64, f64)], liked: &[String], progress: impl Fn(f64)) -> Result<Vec<Mark>, String> {
+    marks_within(PATIENCE, ep, words, windows, liked, progress).await
+}
+
+/// [`marks`], giving back what there is when the time is up.
+pub async fn marks_within(patience: Duration, ep: &Endpoint, words: &[Word], windows: &[(f64, f64)], liked: &[String], progress: impl Fn(f64)) -> Result<Vec<Mark>, String> {
+    let until = tokio::time::Instant::now() + patience;
     let todo: Vec<(f64, f64, String)> = windows.iter().take(MOST).map(|(a, b)| (*a, *b, said(words, *a, *b))).filter(|t| t.2.split_whitespace().count() >= ENOUGH_WORDS).collect();
-    if todo.len() < 3 {
+    if todo.len() < ENOUGH_MARKS {
         return Ok(Vec::new());
     }
     let sys = system(liked);
     let mut out = Vec::new();
     if ep.name == "ollama" {
         // One at a time: small models lose track of long lists.
+        let mut why = None;
         for (i, (a, b, t)) in todo.iter().enumerate() {
             let q = format!("What was said in {:.0} seconds of the stream:\n\n{t}\n\nWould someone send this to a friend? One digit, 0 (not at all) to 9 (extremely).", b - a);
-            let mark = router::rate(json!([{"role": "system", "content": sys}, {"role": "user", "content": q}]), ep).await?;
-            out.push(Mark { start: *a, end: *b, mark });
+            let ask = router::rate(json!([{"role": "system", "content": sys}, {"role": "user", "content": q}]), ep);
+            match tokio::time::timeout_at(until, ask).await {
+                Ok(Ok(mark)) => {
+                    out.push(Mark { start: *a, end: *b, mark });
+                    why = None;
+                }
+                // One odd answer happens. Two in a row means it isn't working.
+                Ok(Err(e)) if why.is_none() => why = Some(e),
+                Ok(Err(e)) => {
+                    why = Some(e);
+                    break;
+                }
+                Err(_) => {
+                    why = Some(TOO_SLOW.into());
+                    break;
+                }
+            }
             progress((i + 1) as f64 / todo.len() as f64);
         }
-        return Ok(out);
+        return if out.len() >= ENOUGH_MARKS { Ok(out) } else { Err(why.unwrap_or("it gave too few marks".into())) };
     }
     let list: String = todo.iter().enumerate().map(|(i, (_, _, t))| format!("MOMENT {}\n{t}\n\n", i + 1)).collect();
     let q = format!("{list}Mark all {} moments, in order, 0 to 9. Use the whole scale. Reply with JSON: {{\"marks\": [..]}}", todo.len());
-    let got = router::chat_completion(json!([{"role": "system", "content": sys}, {"role": "user", "content": q}]), ep, 0.0, true, None).await?;
+    let ask = router::chat_completion(json!([{"role": "system", "content": sys}, {"role": "user", "content": q}]), ep, 0.0, true, None);
+    let got = tokio::time::timeout_at(until, ask).await.map_err(|_| TOO_SLOW)??;
     progress(1.0);
     Ok(todo.iter().zip(marks_in(&got, todo.len())?).map(|((a, b, _), mark)| Mark { start: *a, end: *b, mark }).collect())
 }
