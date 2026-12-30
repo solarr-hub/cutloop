@@ -23,7 +23,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::LazyLock;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use uuid::Uuid;
 
 fn append_jsonl(path: &Path, obj: &Value) {
@@ -1161,13 +1160,13 @@ async fn ytdlp_download(ctx: &JobCtx, url: &str, out_mp4: &Path, pct_from: f64, 
         .spawn()
         .map_err(|e| format!("yt-dlp not found on PATH: {e}"))?;
     let stdout = child.stdout.take().ok_or("no yt-dlp stdout")?;
-    let mut lines = BufReader::new(stdout).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if let Some(p) = parse_ytdlp_progress(&line) {
+    let progress = crate::harvester::each_line(stdout, |line| {
+        if let Some(p) = parse_ytdlp_progress(line) {
             ctx.progress(pct_from + (pct_to - pct_from) * p / 100.0, &format!("Downloading {p:.0}%"));
         }
-    }
-    let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
+    });
+    let (_, out) = tokio::join!(progress, child.wait_with_output());
+    let out = out.map_err(|e| e.to_string())?;
     if !out.status.success() || !out_mp4.exists() {
         return Err(format!("yt-dlp download failed: {}", String::from_utf8_lossy(&out.stderr).chars().take(400).collect::<String>()));
     }

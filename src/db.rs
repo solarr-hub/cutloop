@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 pub fn db_path() -> PathBuf {
     match std::env::var("CUTLOOP_DB_PATH") {
-        Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+        Ok(p) if !p.trim().is_empty() && !crate::config::root_is_pinned() => PathBuf::from(p),
         _ => data_dir().join("cutloop.db"),
     }
 }

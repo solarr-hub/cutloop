@@ -367,12 +367,12 @@ async fn setup_installer_endpoints_validate_and_dedupe() {
     assert_eq!(r.status(), StatusCode::BAD_REQUEST, "unknown components rejected");
     let r = send(&app, json_req("POST", "/api/setup/install", &json!({"editor_model": "qwen3:14b; calc.exe"}))).await;
     assert_eq!(r.status(), StatusCode::BAD_REQUEST, "model names are validated");
-    // Workers are not running in tests, so the job stays queued: a second request must reuse it.
+    // Workers are not running in tests, so the job stays queued: asking for the same part must reuse it.
     let first = body_json(send(&app, json_req("POST", "/api/setup/install", &json!({"components": ["yt_dlp"]}))).await).await;
     let id = first["job"]["id"].as_str().unwrap().to_string();
-    let second = body_json(send(&app, json_req("POST", "/api/setup/install", &json!({}))).await).await;
+    let second = body_json(send(&app, json_req("POST", "/api/setup/install", &json!({"components": ["yt_dlp"]}))).await).await;
     assert_eq!(second["already_running"], true);
-    assert_eq!(second["job"]["id"].as_str().unwrap(), id, "only one install job at a time");
+    assert_eq!(second["job"]["id"].as_str().unwrap(), id, "the same part is never installed twice at once");
 }
 
 // ---------------------------------------------------------------------------

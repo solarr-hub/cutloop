@@ -464,12 +464,7 @@ pub fn complete_onboarding(updates: &HashMap<String, String>) -> Result<(), Stri
         .filter(|(k, _)| crate::server::PROVIDER_KEYS.contains(&k.as_str()) && !NOT_FROM_SETUP.contains(&k.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let s = load_settings();
-    let new = |k: &str, now: &str| all.get(k).is_some_and(|v| v.trim().trim_end_matches('/') != now.trim_end_matches('/'));
-    // The front page's choice comes first, so without this a new one made here would do nothing.
-    if !s.writer.is_empty() && (new("EDITOR_PROVIDER", &s.editor_provider) || new("EDITOR_BASE_URL", &s.editor_base_url) || new("EDITOR_MODEL", &s.editor_model)) {
-        all.insert("WRITER".into(), String::new());
-    }
+    crate::server::settle_ai_choice(&load_settings(), &mut all);
     all.insert("ONBOARDING_COMPLETED".into(), "true".into());
     save_env_updates(&all)
 }

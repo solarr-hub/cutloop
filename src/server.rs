@@ -242,6 +242,12 @@ async fn auth_login(headers: HeaderMap, Extension(ClientIp(ip)): Extension<Clien
     if let Err(mins) = check_rate_limit(&ip) {
         return err_resp(StatusCode::TOO_MANY_REQUESTS, format!("Locked out. Try again in {mins} min."));
     }
+    // Locked because the settings can't be read, so no password would be right. Say that instead.
+    if let Err(why) = crate::config::try_load_settings() {
+        tracing::error!(error = %why, "login refused");
+        let msg = if from_this_pc(&ip, &headers) { why } else { "CutLoop can't read its settings right now. Have a look on the computer it runs on.".into() };
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, msg);
+    }
     let pw = body.password.clone();
     // PBKDF2 (200k rounds) is CPU-heavy: keep it off the async workers.
     let valid = tokio::task::spawn_blocking(move || verify_password(&pw)).await.unwrap_or(false);

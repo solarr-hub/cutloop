@@ -124,7 +124,8 @@ async fn the_whole_loop() {
     let r = body_json(send(&app, json_req("POST", &format!("/api/wall/resort?channel={ch}"), &json!({}))).await).await;
     let third = fresh(&r["wall"]);
     let after: f64 = third.iter().map(|m| m["duration"].as_f64().unwrap()).sum::<f64>() / third.len() as f64;
-    assert!(after < before - 1.0, "{before} -> {after}");
+    // One tap is a nudge, not a new rule.
+    assert!(after < before - 0.5 && after > before - 4.0, "{before} -> {after}");
     assert!(third.iter().any(|m| taste::same_moment(win(&second[0]), win(m))), "a trim complaint keeps the moment");
     send(&app, judge(&second[0], "clear", json!([]), "")).await;
     assert_eq!(taste::load(ch).target_len, None);

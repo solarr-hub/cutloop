@@ -382,10 +382,10 @@ pub async fn process_voice_critique(clip_id: &str, audio_path: &Path) -> Result<
         return Err("Configure local Whisper STT (STT_PROVIDER=openai or whisper_cpp) to transcribe voice critiques automatically.".into());
     }
     let job = crate::jobs::enqueue(
-        "critique_loop",
+        "critique",
         &clip.channel_slug,
         &clip.id,
-        json!({"clip_id": clip.id, "verdict": "REJECT", "critique": transcript, "actor": "mobile_voice"}),
+        json!({"clip_id": clip.id, "verdict": "RE_EDIT", "critique": transcript, "actor": "mobile_voice"}),
     )
     .await?;
     Ok(json!({"ok": true, "transcript": transcript, "job": job}))

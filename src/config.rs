@@ -156,6 +156,11 @@ pub fn set_root_override(path: impl Into<PathBuf>) {
     }
 }
 
+/// Was a home folder pinned? Then nothing outside it is used, whatever the environment says.
+pub fn root_is_pinned() -> bool {
+    ROOT_OVERRIDE.read().is_ok_and(|g| g.is_some())
+}
+
 /// `fs::canonicalize` on Windows returns `\\?\C:\...` paths, which FFmpeg and many tools reject.
 fn strip_verbatim(p: PathBuf) -> PathBuf {
     let s = p.to_string_lossy();

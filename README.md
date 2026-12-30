@@ -55,6 +55,8 @@ docker compose run --rm cutloop cutloop set-password
 docker compose up -d
 ```
 
+Only this computer can open it. To use it from others, see the note beside the port in `docker-compose.yml`.
+
 </details>
 
 ## Paste a stream, get clips

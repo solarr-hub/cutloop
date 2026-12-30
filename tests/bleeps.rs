@@ -294,6 +294,10 @@ async fn the_word_editor_can_clear_a_bleep_and_titles_use_the_fixes() {
     let save = async |v: Value| {
         let r = body_json(send(&app, json_req("POST", "/api/clips/BLEEP/words", &v)).await).await;
         let job = r["job_id"].as_str().and_then(db::get_job);
+        // Nothing renders here, so call it done: a clip takes one change at a time.
+        if let Some(j) = &job {
+            db::finish_job(&j.id, "done", "", "", &json!({}), "");
+        }
         (r, job.map(|j| j.payload["words"].clone()).unwrap_or_default())
     };
     let now = open().await;

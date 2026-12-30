@@ -158,6 +158,19 @@ fn finishing_setup_only_writes_what_the_wizard_may() {
     assert_eq!((load_settings().writer, load_settings().editor_model), (String::new(), "new".into()));
 }
 
+/// A key belongs to the address it was saved for. Setup must not hand it to another company.
+#[test]
+fn setup_never_sends_an_old_key_to_a_new_address() {
+    let (_g, _t) = home(Some(b"EDITOR_BASE_URL=https://api.anthropic.com/v1\nEDITOR_API_KEY=sk-old\n"));
+    let finish = |pairs: &[(&str, &str)]| cutloop::onboarding::complete_onboarding(&pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()).unwrap();
+    finish(&[("EDITOR_BASE_URL", "https://api.anthropic.com/v1/")]);
+    assert_eq!(load_settings().editor_api_key, "sk-old", "same place, same key");
+    finish(&[("EDITOR_BASE_URL", "https://example.test/v1")]);
+    assert_ne!(load_settings().editor_api_key, "sk-old");
+    finish(&[("EDITOR_BASE_URL", "https://other.test/v1"), ("EDITOR_API_KEY", "sk-new")]);
+    assert_eq!(load_settings().editor_api_key, "sk-new");
+}
+
 /// Notepad can put an invisible mark at the start, which used to hide the first setting.
 #[test]
 fn a_mark_at_the_start_hides_nothing() {

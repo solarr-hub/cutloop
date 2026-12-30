@@ -120,7 +120,9 @@ async fn voices_from_key_to_clip() {
         let r = send(&app, req).await;
         assert_eq!(r.status(), StatusCode::ACCEPTED);
         let job = db::get_job(body_json(r).await["job_id"].as_str().unwrap()).unwrap();
-        learning::job_manual_edit(&JobCtx::detached(), &job.payload).await.unwrap()["clip"].clone()
+        let clip = learning::job_manual_edit(&JobCtx::detached(), &job.payload).await.unwrap()["clip"].clone();
+        db::finish_job(&job.id, "done", "", "", &json!({}), "");
+        clip
     };
     let rules = std::fs::read_dir(home.join("vault/channels").join(ch).join("patterns")).map(|d| d.count()).unwrap_or(0);
     let c = run(put("watch this", 3.0)).await;
