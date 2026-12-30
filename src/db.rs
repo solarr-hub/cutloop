@@ -4,6 +4,7 @@ use crate::config::data_dir;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -64,6 +65,7 @@ const MIGRATIONS: &[Migration] = &[
     m8_taste_and_watchlist,
     m9_posting,
     m10_numbers,
+    m11_choosing_accounts,
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -578,6 +580,14 @@ fn m10_numbers(c: &Connection) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS tracked_days (of TEXT NOT NULL, day TEXT NOT NULL, views INTEGER NOT NULL, PRIMARY KEY (of, day));
          CREATE TABLE IF NOT EXISTS talk (n INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, who TEXT NOT NULL, words TEXT NOT NULL, at REAL NOT NULL);",
     )
+}
+
+/// `auto_post` stays empty until somebody chooses, and then `posting` goes by how many accounts the
+/// channel has for that place. Telling the place takes the account's sign-in, which isn't read here.
+fn m11_choosing_accounts(c: &Connection) -> rusqlite::Result<()> {
+    add_column(c, "social_accounts", "auto_post", "INTEGER")?;
+    add_column(c, "social_accounts", "needs_signin", "INTEGER NOT NULL DEFAULT 0")?;
+    c.execute_batch("CREATE INDEX IF NOT EXISTS idx_vods_channel ON vods(channel_slug, created_at);")
 }
 
 fn m8_taste_and_watchlist(c: &Connection) -> rusqlite::Result<()> {
@@ -1319,8 +1329,10 @@ pub fn delete_vod(id: &str) -> Result<(), String> {
 /// [`stream_files`] or [`stream_urls`] when none may be missing.
 pub fn list_vods(channel: Option<&str>) -> Vec<VodRecord> {
     let c = conn();
-    c.prepare(&format!("SELECT {VOD_COLS} FROM vods WHERE ?1='' OR channel_slug=?1 ORDER BY created_at DESC LIMIT 200"))
-        .and_then(|mut s| s.query_map(params![channel.unwrap_or("")], map_vod).map(|r| r.flatten().collect()))
+    let channel = channel.unwrap_or("");
+    let which = if channel.is_empty() { "?1=''" } else { "channel_slug=?1" };
+    c.prepare(&format!("SELECT {VOD_COLS} FROM vods WHERE {which} ORDER BY created_at DESC LIMIT 200"))
+        .and_then(|mut s| s.query_map(params![channel], map_vod).map(|r| r.flatten().collect()))
         .unwrap_or_default()
 }
 
@@ -1518,7 +1530,8 @@ pub fn upsert_social_account(acc: &SocialAccount) -> Result<SocialAccount, Strin
            channel_slug=excluded.channel_slug, platform=excluded.platform, account_name=excluded.account_name,
            external_id=excluded.external_id, credentials_enc=excluded.credentials_enc, refresh_token_enc=excluded.refresh_token_enc,
            expires_at=excluded.expires_at, rate_limit_per_day=excluded.rate_limit_per_day, posts_today=excluded.posts_today,
-           posts_day_key=excluded.posts_day_key, last_post_at=excluded.last_post_at, enabled=excluded.enabled, updated_at=excluded.updated_at",
+           posts_day_key=excluded.posts_day_key, last_post_at=excluded.last_post_at, enabled=excluded.enabled, updated_at=excluded.updated_at,
+           auto_post=CASE WHEN channel_slug=excluded.channel_slug THEN auto_post END",
         params![
             id, acc.channel_slug, acc.platform, acc.account_name, acc.external_id,
             acc.credentials_enc, acc.refresh_token_enc, acc.expires_at, acc.rate_limit_per_day,
@@ -1526,6 +1539,7 @@ pub fn upsert_social_account(acc: &SocialAccount) -> Result<SocialAccount, Strin
         ],
     )
     .map_err(|e| e.to_string())?;
+    signed_in_on(&c, "id", &id);
     let mut out = acc.clone();
     out.id = id;
     out.created_at = created;
@@ -1572,6 +1586,44 @@ pub fn get_social_account(id: &str) -> Option<SocialAccount> {
     let c = conn();
     let cols = "id,channel_slug,platform,account_name,external_id,credentials_enc,refresh_token_enc,expires_at,rate_limit_per_day,posts_today,posts_day_key,last_post_at,enabled,created_at,updated_at";
     c.query_row(&format!("SELECT {cols} FROM social_accounts WHERE id=?1"), params![id], row_to_social).optional().ok().flatten()
+}
+
+/// What CutLoop keeps about an account next to its sign-in. Saving the account again leaves
+/// `auto_post` as it was.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AccountFlags {
+    /// Do clips go there by themselves? `None` until somebody chooses.
+    pub auto_post: Option<bool>,
+    /// The service turned the sign-in down, so everything for this account waits.
+    pub needs_signin: bool,
+}
+
+/// By account id, for every channel.
+pub fn account_flags() -> HashMap<String, AccountFlags> {
+    let c = conn();
+    c.prepare("SELECT id,auto_post,needs_signin FROM social_accounts")
+        .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, AccountFlags { auto_post: r.get(1)?, needs_signin: r.get(2)? }))).map(|rows| rows.flatten().collect()))
+        .unwrap_or_default()
+}
+
+pub fn set_auto_post(id: &str, on: bool) -> Result<(), String> {
+    conn().execute("UPDATE social_accounts SET auto_post=?2 WHERE id=?1", params![id, on]).map(|_| ()).map_err(|e| e.to_string())
+}
+
+pub fn set_needs_signin(id: &str) {
+    let _ = conn().execute("UPDATE social_accounts SET needs_signin=1 WHERE id=?1", params![id]);
+}
+
+/// Signed in to a service again: what waited for that carries on, on every channel.
+pub fn signed_in(platform: &str) {
+    signed_in_on(&conn(), "platform", platform);
+}
+
+fn signed_in_on(c: &Connection, column: &str, value: &str) {
+    let held = format!("account_id IN (SELECT id FROM social_accounts WHERE needs_signin=1 AND {column}=?1)");
+    // Now, not 0: a post that was waiting for a spot past its time would look late otherwise.
+    let _ = c.execute(&format!("UPDATE publish_schedule SET next_try=MIN(next_try,?2), last_error='' WHERE status='scheduled' AND {held}"), params![value, now_f64()]);
+    let _ = c.execute(&format!("UPDATE social_accounts SET needs_signin=0 WHERE needs_signin=1 AND {column}=?1"), params![value]);
 }
 
 pub fn delete_social_account(id: &str) -> bool {
@@ -1833,13 +1885,16 @@ pub fn claim_post(id: &str, status: &str, attempts: i64) -> bool {
 /// Does this account already have this clip, lined up, out, or maybe out? A failed post counts when
 /// its note says to look before trying again, because that one may be out too.
 pub fn has_live_post(clip_id: &str, account_id: &str) -> bool {
-    conn()
-        .query_row(
-            "SELECT 1 FROM publish_schedule WHERE clip_id=?1 AND account_id=?2 AND (status IN ('scheduled','posting','handed','ready','posted','unknown') OR (status='failed' AND last_error LIKE '%before you try again%')) LIMIT 1",
-            params![clip_id, account_id],
-            |_| Ok(()),
-        )
-        .is_ok()
+    has_live_post_on(&conn(), clip_id, account_id)
+}
+
+fn has_live_post_on(c: &Connection, clip_id: &str, account_id: &str) -> bool {
+    c.query_row(
+        "SELECT 1 FROM publish_schedule WHERE clip_id=?1 AND account_id=?2 AND (status IN ('scheduled','posting','handed','ready','posted','unknown') OR (status='failed' AND last_error LIKE '%before you try again%')) LIMIT 1",
+        params![clip_id, account_id],
+        |_| Ok(()),
+    )
+    .is_ok()
 }
 
 pub fn delete_scheduled_post(id: &str) -> bool {
@@ -2184,24 +2239,22 @@ pub fn list_clip_ratings(clip_id: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// Is this same video already lined up or out on this account, from any clip? One that was cancelled
+/// or clearly didn't go out doesn't count. With `record`, note that this clip is the one there now.
 pub fn check_and_record_published_hash(content_hash: &str, account_id: &str, clip_id: &str, platform: &str, record: bool) -> bool {
     let c = conn();
-    let exists: bool = c
-        .query_row(
-            "SELECT 1 FROM published_hashes WHERE content_hash=?1 AND account_id=?2",
-            params![content_hash, account_id],
-            |_| Ok(true),
-        )
+    let before: Option<String> = c
+        .query_row("SELECT clip_id FROM published_hashes WHERE content_hash=?1 AND account_id=?2", params![content_hash, account_id], |r| r.get(0))
         .optional()
         .ok()
-        .flatten()
-        .unwrap_or(false);
-    if exists {
+        .flatten();
+    if before.is_some_and(|b| has_live_post_on(&c, &b, account_id)) {
         return true;
     }
     if record {
         let _ = c.execute(
-            "INSERT OR IGNORE INTO published_hashes (content_hash,account_id,clip_id,platform,published_at) VALUES (?1,?2,?3,?4,?5)",
+            "INSERT INTO published_hashes (content_hash,account_id,clip_id,platform,published_at) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(content_hash,account_id) DO UPDATE SET clip_id=excluded.clip_id, platform=excluded.platform, published_at=excluded.published_at",
             params![content_hash, account_id, clip_id, platform, now_f64()],
         );
     }
@@ -2355,18 +2408,6 @@ pub fn update_rate_limit_after_post(account_id: &str, day_key: &str, next_allowe
         "UPDATE account_rate_limits SET posts_today = CASE WHEN day_key=?2 THEN posts_today + 1 ELSE 1 END, day_key=?2, next_allowed_at=?3, consecutive_cdp_failures=0, paused_reason='' WHERE account_id=?1",
         params![account_id, day_key, next_allowed_at],
     );
-}
-
-pub fn record_cdp_failure(account_id: &str, reason: &str, pause: bool) -> i64 {
-    let c = conn();
-    let _ = c.execute("INSERT OR IGNORE INTO account_rate_limits (account_id) VALUES (?1)", params![account_id]);
-    let pause_msg = if pause { reason } else { "" };
-    let _ = c.execute(
-        "UPDATE account_rate_limits SET consecutive_cdp_failures = consecutive_cdp_failures + 1, paused_reason = CASE WHEN ?2 != '' THEN ?2 ELSE paused_reason END WHERE account_id=?1",
-        params![account_id, pause_msg],
-    );
-    c.query_row("SELECT consecutive_cdp_failures FROM account_rate_limits WHERE account_id=?1", params![account_id], |r| r.get(0))
-        .unwrap_or(1)
 }
 
 pub fn unpause_account_cdp(account_id: &str) {
@@ -3068,6 +3109,28 @@ mod tests {
         assert!(v("VOD-A").0 == "failed" && v("VOD-A").1.contains("closed before"));
         assert_eq!(v("VOD-B").0, "ready", "keeps the picks it had");
         assert_eq!(v("VOD-C").0, "analyzing", "someone else's scan is left alone");
+    }
+
+    #[test]
+    fn accounts_from_before_choosing_keep_everything_and_start_unchosen() {
+        let c = Connection::open_in_memory().unwrap();
+        for m in &MIGRATIONS[..10] {
+            m(&c).unwrap();
+        }
+        c.execute_batch(
+            "PRAGMA user_version = 10;
+             INSERT INTO social_accounts (id,channel_slug,platform,account_name,enabled,created_at,updated_at) VALUES ('a','ch','youtube','Mine',1,1,1);",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert_eq!(migrate(&c).unwrap(), SCHEMA_VERSION);
+            // Even run by hand on a database that has it.
+            m11_choosing_accounts(&c).unwrap();
+            let got = c.query_row("SELECT account_name,enabled,auto_post,needs_signin FROM social_accounts", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, Option<bool>>(2)?, r.get::<_, bool>(3)?))).unwrap();
+            assert_eq!(got, ("Mine".into(), true, None, false));
+        }
+        let plan: String = c.query_row("EXPLAIN QUERY PLAN SELECT id FROM vods WHERE channel_slug='ch' ORDER BY created_at DESC", [], |r| r.get(3)).unwrap();
+        assert!(plan.contains("idx_vods_channel"), "{plan}");
     }
 
     #[test]
