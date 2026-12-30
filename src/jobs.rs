@@ -342,6 +342,10 @@ pub async fn execute(job: JobRecord) {
     let work = {
         // Held until the job is on the list, so a stop that comes in right now still finds it.
         let mut list = running();
+        if list.contains_key(&job.id) {
+            // Stopped and tried again while it waited, so it's in line twice.
+            return;
+        }
         let (ctx, job) = (ctx.clone(), job.clone());
         let id = job.id.clone();
         let work = tokio::spawn(async move {
@@ -454,12 +458,13 @@ pub fn start_workers() {
         lines.push(tx);
         tokio::spawn(run_lane(l, size(l), rx));
     }
+    let _ = CAPACITY.set(LANES.into_iter().map(size).sum());
+    // Open before looking for older ones, so a job that comes in right now can't be missed.
+    let lines = LOCAL_TX.get_or_init(|| lines);
     // Re-dispatch anything still queued from a previous run.
     for j in db::jobs_with_status("queued") {
         let _ = lines[lane(&j.kind) as usize].send(j.id);
     }
-    let _ = CAPACITY.set(LANES.into_iter().map(size).sum());
-    let _ = LOCAL_TX.set(lines);
     tracing::info!(scans = s.max_concurrent_workers, "SQLite job queue active");
 }
 

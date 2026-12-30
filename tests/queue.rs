@@ -282,6 +282,20 @@ fn a_stopped_job_stays_stopped() {
 }
 
 #[test]
+fn a_job_that_is_in_line_twice_runs_once() {
+    run(async {
+        let scan = add("vod_harvest", "", json!({"hold": "never"})).await;
+        until("it runs", || status(&scan) == "running").await;
+        // With more than one worker, its second turn can come while the first is going on.
+        jobs::execute(db::get_job(&scan).unwrap()).await;
+        assert_eq!((status(&scan).as_str(), jobs::busy_workers()), ("running", 1));
+        let dropped = DROPPED.load(Ordering::SeqCst);
+        jobs::cancel(&scan).unwrap();
+        until("it can still be stopped", || DROPPED.load(Ordering::SeqCst) == dropped + 1).await;
+    });
+}
+
+#[test]
 fn a_new_version_does_not_bring_back_a_thrown_away_clip() {
     run(async {
         clip("GONE", "trashed", 1, "", "");
