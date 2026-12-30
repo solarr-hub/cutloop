@@ -1120,7 +1120,10 @@
     const hook = $("edHook").value;
     plan.sfx = { ...(plan.sfx || {}), hook: { ...(plan.sfx?.hook || {}), file: hook, enabled: !!hook } };
     plan.captions = { ...(plan.captions || {}), style: $("edCapStyle").value || plan.captions?.style, words_per_chunk: clamp(Number($("edCapWords").value) || 3, 1, 6), enabled: $("edCapOn").value === "true", censor: $("edCensor").value === "true" };
+    // From here on, the next version is this edit, not somebody else's.
     pane.edit.sent = true;
+    pane.edit.version = S.clips.find((c) => c.id === E.clipId)?.version;
+    $("edNews").classList.add("hidden");
     try {
       const r = await api(`/api/clips/${E.clipId}/manual-edit`, { method: "POST", body: JSON.stringify({ plan, note: $("edNote").value }) });
       onJobEvent({ job_id: r.job.id, kind: "manual_edit", clip_id: E.clipId, channel_slug: r.job.channel_slug, status: "queued", pct: 0, text: "Queued" });
