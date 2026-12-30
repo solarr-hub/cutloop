@@ -47,12 +47,12 @@ curl -fsSL https://raw.githubusercontent.com/solarr-hub/cutloop/main/scripts/ins
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/solarr-hub/cutloop/main/scripts/install.ps1))) -Server
 ```
 
-**Docker.** This one has no password until you set it.
+**Docker.** This one doesn't make a password for you, so set one before you start it. Without one, anybody who can reach it can use it.
 
 ```bash
 git clone https://github.com/solarr-hub/cutloop && cd cutloop && cp .env.example .env
+docker compose run --rm cutloop cutloop set-password
 docker compose up -d
-docker compose exec cutloop cutloop set-password
 ```
 
 </details>
@@ -67,7 +67,7 @@ How it finds them, best evidence first:
 
 1. **What viewers clipped.** If the stream was on Twitch, CutLoop finds the clips people made of it and works out where each one sits by its sound. This works on your own recording or a YouTube upload too: just type the Twitch name.
 2. **What viewers replayed** on YouTube, and when chat went wild.
-3. **A guess.** With neither, it looks for stretches that stay lively, and an AI on your PC reads what was said and nudges the order. In a test on 20 big Twitch streams, about one guess in seven was something viewers had clipped, against one in eighteen by luck. So the card says it's a guess, and the first two are worth much more.
+3. **A guess.** With neither, it looks for stretches that stay lively, and an AI reads what was said and nudges the order. The AI is on your PC unless you pick an online one. In a test on 20 big Twitch streams, about one guess in seven was something viewers had clipped, against one in eighteen by luck. So the card says it's a guess, and the first two are worth much more.
 
 Seen a clip you wish you'd made? Paste its link under **Clips I like** and the AI goes by it.
 
@@ -115,24 +115,30 @@ Put the dashboard on your own domain through Cloudflare. Press **Go online**, si
 Prefer the terminal?
 
 ```text
-cutloop ui                  the whole dashboard, in the terminal
+cutloop ui                  your numbers, notes and questions
 cutloop start               plan a channel
 cutloop status              your views and what to do next
 cutloop study chess traps   see how a niche is doing
 cutloop tell "the long ones feel slow"
+cutloop --server            start CutLoop without a window
 cutloop help                everything else
 ```
+
+To find and make clips, open the dashboard in a browser. The terminal doesn't do that part.
 
 If a Mac says `command not found`, run this once and open a new terminal: `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile`
 
 ## What stays on your computer
 
-Your videos, notes, numbers and the AI all do. These things go out, and only when you use them:
+Your videos, notes and numbers do, and so does the AI unless you pick an online one. These things go out:
 
 - Getting a stream or reading a public page contacts that site.
-- If you pick an online writing AI or voice, the words you're working on go to that company. The free ones run on your PC.
+- If you pick an online writing AI, it's sent what it needs to answer. For clips, that's what was said in the stream, its title, words from clips you liked, changes you ask for, and parts of your channel's rules and notes. When you ask about your channel, it's your channel names, views and video titles, parts of your notes, and things you told CutLoop before. It never gets the video itself.
+- If you pick an online voice, it's sent the words to say.
+- If you set up another AI service yourself under `/studio`, it's sent the same things. One that looks at your clips is sent still pictures from them.
+- The AI and voice that run on your PC send nothing.
 - When you connect a posting service, it gets the clips you post.
-- A few times a day it asks GitHub if there's a new version. You can turn that off.
+- A few times a day it asks GitHub if there's a new version. To turn that off, put `/studio` after CutLoop's address, then open Settings, App Updates, Automatic Update Preferences.
 
 ## What you need
 

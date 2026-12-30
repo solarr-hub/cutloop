@@ -44,7 +44,11 @@ pub struct Tracked {
     /// The person's own, or one they only want to learn from?
     #[serde(default = "yes")]
     pub mine: bool,
+    /// The last try, even if it failed.
     pub checked: f64,
+    /// The last time it worked, which is how old the numbers are.
+    #[serde(default)]
+    pub read: f64,
     pub error: String,
     pub created: f64,
 }
@@ -136,6 +140,7 @@ pub async fn read(id: &str) -> Result<usize, String> {
         }
     };
     t.error = String::new();
+    t.read = now;
     db::save_tracked(&t)?;
     db::save_tracked_rows(id, &rows, now)?;
     if t.platform == "youtube" {
@@ -160,6 +165,54 @@ async fn exact_dates(id: &str) {
     let _ = db::save_tracked_rows(id, &found, db::now_f64());
 }
 
+/// When the numbers we have were read. Before `read` was kept, a try with no error had worked, and
+/// `tracked_days` only ever got a line when one had.
+fn read_at(t: &Tracked) -> f64 {
+    if t.read > 0.0 {
+        return t.read;
+    }
+    if t.error.is_empty() {
+        return t.checked;
+    }
+    let day = db::tracked_days(&t.id).pop().and_then(|d| chrono::NaiveDate::parse_from_str(&d.0, "%Y-%m-%d").ok());
+    day.and_then(|d| d.and_hms_opt(0, 0, 0)).and_then(|d| Local.from_local_datetime(&d).earliest()).map_or(0.0, |d| d.timestamp() as f64)
+}
+
+/// Read before today, and due to be read again. Two hours ago isn't old just because midnight passed.
+fn stale(read: f64, now: f64) -> bool {
+    let day = |t: f64| Local.timestamp_opt(t as i64, 0).single().map(|d| d.date_naive());
+    now - read > READ_EVERY && day(read) != day(now)
+}
+
+fn ago(then: f64, now: f64) -> String {
+    let some = |n: f64, what: &str| {
+        let n = n.round().max(1.0) as i64;
+        format!("{n} {what}{} ago", if n == 1 { "" } else { "s" })
+    };
+    match now - then {
+        s if s < 90.0 => "just now".into(),
+        s if s < 5400.0 => some(s / 60.0, "minute"),
+        s if s < 1.5 * DAY => some(s / 3600.0, "hour"),
+        s => some(s / DAY, "day"),
+    }
+}
+
+/// Channels worth reading now that nobody has the app open to do it. One that failed gets another go,
+/// after the ones that have waited longer, so a slow failure can't use up all the time.
+pub fn due() -> Vec<Tracked> {
+    let now = db::now_f64();
+    let mut l: Vec<Tracked> = db::list_tracked(None).into_iter().filter(|t| now - t.checked > if t.error.is_empty() { READ_EVERY } else { 60.0 }).collect();
+    l.sort_by(|a, b| a.checked.total_cmp(&b.checked));
+    l
+}
+
+/// Read every channel that's due. What goes wrong is kept with the channel.
+pub async fn catch_up() {
+    for t in due() {
+        let _ = read(&t.id).await;
+    }
+}
+
 /// Called every half minute. Reads one channel that's due.
 pub fn tick() {
     let now = db::now_f64();
@@ -174,13 +227,17 @@ pub fn tick() {
     }
 }
 
+/// Follow a channel. One that's already followed is read again instead.
 pub async fn track(slug: &str, link: &str, mine: bool) -> Result<Tracked, String> {
     let (platform, url) = channel_link(link)?;
     let (name, list) = look_up(platform, &url).await?;
     if let Some(t) = db::list_tracked(None).into_iter().find(|t| t.list == list) {
-        return Err(format!("{} is already on this page.", t.name));
+        if !t.error.is_empty() || db::now_f64() - t.checked > 60.0 {
+            read(&t.id).await?;
+        }
+        return Ok(db::get_tracked(&t.id).unwrap_or(t));
     }
-    let t = Tracked { id: uuid::Uuid::new_v4().simple().to_string()[..12].into(), slug: slug.into(), platform: platform.into(), url, name, list, mine, checked: 0.0, error: String::new(), created: db::now_f64() };
+    let t = Tracked { id: uuid::Uuid::new_v4().simple().to_string()[..12].into(), slug: slug.into(), platform: platform.into(), url, name, list, mine, checked: 0.0, read: 0.0, error: String::new(), created: db::now_f64() };
     db::save_tracked(&t)?;
     if let Err(e) = read(&t.id).await {
         db::drop_tracked(&t.id);
@@ -220,8 +277,10 @@ fn tip(what: String, why: String) -> Advice {
     Advice { what, why }
 }
 
-/// A few things worth doing next, each with its reason. `rows` are newest first.
-pub fn advice(name: &str, rows: &[Row], found: &[Pattern], now: f64) -> Vec<Advice> {
+/// A few things worth doing next, each with its reason. `rows` are newest first, and `now` is when
+/// they were read. `old` is how long ago that was, if they're stale: nobody knows what was posted
+/// since, so it never says to post something.
+pub fn advice(name: &str, rows: &[Row], found: &[Pattern], now: f64, old: Option<&str>) -> Vec<Advice> {
     let mut out = Vec::new();
     let settled = rows.iter().filter(|r| now - r.posted >= SETTLED).count();
     let Some(u) = usual(rows, now) else {
@@ -232,7 +291,7 @@ pub fn advice(name: &str, rows: &[Row], found: &[Pattern], now: f64) -> Vec<Advi
     let far = rows.len().clamp(2, 12) - 1;
     let gap = (rows[0].posted - rows[far].posted) / DAY / far as f64;
     let since = (now - rows[0].posted) / DAY;
-    if since > 3.0 && since > gap * 2.5 {
+    if old.is_none() && since > 3.0 && since > gap * 2.5 {
         out.push(tip(format!("Post something on {name}"), format!("It's been {} since the last one. You normally leave about {}.", days(since), days(gap))));
     }
     for p in found.iter().take(2) {
@@ -245,6 +304,9 @@ pub fn advice(name: &str, rows: &[Row], found: &[Pattern], now: f64) -> Vec<Advi
     let last: Vec<&Row> = rows.iter().filter(|r| now - r.posted >= SETTLED).take(6).collect();
     if last.len() == 6 && settled >= 16 && last.iter().all(|r| (r.views as f64) < u) {
         out.push(tip(format!("Look at the first three seconds of your last six on {name}"), "All six came in under your usual. Compare their openings with your best one.".into()));
+    }
+    if let Some(when) = old.filter(|_| out.is_empty()) {
+        out.push(tip(format!("Read {name} again"), format!("These numbers are from {when}, so I can't tell how it's going now.")));
     }
     if out.is_empty() {
         let more = patterns::ENOUGH.saturating_sub(settled);
@@ -273,13 +335,20 @@ pub fn found_in(rows: &[Row], now: f64) -> Vec<Pattern> {
 
 /// Everything on the page. `slug` narrows it to one of the person's channels.
 pub fn page(slug: Option<&str>) -> Value {
-    let now = db::now_f64();
+    let today = db::now_f64();
     let list = db::list_tracked(slug);
     let (mut cards, mut todo, mut videos) = (Vec::new(), Vec::new(), Vec::new());
     let (mut views, mut ups, mut month, mut own) = (0i64, 0usize, 0usize, 0usize);
     let any = list.iter().any(|t| t.mine);
     let mut by_day: Vec<HashMap<String, i64>> = Vec::new();
+    // The oldest reading behind the totals.
+    let mut oldest = today;
     for t in &list {
+        // Everything is worked out as it stood when the channel was read.
+        let read = read_at(t);
+        let now = if read > 0.0 { read } else { today };
+        let when = ago(now, today);
+        let old = stale(now, today);
         let rows = db::tracked_rows(&t.id);
         let (u, found) = (usual(&rows, now), found_in(&rows, now));
         let total: i64 = rows.iter().map(|r| r.views).sum();
@@ -289,7 +358,8 @@ pub fn page(slug: Option<&str>) -> Value {
             views += total;
             ups += rows.len();
             month += recent;
-            for a in advice(&t.name, &rows, &found, now) {
+            oldest = oldest.min(now);
+            for a in advice(&t.name, &rows, &found, now, old.then_some(when.as_str())) {
                 todo.push(json!({"what": a.what, "why": a.why, "id": t.id}));
             }
         }
@@ -299,7 +369,7 @@ pub fn page(slug: Option<&str>) -> Value {
             by_day.push(day.iter().cloned().collect());
         }
         cards.push(json!({
-            "id": t.id, "slug": t.slug, "name": t.name, "platform": t.platform, "url": t.url, "mine": t.mine, "newest_only": rows.len() >= MOST_VIDEOS, "checked": t.checked, "error": t.error,
+            "id": t.id, "slug": t.slug, "name": t.name, "platform": t.platform, "url": t.url, "mine": t.mine, "newest_only": rows.len() >= MOST_VIDEOS, "checked": t.checked, "read": now, "when": when, "old": old, "error": t.error,
             "views": total, "videos": rows.len(), "month": recent, "usual": u, "week_gain": week, "settled": rows.iter().filter(|r| now - r.posted >= SETTLED).count(),
             "enough": patterns::ENOUGH, "patterns": found, "dates_known": rows.iter().filter(|r| r.exact).count(),
         }));
@@ -311,7 +381,7 @@ pub fn page(slug: Option<&str>) -> Value {
     videos.sort_by(|a, b| b["posted"].as_f64().unwrap_or(0.0).total_cmp(&a["posted"].as_f64().unwrap_or(0.0)));
     json!({
         "channels": cards, "todo": todo, "videos": videos, "days": together(&by_day),
-        "total": {"views": views, "videos": ups, "month": month, "channels": own},
+        "total": {"views": views, "videos": ups, "month": month, "channels": own, "read": oldest, "old": stale(oldest, today)},
         "mine": vault::list_channels().iter().map(|c| json!({"slug": c["slug"], "name": c["display_name"], "plan": c["profile"]["plan"]})).collect::<Vec<_>>(),
         "talk": db::list_talk(slug.unwrap_or(""), 40), "writer": brain::chosen(),
     })
@@ -415,7 +485,7 @@ pub fn brief(slug: Option<&str>) -> String {
     let p = page(slug);
     let mut o = String::new();
     for c in p["channels"].as_array().into_iter().flatten() {
-        o += &format!("{} {} on {}: about {} views in total over {} videos, {} videos in the last 30 days.", if c["mine"] == true { "THEIR CHANNEL" } else { "A CHANNEL THEY ONLY WATCH" }, c["name"].as_str().unwrap_or(""), c["platform"].as_str().unwrap_or(""), say(c["views"].as_f64().unwrap_or(0.0)), c["videos"], c["month"]);
+        o += &format!("{} {} on {}: about {} views in total over {} videos, {} videos in the last 30 days.{}", if c["mine"] == true { "THEIR CHANNEL" } else { "A CHANNEL THEY ONLY WATCH" }, c["name"].as_str().unwrap_or(""), c["platform"].as_str().unwrap_or(""), say(c["views"].as_f64().unwrap_or(0.0)), c["videos"], c["month"], if c["old"] == true { format!(" This was read {}, and nothing newer is known.", c["when"].as_str().unwrap_or("")) } else { String::new() });
         if let Some(u) = c["usual"].as_f64() {
             o += &format!(" A normal video gets about {}.", say(u));
         }
@@ -503,9 +573,10 @@ struct Add {
 }
 
 async fn api_add(Json(b): Json<Add>) -> Response {
+    let before = db::now_f64();
     let slug = if b.channel.is_empty() { String::new() } else { vault::slugify(&b.channel) };
     match track(&slug, &b.link, b.mine).await {
-        Ok(t) => Json(json!({"ok": true, "channel": t})).into_response(),
+        Ok(t) => Json(json!({"ok": true, "already": t.created < before, "channel": t})).into_response(),
         Err(e) => bad(e),
     }
 }
@@ -569,7 +640,7 @@ mod tests {
     #[test]
     fn a_new_channel_is_told_to_keep_going() {
         let now = 1e9;
-        let a = advice("Mine", &[row(0, 5.0, 90, now)], &[], now);
+        let a = advice("Mine", &[row(0, 5.0, 90, now)], &[], now, None);
         assert_eq!(a.len(), 1);
         assert!(a[0].what.starts_with("Keep going") && a[0].why.contains("There is 1 video"), "{a:?}");
     }
@@ -579,17 +650,40 @@ mod tests {
         let now = 1e9;
         let mut rows: Vec<Row> = (0..12).map(|i| row(i, 12.0 + i as f64 * 2.0, 200, now)).collect();
         rows[3].views = 2000;
-        let a = advice("Mine", &rows, &[], now);
+        let a = advice("Mine", &rows, &[], now, None);
         assert!(a.iter().any(|x| x.why.contains("12 days since") && x.why.contains("2 days")), "{a:?}");
         // Rough dates bunch up. The usual gap has to survive that.
         for (i, r) in rows.iter_mut().enumerate() {
             r.posted = now - (12.0 + (i / 2 * 4) as f64) * DAY;
         }
-        assert!(!advice("Mine", &rows, &[], now).iter().any(|x| x.why.contains("about 1 day")));
+        assert!(!advice("Mine", &rows, &[], now, None).iter().any(|x| x.why.contains("about 1 day")));
         for (i, r) in rows.iter_mut().enumerate() {
             r.posted = now - (12.0 + i as f64 * 2.0) * DAY;
         }
         assert!(a.iter().any(|x| x.what.contains("Video 3") && x.why.contains("10.0 times")), "{a:?}");
+    }
+
+    #[test]
+    fn old_numbers_never_say_to_post_something() {
+        let now = 1e9;
+        let rows: Vec<Row> = (0..12).map(|i| row(i, 12.0 + i as f64 * 2.0, 200, now)).collect();
+        assert!(advice("Mine", &rows, &[], now, None)[0].what.starts_with("Post something"));
+        let a = advice("Mine", &rows, &[], now, Some("21 days ago"));
+        assert!(a.len() == 1 && a[0].what == "Read Mine again" && a[0].why.contains("21 days ago"), "{a:?}");
+    }
+
+    #[test]
+    fn midnight_alone_does_not_make_numbers_old() {
+        let at = |d, h| Local.with_ymd_and_hms(2026, 1, d, h, 30, 0).earliest().unwrap().timestamp() as f64;
+        assert!(!stale(at(14, 22), at(15, 0)) && !stale(at(15, 1), at(15, 23)));
+        assert!(stale(at(14, 22), at(15, 9)) && stale(at(1, 9), at(15, 9)));
+    }
+
+    #[test]
+    fn how_long_ago_in_words() {
+        for (s, w) in [(5.0, "just now"), (100.0, "2 minutes ago"), (3600.0, "60 minutes ago"), (7200.0, "2 hours ago"), (21.0 * DAY, "21 days ago")] {
+            assert_eq!(ago(1e9, 1e9 + s), w);
+        }
     }
 
     #[test]

@@ -167,7 +167,8 @@ fn percent(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-fn start_link(link: &str) -> std::io::Result<()> {
+/// Hand a link to whatever this computer opens links with.
+pub(crate) fn start_link(link: &str) -> std::io::Result<()> {
     let (bin, args): (&str, &[&str]) = if cfg!(windows) { ("rundll32", &["url.dll,FileProtocolHandler"]) } else if cfg!(target_os = "macos") { ("open", &[]) } else { ("xdg-open", &[]) };
     crate::util::cmd(bin).args(args).arg(link).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map(|_| ())
 }

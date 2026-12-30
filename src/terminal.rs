@@ -18,6 +18,12 @@ use tokio::runtime::Runtime;
 
 pub const COMMANDS: &[&str] = &["start", "status", "track", "study", "tell", "notes", "address", "ui"];
 
+/// Is this a question about the commands, and not one to carry out? `update --help` must never update.
+/// Only a word of its own counts, so `tell "what does --help do?"` still works.
+pub fn wants_help(args: &[String]) -> bool {
+    args.first().is_some_and(|a| a == "help") || args.iter().any(|a| a == "--help" || a == "-h")
+}
+
 /// Run one of `COMMANDS`. `args` starts after the command's name.
 pub fn run(rt: &Runtime, command: &str, args: &[String]) -> Result<(), String> {
     let rest = args.iter().filter(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>().join(" ");
@@ -25,13 +31,22 @@ pub fn run(rt: &Runtime, command: &str, args: &[String]) -> Result<(), String> {
     match command {
         "start" => start(rt),
         "status" => {
+            // Only the open app reads channels by itself. With no internet, the saved numbers still show.
+            if !stats::due().is_empty() {
+                println!("Reading your channels…\n");
+                let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(90), stats::catch_up()).await });
+            }
             print!("{}", status(&stats::page(None)));
             Ok(())
         }
         "track" => {
             need("https://www.youtube.com/@yourchannel   (add --watch if it isn't yours)")?;
             println!("Reading the channel…");
-            rt.block_on(stats::track("", &rest, !args.iter().any(|a| a == "--watch")))?;
+            let (began, mine) = (db::now_f64(), !args.iter().any(|a| a == "--watch"));
+            let t = rt.block_on(stats::track("", &rest, mine))?;
+            if t.created < began {
+                println!("{}", already(&t, mine));
+            }
             print!("{}", status(&stats::page(None)));
             Ok(())
         }
@@ -39,8 +54,8 @@ pub fn run(rt: &Runtime, command: &str, args: &[String]) -> Result<(), String> {
             need("chess traps")?;
             let topic = study::clean_topic(&rest)?;
             println!("Looking at {topic} on YouTube. This takes about half a minute…");
-            let s = rt.block_on(study::study(&topic, &topic))?;
-            println!("\nA normal video there gets about {} views.\n{}\n\nSaved in {}", study::say(s.usual), s.verdict(), crate::config::vault_dir().join(&s.note).display());
+            let s = rt.block_on(study::study(&topic))?;
+            println!("\nI searched for \"{}\". A normal video there gets about {} views.\n{}\n\nSaved in {}", s.searched, study::say(s.usual), s.verdict(), crate::config::vault_dir().join(&s.note).display());
             Ok(())
         }
         "tell" => {
@@ -71,6 +86,13 @@ pub fn run(rt: &Runtime, command: &str, args: &[String]) -> Result<(), String> {
         "ui" => ui(rt),
         other => Err(format!("I don't know the command {other}.")),
     }
+}
+
+/// Adding a channel twice keeps what was said the first time, so say so when it isn't what they asked for now.
+fn already(t: &stats::Tracked, mine: bool) -> String {
+    let how = if t.mine { "as yours" } else { "as one you only watch" };
+    let change = if t.mine == mine { "" } else { " To change that, remove it on the Numbers page and add it again." };
+    format!("{} was already here {how}.{change}\n", t.name)
 }
 
 fn ask(question: &str) -> Result<String, String> {
@@ -113,9 +135,61 @@ pub fn ask_hidden(question: &str) -> Result<String, String> {
     r
 }
 
-/// Turn "2", "2 3" or typed words into choices. Out-of-range numbers are ignored.
-fn picks(said: &str, n: usize) -> Vec<usize> {
-    said.split([' ', ',']).filter_map(|w| w.parse::<usize>().ok()).filter(|i| (1..=n).contains(i)).map(|i| i - 1).collect()
+/// Ask again until the answer makes sense. The end of the input stops it, so it can't go on forever.
+fn ask_until<T>(question: &str, read: impl Fn(&str) -> Result<T, String>) -> Result<T, String> {
+    loop {
+        match read(&ask(question)?) {
+            Ok(v) => return Ok(v),
+            Err(why) => println!("{why}"),
+        }
+    }
+}
+
+/// The option somebody meant: its number, or one of its names.
+fn one(said: &str, options: &[Vec<&str>]) -> Option<usize> {
+    let s = said.trim().to_lowercase();
+    match s.parse::<usize>() {
+        Ok(n) => (1..=options.len()).contains(&n).then(|| n - 1),
+        Err(_) => options.iter().position(|names| names.iter().any(|n| n.to_lowercase() == s)),
+    }
+}
+
+/// A number is only a choice when it's the whole answer. "5 minute crafts" is somebody's own idea.
+fn niche(said: &str, titles: &[String]) -> Result<String, String> {
+    match said.parse::<usize>() {
+        Ok(n) => n.checked_sub(1).and_then(|i| titles.get(i)).cloned().ok_or(format!("Pick a number from 1 to {}, or type your own idea.", titles.len())),
+        Err(_) if said.chars().count() > 60 => Err("That's a bit long. Describe it in a few words.".into()),
+        Err(_) => Ok(said.into()),
+    }
+}
+
+/// "1 2" or "TikTok and Instagram". Nothing typed means "you pick".
+fn platforms(said: &str) -> Result<Vec<usize>, String> {
+    let options: Vec<Vec<&str>> = starter::PLATFORMS.iter().map(|p| vec![p.0, p.1]).collect();
+    let words = said.split([' ', ',', '/', '&', '+']).filter(|w| !w.is_empty() && !["and", "shorts", "reels"].contains(&w.to_lowercase().as_str()));
+    words.map(|w| one(w, &options).ok_or(format!("I didn't get \"{w}\". Type the numbers or the names, like 1 2."))).collect()
+}
+
+/// The languages' own names are on the screen, but people type "spanish" too.
+const IN_ENGLISH: &[(&str, &str)] = &[
+    ("es", "Spanish"), ("pt", "Portuguese"), ("fr", "French"), ("de", "German"), ("it", "Italian"), ("nl", "Dutch"), ("pl", "Polish"), ("tr", "Turkish"), ("ru", "Russian"), ("uk", "Ukrainian"),
+    ("ar", "Arabic"), ("hi", "Hindi"), ("bn", "Bengali"), ("id", "Indonesian"), ("vi", "Vietnamese"), ("th", "Thai"), ("ja", "Japanese"), ("ko", "Korean"), ("zh", "Chinese"),
+];
+
+fn language(said: &str) -> Result<String, String> {
+    let options: Vec<Vec<&str>> = starter::LANGUAGES.iter().map(|l| [l.0, l.1].into_iter().chain(IN_ENGLISH.iter().filter(|e| e.0 == l.0).map(|e| e.1)).collect()).collect();
+    match said {
+        "" => Ok("en".into()),
+        _ => one(said, &options).map(|i| starter::LANGUAGES[i].0.to_string()).ok_or(format!("I didn't get \"{said}\". Type one of the numbers.")),
+    }
+}
+
+fn pace(said: &str) -> Result<String, String> {
+    let options: Vec<Vec<&str>> = starter::PACES.iter().map(|p| vec![p.0, p.1.split(':').next().unwrap_or("")]).collect();
+    match said {
+        "" => Ok("little".into()),
+        _ => one(said, &options).map(|i| starter::PACES[i].0.to_string()).ok_or(format!("I didn't get \"{said}\". Type one of the numbers.")),
+    }
 }
 
 fn start(rt: &Runtime) -> Result<(), String> {
@@ -126,19 +200,21 @@ fn start(rt: &Runtime) -> Result<(), String> {
     for (i, n) in niches.iter().enumerate() {
         println!("  {:>2}  {:<22} {}", i + 1, n.title, n.frontmatter["blurb"].as_str().unwrap_or(""));
     }
-    let said = ask("Number, or your own idea: ")?;
-    a.niche = picks(&said, niches.len()).first().map(|i| niches[*i].title.clone()).unwrap_or(said);
+    let titles: Vec<String> = niches.iter().map(|n| n.title.clone()).collect();
+    a.niche = ask_until("Number, or your own idea: ", |s| niche(s, &titles))?;
     println!("\n2. Where do you want to post?");
     starter::PLATFORMS.iter().enumerate().for_each(|(i, p)| println!("  {:>2}  {}", i + 1, p.1));
-    a.platforms = picks(&ask("Numbers, like 1 2: ")?, starter::PLATFORMS.len()).into_iter().map(|i| starter::PLATFORMS[i].0.to_string()).collect();
+    a.platforms = ask_until("Numbers, like 1 2: ", platforms)?.into_iter().map(|i| starter::PLATFORMS[i].0.to_string()).collect();
     println!("\n3. What language are your videos in?");
     println!("  {}", starter::LANGUAGES.iter().enumerate().map(|(i, l)| format!("{} {}", i + 1, l.1)).collect::<Vec<_>>().join("   "));
-    a.language = picks(&ask("Number (Enter for English): ")?, starter::LANGUAGES.len()).first().map(|i| starter::LANGUAGES[*i].0.to_string()).unwrap_or("en".into());
+    a.language = ask_until("Number (Enter for English): ", language)?;
     println!("\n4. How much time do you have?");
     starter::PACES.iter().enumerate().for_each(|(i, p)| println!("  {:>2}  {}", i + 1, p.1));
-    a.time = picks(&ask("Number: ")?, starter::PACES.len()).first().map(|i| starter::PACES[*i].0.to_string()).unwrap_or("little".into());
+    a.time = ask_until("Number: ", pace)?;
     a.name = ask("\n5. What should it be called? ")?;
-    println!("\nPlanning your channel{}…", if a.niche.is_empty() { ". I'm looking at a few niches on YouTube, so give me up to 40 seconds" } else { "" });
+    // Without the downloader there's no looking, so don't say there is.
+    let look = a.niche.is_empty() && crate::installer::find_tool("yt-dlp").is_some();
+    println!("\nPlanning your channel{}…", if look { ". I'll try to look at a few niches on YouTube first, so give me up to 40 seconds" } else { "" });
     let p = rt.block_on(starter::begin(a))?;
     let s = |k: &str| p[k].as_str().unwrap_or("").to_string();
     println!("\n{}\n{}, {} videos a week. {}\n\nFirst videos to make:", s("name"), s("niche"), p["per_week"], s("why"));
@@ -215,10 +291,17 @@ pub fn status(p: &Value) -> String {
         return "No channels yet. Like this: cutloop track https://www.youtube.com/@yourchannel\n".into();
     }
     if t["channels"].as_i64() > Some(0) {
-        o += &format!("{} views on {} videos, {} posted in the last 30 days\n", study::say(t["views"].as_f64().unwrap_or(0.0)), t["videos"], t["month"]);
+        let when = if t["old"] == true { "in the 30 days before they were read" } else { "in the last 30 days" };
+        o += &format!("{} views on {} videos, {} posted {when}\n", study::say(t["views"].as_f64().unwrap_or(0.0)), t["videos"], t["month"]);
     }
     for c in p["channels"].as_array().into_iter().flatten() {
         o += &format!("\n{}{}\n", c["name"].as_str().unwrap_or(""), if c["mine"] == true { "" } else { "  (watching)" });
+        if let Some(when) = c["when"].as_str() {
+            o += &format!("  Last read {when}\n");
+        }
+        if let Some(e) = c["error"].as_str().filter(|e| !e.is_empty()) {
+            o += &format!("  I couldn't read it again. {e}\n");
+        }
         o += &match c["usual"].as_f64() {
             Some(u) => format!("  A normal video gets about {}\n", study::say(u)),
             None => "  Not enough older videos to know what's normal yet\n".into(),
@@ -422,6 +505,14 @@ fn ui(rt: &Runtime) -> Result<(), String> {
     }
     let mut s = Screen::new(stats::page(None), library::notes());
     let (tx, rx) = mpsc::channel::<Result<Value, String>>();
+    let (read_tx, read_rx) = mpsc::channel::<()>();
+    if !stats::due().is_empty() {
+        s.say = "Reading your channels…".into();
+        rt.spawn(async move {
+            stats::catch_up().await;
+            let _ = read_tx.send(());
+        });
+    }
     let mut term = ratatui::init();
     let mut looked = db::now_f64();
     let end = loop {
@@ -436,7 +527,11 @@ fn ui(rt: &Runtime) -> Result<(), String> {
             }
             s.data = stats::page(None);
         }
-        if db::now_f64() - looked > 60.0 {
+        let read = read_rx.try_recv().is_ok();
+        if read && s.say.starts_with("Reading") {
+            s.say.clear();
+        }
+        if read || db::now_f64() - looked > 60.0 {
             looked = db::now_f64();
             s.data = stats::page(None);
         }
@@ -541,9 +636,45 @@ mod tests {
     }
 
     #[test]
-    fn reads_choices() {
-        assert_eq!(picks("2, 3 9", 3), vec![1, 2]);
-        assert!(picks("", 3).is_empty() && picks("0", 3).is_empty() && picks("old cars", 3).is_empty());
+    fn a_number_inside_an_idea_is_not_a_choice() {
+        let t: Vec<String> = (1..=20).map(|i| format!("Niche {i}")).collect();
+        for own in ["5 minute crafts", "Top 10 facts", ""] {
+            assert_eq!(niche(own, &t).unwrap(), own);
+        }
+        assert_eq!(niche("5", &t).unwrap(), "Niche 5");
+        for no in ["25", "0", "word ".repeat(20).as_str()] {
+            assert!(niche(no, &t).is_err(), "{no}");
+        }
+    }
+
+    #[test]
+    fn choices_can_be_typed_as_words() {
+        assert_eq!(platforms("1, 3").unwrap(), vec![0, 2]);
+        assert_eq!(platforms("youtube shorts and Instagram").unwrap(), vec![0, 2]);
+        assert!(platforms("").unwrap().is_empty() && platforms("1 9").is_err() && platforms("myspace").is_err());
+        for (said, id) in [("", "en"), ("2", "es"), ("spanish", "es"), ("Español", "es"), ("ES", "es"), ("한국어", "ko")] {
+            assert_eq!(language(said).unwrap(), id, "{said}");
+        }
+        assert!(language("klingon").is_err() && language("99").is_err());
+        assert_eq!((pace("").unwrap(), pace("a lot").unwrap(), pace("2").unwrap()), ("little".into(), "lot".into(), "some".into()));
+        assert!(pace("whenever").is_err());
+        for l in starter::LANGUAGES.iter().filter(|l| l.0 != "en") {
+            assert!(IN_ENGLISH.iter().any(|e| e.0 == l.0), "{} has no English name here", l.1);
+        }
+    }
+
+    #[test]
+    fn adding_a_channel_twice_says_what_stayed() {
+        let t = |mine| stats::Tracked { name: "Me".into(), mine, ..Default::default() };
+        assert_eq!(already(&t(true), true), "Me was already here as yours.\n");
+        assert!(already(&t(true), false).contains("remove it") && already(&t(false), true).contains("only watch. To change"));
+    }
+
+    #[test]
+    fn asking_for_help_never_runs_a_command() {
+        let w = |s: &[&str]| wants_help(&s.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert!(w(&["help"]) && w(&["help", "update"]) && w(&["update", "--help"]) && w(&["backup", "-h"]) && w(&["-h"]));
+        assert!(!w(&[]) && !w(&["update"]) && !w(&["tell", "what does --help do?"]) && !w(&["tell", "help me"]));
     }
 
     #[test]
@@ -551,5 +682,11 @@ mod tests {
         let t = status(&page());
         assert!(t.contains("Titles that ask a question got 2.0 times the views of titles that don't"), "{t}");
         assert!(status(&json!({"channels": []})).starts_with("No channels yet"));
+        let mut old = page();
+        old["total"]["old"] = json!(true);
+        old["channels"][0]["when"] = json!("21 days ago");
+        old["channels"][0]["error"] = json!("I couldn't get online.");
+        let t = status(&old);
+        assert!(t.contains("Last read 21 days ago") && t.contains("I couldn't get online.") && !t.contains("in the last 30 days"), "{t}");
     }
 }
