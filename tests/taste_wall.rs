@@ -217,6 +217,30 @@ async fn verdicts_on_a_clip_keep_what_its_trim_taught() {
 }
 
 #[tokio::test]
+async fn perfect_after_a_length_fix_teaches_length_not_new_edges() {
+    home();
+    let ch = "toolong";
+    vault::ensure_channel_vault(ch, ch, "General", "vod_clip", &[], "full_action");
+    let vod = harvester::create_vod(ch, "", "x.mp4", "Stream").unwrap();
+    let mut n = 0;
+    // A clip of 200 to 230 s after a fix, which left its reason on the Good.
+    let mut perfect = |why: &str, start: f64, end: f64| {
+        n += 1;
+        let id = format!("LONG-{n}");
+        db::save_judgement(&taste::Judgement { vod_id: vod.id.clone(), channel_slug: ch.into(), start: 200.0, end: 230.0, good: true, reasons: vec![why.into()], ..Default::default() }).unwrap();
+        let plan = json!({"pipeline": "vod_clip", "cuts": [{"start": start, "end": end, "speed": 1.0}], "source_vod": {"vod_id": vod.id, "start": 200.0, "end": 230.0}});
+        db::upsert_clip(&db::ClipRecord { id: id.clone(), channel_slug: ch.into(), pipeline: "vod_clip".into(), status: "pending".into(), version: 2, plan, ..Default::default() }).unwrap();
+        learning::apply_verdict(&id, "APPROVE", "").unwrap();
+        taste::load(ch)
+    };
+    let m = perfect("too_long", 203.6, 223.1);
+    assert_eq!((m.good, m.length_votes, m.lead_sec, m.tail_sec), (1, 1, 0.0, 0.0), "other clips must not lose their endings");
+    assert!(m.target_len.unwrap() < 30.0);
+    let m = perfect("no_context", 195.0, 230.0);
+    assert!(m.clarity > 0.0 && m.lead_sec > 1.0, "the clip still had to make sense: {m:?}");
+}
+
+#[tokio::test]
 async fn a_watchlist_scan_cut_short_can_be_tried_again() {
     home();
     let ch = "cutshort";
@@ -401,6 +425,25 @@ async fn forgetting_one_part_never_brings_back_an_older_opinion() {
     vault::forget_rule(ch, "bgm.volume").unwrap();
     let active: Vec<_> = vault::rule_views(ch).into_iter().filter(|r| r.status == "active").map(|r| (r.key, r.direction)).collect();
     assert_eq!(active, [("captions.size".to_string(), "decrease".to_string())]);
+
+    // The same when neither rule is mainly about the captions.
+    let ch = "older-also";
+    vault::ensure_channel_vault(ch, ch, "General", "vod_clip", &[], "full_action");
+    let learn = |id: &str, sig: &[(&str, &str)]| {
+        let signals: Vec<_> = sig.iter().map(|(k, d)| vault::RuleSignal::new(k, d)).collect();
+        vault::record_learned_rule(ch, &vault::NewRule { subfolder: "mistakes", note_slug: id, title: id, body: "- said", tags: &[], signals: &signals, actor: "human" }).unwrap();
+    };
+    learn("first", &[("pacing.silence_trim", "increase"), ("bgm.volume", "decrease"), ("captions.size", "increase")]);
+    learn("second", &[("bgm.volume", "decrease"), ("captions.size", "decrease")]);
+    let said_at = |key: &str| vault::rule_views(ch).into_iter().find(|r| r.key == key).unwrap().created;
+    let before = (said_at("pacing.silence_trim"), said_at("bgm.volume"));
+    vault::forget_rule(ch, "bgm.volume").unwrap();
+    let mut active: Vec<_> = vault::list_notes(Some(ch)).into_iter().filter(|n| n.frontmatter["rule_key"].is_string() && !n.is_retired()).map(|n| (n.frontmatter["rule_key"].clone(), n.frontmatter["direction"].clone(), n.frontmatter["also"].clone(), n.frontmatter["created"].clone())).collect();
+    active.sort_by_key(|a| a.0.to_string());
+    assert_eq!(active, [
+        (json!("captions.size"), json!("decrease"), Value::Null, json!(before.1)),
+        (json!("pacing.silence_trim"), json!("increase"), Value::Null, json!(before.0)),
+    ], "what's left is as old as when it was said");
 }
 
 #[tokio::test]
@@ -430,7 +473,10 @@ async fn a_change_leaves_a_thrown_away_clip_alone() {
     let out = learning::export_path("gone", "GONE-2", 2);
     let edit = json!({"clip_id": "GONE-2", "opener": {"text": "Watch this"}});
     let (r, _) = tokio::join!(learning::job_manual_edit(&ctx, &edit), async {
-        while !out.exists() {
+        for _ in 0..12_000 {
+            if out.exists() {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         learning::apply_verdict("GONE-2", "TRASH", "").unwrap();

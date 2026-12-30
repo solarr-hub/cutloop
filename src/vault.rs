@@ -679,11 +679,16 @@ pub fn forget_rule(channel_slug: &str, rule_key: &str) -> Result<(), String> {
     let cslug = slugify(channel_slug);
     let now = Utc::now().to_rfc3339();
     let active: Vec<VaultNote> = list_notes(Some(&cslug)).into_iter().filter(|n| !n.is_retired() && !n.rel_path.starts_with("_global/")).collect();
+    let about = |n: &VaultNote| -> Vec<RuleSignal> {
+        let fm = &n.frontmatter;
+        let main = fm["rule_key"].as_str().map(|k| RuleSignal::new(k, fm["direction"].as_str().unwrap_or("")));
+        let also = fm["also"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|s| s.split_once(':')).map(|(k, d)| RuleSignal::new(k, d));
+        main.into_iter().chain(also).collect()
+    };
+    let said_at = |n: &VaultNote| n.frontmatter["created"].as_str().and_then(|c| DateTime::parse_from_rfc3339(c).ok());
     for n in &active {
         let fm = &n.frontmatter;
-        let Some(main) = fm["rule_key"].as_str() else { continue };
-        let mut signals = vec![RuleSignal::new(main, fm["direction"].as_str().unwrap_or(""))];
-        signals.extend(fm["also"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|s| s.split_once(':')).map(|(k, d)| RuleSignal::new(k, d)));
+        let mut signals = about(n);
         if !signals.iter().any(|s| s.key == rule_key) {
             continue;
         }
@@ -691,13 +696,14 @@ pub fn forget_rule(channel_slug: &str, rule_key: &str) -> Result<(), String> {
             fm.insert("status".into(), json!("forgotten"));
             fm.insert("forgotten_at".into(), json!(now));
         })?;
-        // A rule of its own about one of the others is newer or stronger than this mention of it.
-        signals.retain(|s| s.key != rule_key && !s.key.starts_with("edit.") && !active.iter().any(|o| o.id != n.id && o.frontmatter["rule_key"] == s.key.as_str()));
+        // A rule of its own about one of the others, or a newer mention of it, counts instead of this one.
+        let said_better = |k: &str, o: &VaultNote| o.id != n.id && (o.frontmatter["rule_key"] == k || (said_at(o) > said_at(n) && about(o).iter().any(|x| x.key == k)));
+        signals.retain(|s| s.key != rule_key && !s.key.starts_with("edit.") && !active.iter().any(|o| said_better(&s.key, o)));
         if signals.is_empty() {
             continue;
         }
         let kept = signals.iter().map(|s| format!("{} {}", s.key, s.arrow())).collect::<Vec<_>>().join(", ");
-        record_learned_rule(
+        let rest = record_learned_rule(
             &cslug,
             &NewRule {
                 subfolder: "patterns",
@@ -709,6 +715,14 @@ pub fn forget_rule(channel_slug: &str, rule_key: &str) -> Result<(), String> {
                 actor: fm["actor"].as_str().unwrap_or("human"),
             },
         )?;
+        // It's as old, and was said as often, as the rule it comes from.
+        update_frontmatter(Path::new(&rest.note_path), |new| {
+            for k in ["created", "reinforced"] {
+                if !fm[k].is_null() {
+                    new.insert(k.into(), fm[k].clone());
+                }
+            }
+        })?;
     }
     Ok(())
 }

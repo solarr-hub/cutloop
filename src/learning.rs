@@ -431,10 +431,14 @@ fn teach_taste(clip: &ClipRecord, approved: bool, note: &str) {
         false
     };
     // The cut they said yes to shows exactly how they wanted it. When that can't be read off it,
-    // what they asked for on the way there still counts.
-    let shown = if approved { trim_of(&clip.plan, s, e) } else { None };
-    if approved && shown.is_none() {
-        reasons.extend(known.iter().flat_map(|k| k.reasons.iter().filter(|r| crate::taste::is_trim_reason(r)).cloned()));
+    // what they asked for on the way there still counts. A length is about the clip as a whole: as
+    // new edges it would cut the ending off clips that were never too long.
+    let asked: Vec<String> = known.iter().flat_map(|k| k.reasons.iter().filter(|r| crate::taste::is_trim_reason(r)).cloned()).collect();
+    let by_length = asked.iter().any(|r| r == "too_long" || r == "too_short");
+    let shown = if approved && !by_length { trim_of(&clip.plan, s, e) } else { None };
+    if approved {
+        // Edges don't say that it has to make sense on its own.
+        reasons.extend(asked.into_iter().filter(|r| shown.is_none() || r == "no_context"));
     }
     // Judging again replaces what was stored, and a trim made by hand has to outlive that.
     let by_hand = known.and_then(|j| j.fix);
@@ -497,11 +501,11 @@ pub fn signals_from_plan_diff(old: &Value, new: &Value) -> Vec<RuleSignal> {
     out
 }
 
-/// Whether every part of a critique is something CutLoop knows by itself, so nothing is left for the
+/// Whether every part of a critique is something CutLoop can change by itself, so nothing is left for the
 /// AI to read into it.
 fn all_understood(critique: &str) -> bool {
     let mut parts = CLAUSE_RE.split(critique).map(str::trim).filter(|c| !c.is_empty()).peekable();
-    parts.peek().is_some() && parts.all(|c| !classify_critique(c).is_empty() || !crate::taste::reasons_from_note(c).is_empty())
+    parts.peek().is_some() && parts.all(|c| !all_signals(c).is_empty())
 }
 
 /// A patch without the entries that change nothing, or change a setting nobody named.
@@ -1311,7 +1315,7 @@ mod tests {
         let ai = json!({"bgm.volume": 0.1, "captions.font_size": 120, "captions.color": "white", "cuts": [{"start": 1.0, "end": 2.0}]});
         assert_eq!(named_part(&plan, &ai, &[RuleSignal::new("captions.size", "increase")]), json!({"captions.font_size": 120, "cuts": [{"start": 1.0, "end": 2.0}]}));
         assert!(all_understood("the music is too loud and you cut off the ending"));
-        for more in ["", "make it pop", "the captions are too small and make them yellow"] {
+        for more in ["", "make it pop", "the captions are too small and make them yellow", "the captions stay up too long", "the music starts too late", "it isn't funny"] {
             assert!(!all_understood(more), "{more:?} still needs the AI");
         }
     }
