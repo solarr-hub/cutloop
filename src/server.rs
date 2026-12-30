@@ -1870,7 +1870,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stuck_request_doesnt_hold_up_closing() {
-        let app = Router::new().route("/quick", get(|| async { "hi" })).route("/stuck", get(|| std::future::pending::<&'static str>()));
+        let app = Router::new().route("/quick", get(|| async { "hi" })).route("/stuck", get(std::future::pending::<&'static str>));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
