@@ -657,10 +657,19 @@ pub fn build_candidates_with(s: &Signals, words: &[Word], opts: WindowOpts, tast
                 a = (a - taste.lead_sec).clamp(0.0, (pk - 1.0).max(0.0));
                 b = (b + taste.tail_sec).clamp((pk + 2.0).min(s.duration), s.duration);
             }
-            let (a, mut b) = snap_to_pauses(s, words, &lines, a, b);
+            let (mut a, mut b) = snap_to_pauses(s, words, &lines, a, b);
+            // Whole sentences at both ends can add up to more than they asked for. Then it opens on
+            // a later one (a line is looked for up to 6 s before the given start, and a bit).
+            let longest = opts.max_len.max(max_len);
+            if *from != Source::Clip && b - a > longest {
+                let later = snap_to_pauses(s, words, &lines, b - longest + 6.2, b).0;
+                if later < *pk && b - later >= min_len.min(opts.min_len) {
+                    a = later;
+                }
+            }
             // Viewers chose their own endings, and so did anyone who taps "Drags at the end".
             if *from != Source::Clip && taste.tail_sec > -1.0 {
-                b = let_it_land(s, words, &lines, b, a + if taste.target_len.is_some() { max_len } else { opts.max_len.max(max_len) });
+                b = let_it_land(s, words, &lines, b, a + if taste.target_len.is_some() { max_len } else { longest });
             }
             if *from == Source::Guess && in_replay((a, b)) {
                 return None;
@@ -1150,6 +1159,7 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
         }
     }
     let (cands, curve) = build_candidates_with(&sig, &words, opts, &taste, &avoid);
+    let found = cands.len();
     let cands = with_liked(cands, &vod.candidates, &liked);
     vod.candidates = serde_json::to_value(&cands).unwrap_or(json!([]));
     vod.signals = json!({
@@ -1172,7 +1182,7 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
     Ok(json!({
         "vod": vod,
         "engine": "harvester",
-        "summary": format!("Found {} highlight window(s) in {:.0} min VOD", cands.len(), dur / 60.0)
+        "summary": format!("Found {found} highlight window(s) in {:.0} min VOD", dur / 60.0)
     }))
 }
 

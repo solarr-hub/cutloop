@@ -9,7 +9,8 @@
 //! loudness-only ranking — because a hit rate means nothing alone. It also gets a range, because a
 //! handful of streams can't settle a small difference.
 //!
-//! Only audio, chat and metadata are fetched (no video). Each prepared stream is saved in the folder,
+//! Only audio, chat and metadata are fetched (no video). With words, the AI chosen in the app marks
+//! the moments, so an online one is sent what was said in them. Each prepared stream is saved in the folder,
 //! so an interrupted run carries on where it stopped, and the same streams can be scored again long
 //! after the site has deleted them.
 
@@ -330,7 +331,7 @@ pub fn report(samples: &[Sample]) -> String {
     if !clipped.is_empty() {
         out += &format!("\nAGAINST WHAT VIEWERS CLIPPED ({:.1} hours; {})\n\n{}", hours(&clipped), has(&clipped), table(&clipped, Key::clips));
         out += &against_clips(&clipped);
-        out += "A pick hits when half of it, or half of the clip, is shared. Only the most watched clips are looked up, so the true rate is a little higher.\n";
+        out += "A pick hits when half of it, or half of the clip, is shared. Only the most watched clips are looked up, so the true rate may be higher.\n";
     }
     if !replayed.is_empty() {
         out += &format!("\nAGAINST WHAT VIEWERS REPLAYED ({:.1} hours; {})\n\n{}", hours(&replayed), has(&replayed), table(&replayed, Key::replays));

@@ -112,6 +112,31 @@ fn a_moment_is_cut_whole() {
     assert!(on > 60 && late == 0 && whole == on, "{on} {late} {whole}");
 }
 
+#[test]
+fn whole_sentences_still_fit_the_longest_clip() {
+    // Loud for a minute at a time, with lines of all lengths, so both ends have a line to reach for.
+    let earlier = TasteModel { bad: 3, lead_sec: 5.0, ..Default::default() };
+    for seed in 0..4 {
+        let bursts = ten_bursts(seed, 60);
+        let s = talking(10_800, seed, &bursts);
+        let (mut d, mut at, mut words) = (Dice(seed + 9), 1.0, Vec::new());
+        while at < 10_780.0 {
+            let line = say(at, &format!("{}stop.", "word ".repeat(4 + (d.roll() * 8.0) as usize)));
+            at = line.last().unwrap().end + 0.5 + d.roll() * 2.0;
+            words.extend(line);
+        }
+        for taste in [&TasteModel::default(), &earlier] {
+            let c = harvester::build_candidates_with(&s, &words, WALL, taste, &[]).0;
+            assert_eq!(c.len(), 10);
+            for c in &c {
+                assert!((15.0..=60.0).contains(&c.duration) && (c.start..c.end).contains(&c.peak_t), "{c:?}");
+                assert!(c.snippet.starts_with("word"), "opens on a line: {c:?}");
+                assert!(words.iter().any(|w| w.text == "stop." && (-0.06..2.6).contains(&(c.end - w.end))), "ends in the pause after one: {c:?}");
+            }
+        }
+    }
+}
+
 /// A stream in a hundred measured parts, watched most at the start and less and less after.
 fn replayed_stream(secs: usize, seed: u64, bumps: &[(usize, f64)]) -> Signals {
     let mut s = talking(secs, seed, &[]);
