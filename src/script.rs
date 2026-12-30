@@ -3,7 +3,7 @@
 //! Crossing words out cuts them from the video. Fixing a word only changes the caption, and a fix
 //! can be kept so the same name comes out right next time.
 
-use crate::captions::{self, Segment, Word, normalize_token};
+use crate::captions::{self, CaptionStyle, Segment, Word, is_profane, normalize_token};
 use crate::{db, harvester, jobs, story, vault};
 use axum::extract::{Path as AxPath, Query};
 use axum::http::StatusCode;
@@ -30,6 +30,9 @@ pub struct Edits {
     pub cut: Vec<(f64, f64)>,
     /// Words that are always misheard: how it comes out, and how it's spelled.
     pub spell: BTreeMap<String, String>,
+    /// Heard words that sound like swearing and aren't. Fixing the spelling doesn't clear a word,
+    /// because that only says how it should look.
+    pub no_bleep: Vec<String>,
 }
 
 impl Edits {
@@ -53,10 +56,32 @@ impl Edits {
         out
     }
 
+    /// Swearing as somebody chose it for this clip.
+    pub fn allow(&self, style: &mut CaptionStyle) {
+        style.profanity_allow.extend(self.no_bleep.iter().map(|w| bleep_key(w)));
+    }
+
+    /// Where the finished clip has to be bleeped. This goes by what was heard, so hiding or
+    /// rewriting a swear word on screen doesn't let it through in the sound.
+    pub fn bleeps(&self, heard: &[Word], segments: &[Segment], style: &CaptionStyle) -> Vec<(f64, f64)> {
+        let bad: Vec<Word> = heard
+            .iter()
+            .zip(self.texts(heard))
+            .filter_map(|(w, shown)| [w.text.clone(), shown].into_iter().find(|t| is_profane(t, style)).map(|text| Word { text, ..w.clone() }))
+            .collect();
+        captions::censor_intervals(&captions::audible_on_timeline(&bad, segments), style)
+    }
+
     /// The words as they should be shown.
     pub fn respell(&self, words: &[Word]) -> Vec<Word> {
         words.iter().zip(self.texts(words)).filter(|(_, text)| !text.trim().is_empty()).map(|(w, text)| Word { text, ..w.clone() }).collect()
     }
+}
+
+/// How a word is written down as not to be bleeped. A word that's all stars has no letters to go by.
+fn bleep_key(w: &str) -> String {
+    let t = normalize_token(w);
+    if t.is_empty() { w.trim().to_lowercase() } else { t }
 }
 
 /// Keep the full stop when only the name was wrong.
@@ -137,16 +162,21 @@ async fn api_words(AxPath(id): AxPath<String>) -> Response {
         Err(e) => return fail(StatusCode::CONFLICT, e),
     };
     let edits = Edits::of(&clip.plan);
+    let mut style = CaptionStyle::from_value(&clip.plan["captions"]);
+    style.language = captions::language_of(Path::new(&clip.source_path)).unwrap_or_default();
+    edits.allow(&mut style);
+    let bleeped = |heard: &str, now: &str| style.censor && (is_profane(heard, &style) || is_profane(now, &style));
     let list: Vec<Value> = words
         .iter()
         .zip(edits.texts(&words))
         .map(|(w, now)| {
             let mid = (w.start + w.end) / 2.0;
-            json!({"at": w.start, "end": w.end, "heard": w.text, "text": now, "cut": edits.cut.iter().any(|(a, b)| mid >= *a && mid < *b), "um": is_hesitation(&w.text)})
+            let bleep = bleeped(&w.text, &now);
+            json!({"bleep": bleep, "at": w.start, "end": w.end, "heard": w.text, "text": now, "cut": edits.cut.iter().any(|(a, b)| mid >= *a && mid < *b), "um": is_hesitation(&w.text)})
         })
         .collect();
     let start = span(&clip.plan).map_or(0.0, |s| s.0);
-    Json(json!({"ok": true, "words": list, "start": start, "source": clip.plan["source_vod"]["vod_id"]})).into_response()
+    Json(json!({"ok": true, "words": list, "no_bleep": edits.no_bleep, "start": start, "source": clip.plan["source_vod"]["vod_id"]})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -158,6 +188,8 @@ struct WordsReq {
     /// Remember new spellings for this channel's next clips.
     #[serde(default)]
     always: bool,
+    /// Heard words to leave in the sound. Left out means no change.
+    no_bleep: Option<Vec<String>>,
 }
 
 async fn api_edit(AxPath(id): AxPath<String>, Json(b): Json<WordsReq>) -> Response {
@@ -177,7 +209,15 @@ async fn api_edit(AxPath(id): AxPath<String>, Json(b): Json<WordsReq>) -> Respon
         return fail(StatusCode::BAD_REQUEST, "That crosses out the whole clip. Leave something in.");
     }
     let old = Edits::of(&clip.plan);
-    let mut new = Edits { spell: old.spell.clone(), cut: cuts_for(&words, &crossed), fix: Vec::new() };
+    let mut no_bleep = old.no_bleep.clone();
+    if let Some(asked) = &b.no_bleep {
+        // Only words from this clip.
+        let said: Vec<String> = words.iter().map(|w| bleep_key(&w.text)).collect();
+        no_bleep = asked.iter().map(|w| bleep_key(w)).filter(|w| !w.is_empty() && said.contains(w)).collect();
+        no_bleep.sort();
+        no_bleep.dedup();
+    }
+    let mut new = Edits { spell: old.spell.clone(), cut: cuts_for(&words, &crossed), fix: Vec::new(), no_bleep };
     let mut names: BTreeMap<String, String> = BTreeMap::new();
     for (w, typed) in words.iter().zip(&b.words) {
         let typed: String = typed.trim().chars().take(80).collect();
@@ -205,7 +245,7 @@ async fn api_edit(AxPath(id): AxPath<String>, Json(b): Json<WordsReq>) -> Respon
             return fail(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
     }
-    let note = if new.cut != old.cut { "words cut" } else { "words fixed" };
+    let note = if new.cut != old.cut { "words cut" } else if new.fix != old.fix { "words fixed" } else { "bleeps changed" };
     match jobs::enqueue("manual_edit", &clip.channel_slug, &clip.id, json!({"clip_id": clip.id, "words": new, "note": note})).await {
         Ok(j) => Json(json!({"ok": true, "job_id": j.id, "remembered": names.len()})).into_response(),
         Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -361,12 +401,31 @@ mod tests {
     #[test]
     fn fixes_change_the_caption_and_keep_the_full_stop() {
         let w = talk("hi jinxy. gg jinxy bro");
-        let e = Edits { spell: [("jinxy".to_string(), "Jynxzi".to_string())].into(), fix: vec![Fix { at: 1.1, text: "GG!!".into() }, Fix { at: 2.0, text: "".into() }], cut: vec![] };
+        let e = Edits { spell: [("jinxy".to_string(), "Jynxzi".to_string())].into(), fix: vec![Fix { at: 1.1, text: "GG!!".into() }, Fix { at: 2.0, text: "".into() }], ..Default::default() };
         assert_eq!(e.respell(&w).iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["hi", "Jynxzi.", "GG!!", "Jynxzi"]);
         // Survives being saved in a plan, and junk is ignored.
         assert_eq!(Edits::of(&json!({"words": e})), e);
         assert_eq!(Edits::of(&json!({"words": {"cut": [[5.0, 2.0]]}})), Edits::default());
         assert_eq!(Edits::of(&json!({"words": "x"})), Edits::default());
+    }
+
+    #[test]
+    fn bleeps_go_by_what_was_heard() {
+        let w = talk("oh shit he won the ship");
+        let whole = [Segment { src_start: 0.0, src_end: 9.0, speed: 1.0 }];
+        let bleeps = |e: &Edits| {
+            let mut st = CaptionStyle::default();
+            e.allow(&mut st);
+            e.bleeps(&w, &whole, &st).len()
+        };
+        let fixed = |at: f64, text: &str| Edits { fix: vec![Fix { at, text: text.into() }], ..Default::default() };
+        for text in ["", "sh*t", "heck", "ship"] {
+            assert_eq!(bleeps(&fixed(0.5, text)), 1, "{text:?} on screen doesn't take the bleep away");
+        }
+        assert_eq!(bleeps(&Edits { no_bleep: vec!["Shit!".into()], ..fixed(0.5, "ship") }), 0, "misheard, and somebody said so");
+        assert_eq!(bleeps(&fixed(2.5, "shit")), 2, "heard as something harmless, put right");
+        assert_eq!(bleeps(&Edits { spell: [("shit".to_string(), "heck".to_string())].into(), ..Default::default() }), 1);
+        assert_eq!(Edits::of(&json!({"words": {"fix": [], "cut": [], "spell": {}}})), Edits::default(), "older clips never had the list");
     }
 
     #[test]
