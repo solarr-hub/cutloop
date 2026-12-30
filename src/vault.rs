@@ -52,7 +52,7 @@ impl VaultNote {
         self.frontmatter["status"].as_str().unwrap_or("active")
     }
     pub fn is_retired(&self) -> bool {
-        matches!(self.status(), "superseded" | "merged")
+        matches!(self.status(), "superseded" | "merged" | "forgotten")
     }
 }
 
@@ -673,6 +673,46 @@ pub fn record_learned_rule(channel_slug: &str, rule: &NewRule<'_>) -> Result<Rul
     Ok(RuleOutcome { note_path: p.to_string_lossy().to_string(), superseded, merged })
 }
 
+/// Retire every active rule about one setting. A rule that was also about something else carries on
+/// as a new note without that part, because the old one quotes what was said about both.
+pub fn forget_rule(channel_slug: &str, rule_key: &str) -> Result<(), String> {
+    let cslug = slugify(channel_slug);
+    let now = Utc::now().to_rfc3339();
+    let active: Vec<VaultNote> = list_notes(Some(&cslug)).into_iter().filter(|n| !n.is_retired() && !n.rel_path.starts_with("_global/")).collect();
+    for n in &active {
+        let fm = &n.frontmatter;
+        let Some(main) = fm["rule_key"].as_str() else { continue };
+        let mut signals = vec![RuleSignal::new(main, fm["direction"].as_str().unwrap_or(""))];
+        signals.extend(fm["also"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|s| s.split_once(':')).map(|(k, d)| RuleSignal::new(k, d)));
+        if !signals.iter().any(|s| s.key == rule_key) {
+            continue;
+        }
+        update_frontmatter(&vault_dir().join(&n.rel_path), |fm| {
+            fm.insert("status".into(), json!("forgotten"));
+            fm.insert("forgotten_at".into(), json!(now));
+        })?;
+        // A rule of its own about one of the others is newer or stronger than this mention of it.
+        signals.retain(|s| s.key != rule_key && !s.key.starts_with("edit.") && !active.iter().any(|o| o.id != n.id && o.frontmatter["rule_key"] == s.key.as_str()));
+        if signals.is_empty() {
+            continue;
+        }
+        let kept = signals.iter().map(|s| format!("{} {}", s.key, s.arrow())).collect::<Vec<_>>().join(", ");
+        record_learned_rule(
+            &cslug,
+            &NewRule {
+                subfolder: "patterns",
+                note_slug: &format!("kept-{}", n.id),
+                title: "Learned Fix, in part",
+                body: &format!("- **Still wanted:** {kept}\n- The rest of [[{}]] was forgotten.", n.id),
+                tags: &["learned-fix".into(), cslug.clone()],
+                signals: &signals,
+                actor: fm["actor"].as_str().unwrap_or("human"),
+            },
+        )?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Graph, CRUD & consolidation
 // ---------------------------------------------------------------------------
@@ -827,7 +867,8 @@ pub fn consolidate_channel_rules(channel_slug: &str) -> Result<String, String> {
     if !retired.is_empty() {
         lines.push("## Superseded (history only — never sent to the model)".into());
         for r in retired {
-            lines.push(format!("- ~~{} {}~~ [[{}]] → {} by [[{}]]", r.key, r.arrow, r.note, r.status, r.superseded_by));
+            let by = if r.superseded_by.is_empty() { String::new() } else { format!(" by [[{}]]", r.superseded_by) };
+            lines.push(format!("- ~~{} {}~~ [[{}]] → {}{by}", r.key, r.arrow, r.note, r.status));
         }
         lines.push(String::new());
     }

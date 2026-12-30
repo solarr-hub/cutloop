@@ -12,7 +12,7 @@ use crate::probes::run_signal_probes;
 use crate::renderer::{RenderReport, default_plan, render_plan};
 use crate::router::{EyesOptions, chat_json, editor_endpoint, evaluate_video_with_eyes, teacher_endpoint};
 use crate::vault::{
-    NewRule, RuleSignal, channel_dir, classify_critique, consolidate_channel_rules, ensure_channel_vault, get_compiled_context, load_channel_profile, record_learned_rule,
+    NewRule, RuleSignal, channel_dir, classify_critique, consolidate_channel_rules, ensure_channel_vault, forget_rule, get_compiled_context, load_channel_profile, record_learned_rule,
     save_channel_profile, slugify, write_note,
 };
 use chrono::Utc;
@@ -219,7 +219,8 @@ pub fn learned_edits(channel_slug: &str) -> Vec<Value> {
     out
 }
 
-/// Forget one learned edit and restore what the setting was before any feedback.
+/// Forget one learned edit: restore what the setting was before any feedback, and stop telling the
+/// AI about it.
 pub fn forget_edit(channel_slug: &str, rule_key: &str) -> Result<bool, String> {
     let mut prof = load_channel_profile(channel_slug);
     let hits: Vec<(String, Value)> = prof["learned_edits"].as_object().into_iter().flatten().filter(|(_, e)| e["key"] == rule_key).map(|(p, e)| (p.clone(), e["was"].clone())).collect();
@@ -233,6 +234,8 @@ pub fn forget_edit(channel_slug: &str, rule_key: &str) -> Result<bool, String> {
         }
     }
     save_channel_profile(channel_slug, &prof)?;
+    forget_rule(channel_slug, rule_key)?;
+    let _ = consolidate_channel_rules(channel_slug);
     Ok(true)
 }
 
@@ -395,26 +398,54 @@ fn patch_for_signals(plan: &Value, signals: &[RuleSignal]) -> (Map<String, Value
     (patch, notes)
 }
 
+/// How far the one cut of a finished clip reaches past the suggested window: seconds more before
+/// and after. `None` when that can't be said, because there are several cuts or they're elsewhere.
+fn trim_of(plan: &Value, s: f64, e: f64) -> Option<(f64, f64)> {
+    let [cut] = plan["cuts"].as_array()?.as_slice() else { return None };
+    let (a, b) = (cut["start"].as_f64()?, cut["end"].as_f64()?);
+    crate::taste::same_moment((s, e), (a, b)).then(|| (r2(s - a), r2(b - e)))
+}
+
 /// Pass feedback on a finished clip back to the taste brain, when the clip came from a stream.
-fn teach_taste(clip: &ClipRecord, good: bool, note: &str) {
+fn teach_taste(clip: &ClipRecord, approved: bool, note: &str) {
     let src = &clip.plan["source_vod"];
     let (Some(vod_id), Some(s), Some(e)) = (src["vod_id"].as_str(), src["start"].as_f64(), src["end"].as_f64()) else {
         return;
     };
     let about = about_the_moment(note);
-    let reasons = crate::taste::reasons_from_note(&about);
-    let only_edit = about.trim().is_empty() && !note.trim().is_empty();
-    // "Music too loud" is about the edit; it must not count against the moment.
-    if good || !reasons.is_empty() || (clip.status == "trashed" && !only_edit && classify_critique(note).is_empty()) {
-        // Judging again replaces what was stored, and a trim made by hand has to outlive that.
-        let by_hand = db::list_judgements(&clip.channel_slug).into_iter().find(|j| j.vod_id == vod_id && (j.start - s).abs() < 0.051 && (j.end - e).abs() < 0.051).and_then(|j| j.fix);
-        if let Ok(mut j) = crate::wall::judge(vod_id, s, e, good, &reasons, &about)
-            && j.fix.is_none()
-        {
-            j.fix = crate::taste::keep_fix(by_hand, &j.reasons);
-            if j.fix.is_some() {
-                let _ = db::save_judgement(&j);
-            }
+    let mut reasons = crate::taste::reasons_from_note(&about);
+    let known = db::list_judgements(&clip.channel_slug).into_iter().find(|j| j.vod_id == vod_id && (j.start - s).abs() < 0.051 && (j.end - e).abs() < 0.051);
+    let trashed = clip.status == "trashed";
+    let good = if approved {
+        true
+    } else if reasons.is_empty() {
+        // "Music too loud" is about the edit, and throwing away without a word can be tidying up.
+        if !trashed || about.trim().is_empty() || !classify_critique(note).is_empty() {
+            return;
+        }
+        false
+    } else if reasons.iter().all(|r| crate::taste::is_trim_reason(r)) {
+        // Asking for another cut of it means they want the moment.
+        known.as_ref().map_or(!trashed, |k| k.good)
+    } else {
+        false
+    };
+    // The cut they said yes to shows exactly how they wanted it. When that can't be read off it,
+    // what they asked for on the way there still counts.
+    let shown = if approved { trim_of(&clip.plan, s, e) } else { None };
+    if approved && shown.is_none() {
+        reasons.extend(known.iter().flat_map(|k| k.reasons.iter().filter(|r| crate::taste::is_trim_reason(r)).cloned()));
+    }
+    // Judging again replaces what was stored, and a trim made by hand has to outlive that.
+    let by_hand = known.and_then(|j| j.fix);
+    if let Ok(mut j) = crate::wall::judge(vod_id, s, e, good, &reasons, &about) {
+        let fix = match shown {
+            Some((lead, tail)) => (lead.abs() >= 1.0 || tail.abs() >= 1.0).then_some((lead, tail)),
+            None => j.fix.or_else(|| crate::taste::keep_fix(by_hand, &j.reasons)),
+        };
+        if fix != j.fix {
+            j.fix = fix;
+            let _ = db::save_judgement(&j);
         }
     }
 }
@@ -466,6 +497,24 @@ pub fn signals_from_plan_diff(old: &Value, new: &Value) -> Vec<RuleSignal> {
     out
 }
 
+/// Whether every part of a critique is something CutLoop knows by itself, so nothing is left for the
+/// AI to read into it.
+fn all_understood(critique: &str) -> bool {
+    let mut parts = CLAUSE_RE.split(critique).map(str::trim).filter(|c| !c.is_empty()).peekable();
+    parts.peek().is_some() && parts.all(|c| !classify_critique(c).is_empty() || !crate::taste::reasons_from_note(c).is_empty())
+}
+
+/// A patch without the entries that change nothing, or change a setting nobody named.
+fn named_part(plan: &Value, patch: &Value, named: &[RuleSignal]) -> Value {
+    let mut p = patch.as_object().cloned().unwrap_or_default();
+    p.retain(|k, v| {
+        let new = deep_merge_patch(plan, &json!({ k.as_str(): v }));
+        let changed = signals_from_plan_diff(plan, &new);
+        new != *plan && changed.iter().all(|s| s.key.starts_with("edit.") || named.iter().any(|n| n.key == s.key))
+    });
+    Value::Object(p)
+}
+
 /// Make sure a model patch actually moves in the direction the human asked for.
 pub fn enforce_direction(plan: &Value, patch: &Value, signals: &[RuleSignal]) -> (Value, Vec<String>) {
     let merged = deep_merge_patch(plan, patch);
@@ -494,7 +543,7 @@ async fn propose_patch(channel_slug: &str, plan: &Value, probes: &Value, critiqu
         (true, Some(t)) => (t, true),
         _ => (editor_endpoint(Some(&prof)), false),
     };
-    let sys = "You are CutLoop's Video Edit Patch Director. Return STRICT JSON: {\"patch\":{\"bgm.volume\":0.18},\"reasoning\":\"...\"}. Use dotted plan keys. Make decisive numeric adjustments matching the critique's direction exactly.";
+    let sys = "You are CutLoop's Video Edit Patch Director. Return STRICT JSON: {\"patch\":{\"dotted.plan.key\":new_value},\"reasoning\":\"...\"}. Use dotted plan keys. Change only what the critique asks for. Make decisive numeric adjustments matching the critique's direction exactly.";
     let user_msg = format!(
         "TASTE VAULT (active rules only):\n{vault_ctx}\n\nCURRENT PLAN:\n{}\n\nPROBES:\n{}\n\nCRITIQUE:\n{critique}",
         serde_json::to_string_pretty(plan).unwrap_or_default(),
@@ -505,8 +554,16 @@ async fn propose_patch(channel_slug: &str, plan: &Value, probes: &Value, critiqu
     let signals = classify_critique(critique);
     let trims = trim_signals(critique);
     match chat_json(msgs, &ep, 0.25, Some(tags)).await {
-        Ok((parsed, _)) => {
-            let patch = if parsed["patch"].is_object() { parsed["patch"].clone() } else { json!({}) };
+        Ok((mut parsed, _)) => {
+            let mut patch = if parsed["patch"].is_object() { parsed["patch"].clone() } else { json!({}) };
+            if all_understood(critique) {
+                // A small model likes to throw in the music or the caption size as well.
+                let asked = named_part(plan, &patch, &signals);
+                if asked != patch {
+                    parsed["reasoning"] = json!("Changed what was asked for");
+                    patch = asked;
+                }
+            }
             let (mut patch, mut fixes) = enforce_direction(plan, &patch, &signals);
             if !trims.is_empty() {
                 // Small local models invent timestamps; trims are always computed, never guessed.
@@ -551,6 +608,25 @@ pub fn export_path(channel_slug: &str, clip_id: &str, version: i64) -> PathBuf {
 pub fn eyes_dir(export: &Path) -> PathBuf {
     let stem = export.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "clip".into());
     export.with_file_name(format!("{stem}_eyes"))
+}
+
+/// Whether someone threw a clip away (or deleted it) while a change to it was waiting or running.
+fn thrown_away(clip_id: &str) -> bool {
+    db::get_clip(clip_id).is_none_or(|c| c.status == "trashed")
+}
+
+/// The end of a change that made no new version. Without a `clip`, nothing is saved over the old one.
+fn left_alone(why: &str) -> Value {
+    json!({"ok": true, "engine": "", "version_note": "", "summary": why})
+}
+
+const GONE: &str = "This clip was thrown away, so it wasn't changed";
+
+/// Remove a render that nobody will see.
+fn discard(out: &Path) {
+    let _ = fs::remove_file(out);
+    let _ = fs::remove_file(out.with_extension("ass"));
+    let _ = fs::remove_dir_all(eyes_dir(out));
 }
 
 struct Inspected {
@@ -731,15 +807,18 @@ pub fn apply_verdict(clip_id: &str, verdict: &str, critique: &str) -> Result<Val
         "TRASH" => {
             updated.status = "trashed".into();
             updated.reject_count += 1;
-            let _ = write_note(
-                &cslug,
-                "mistakes",
-                &format!("trashed-{clip_id}"),
-                &format!("Trashed Clip — {clip_id}"),
-                &format!("- **Why trashed:** {}\n- Linked to [[RULES_COMPILED]] so future scouts avoid similar clips.", if critique.is_empty() { "No reason given" } else { critique }),
-                &["trashed".into(), "mistake".into(), cslug.clone()],
-            );
-            let _ = consolidate_channel_rules(&cslug);
+            // Without a reason there's nothing to learn from.
+            if !critique.trim().is_empty() {
+                let _ = write_note(
+                    &cslug,
+                    "mistakes",
+                    &format!("trashed-{clip_id}"),
+                    &format!("Trashed Clip — {clip_id}"),
+                    &format!("- **Why trashed:** {critique}\n- Linked to [[RULES_COMPILED]] so future scouts avoid similar clips."),
+                    &["trashed".into(), "mistake".into(), cslug.clone()],
+                );
+                let _ = consolidate_channel_rules(&cslug);
+            }
         }
         other => return Err(format!("Verdict {other} must go through the critique job")),
     }
@@ -756,7 +835,7 @@ pub fn apply_verdict(clip_id: &str, verdict: &str, critique: &str) -> Result<Val
         distilled_by: "",
     });
     crate::events::publish("clip", json!({"clip_id": clip_id, "channel_slug": cslug, "action": verdict.to_lowercase()}));
-    Ok(json!({"ok": true, "clip": saved, "learned": true}))
+    Ok(json!({"ok": true, "clip": saved, "learned": verdict == "APPROVE" || !critique.trim().is_empty()}))
 }
 
 pub async fn job_critique(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
@@ -765,6 +844,9 @@ pub async fn job_critique(ctx: &JobCtx, payload: &Value) -> Result<Value, String
     let verdict = payload["verdict"].as_str().unwrap_or("RE_EDIT").to_string();
     let force_teacher = payload["force_teacher"].as_bool().unwrap_or(false);
     let clip = db::get_clip(clip_id).ok_or_else(|| format!("Clip {clip_id} not found"))?;
+    if clip.status == "trashed" {
+        return Ok(left_alone(GONE));
+    }
     let cslug = clip.channel_slug.clone();
     let prof = load_channel_profile(&cslug);
     log_critic_label(&cslug, clip_id, &clip.probes, &verdict, &critique);
@@ -792,7 +874,7 @@ pub async fn job_critique(ctx: &JobCtx, payload: &Value) -> Result<Value, String
     // Free local auto-retry loop driven by VL Eyes defects
     let max_auto = prof["learning"]["auto_retry_limit"].as_u64().unwrap_or(2).min(5) as usize;
     for attempt in 0..max_auto {
-        if ins.vl["verdict"] == "APPROVE" {
+        if ins.vl["verdict"] == "APPROVE" || thrown_away(clip_id) {
             break;
         }
         let defects = ins.vl["defects"].as_array().cloned().unwrap_or_default();
@@ -809,17 +891,19 @@ pub async fn job_critique(ctx: &JobCtx, payload: &Value) -> Result<Value, String
         ins = render_probe_inspect(ctx, &new_plan, &out, &prof, &rules, &critique, true).await?;
         reasoning.push_str(&format!(" | Auto-retry {}: {ar}", attempt + 1));
     }
+    if thrown_away(clip_id) {
+        discard(&out);
+        return Ok(left_alone(GONE));
+    }
     settle_voice(&mut new_plan, &ins.report.segments);
 
     log_dpo_pair(&cslug, &prompt_used, &new_plan, &clip.plan, &critique, &engine_lbl);
 
-    // Structured Taste Vault rule with contradiction resolution
-    let mut signals = classify_critique(&critique);
-    for s in signals_from_plan_diff(&clip.plan, &new_plan) {
-        if !signals.iter().any(|x| x.key == s.key) && !s.key.starts_with("edit.") {
-            signals.push(s);
-        }
-    }
+    // Structured Taste Vault rule with contradiction resolution. Only what the person's own words
+    // named goes on to other clips; the AI's extras and the retries stay with this one.
+    let signals = classify_critique(&critique);
+    let named = named_part(&clip.plan, &patch, &signals);
+    let fix = if named == patch { format!("- **Winning Fix ({engine_lbl}):** {reasoning}\n") } else { String::new() };
     let carried = carry_to_profile(&cslug, &clip.plan, &asked_plan, &signals);
     teach_taste(&clip, false, &critique);
     let actor = if engine_lbl.starts_with("teacher") { "teacher" } else { "human" };
@@ -831,8 +915,8 @@ pub async fn job_critique(ctx: &JobCtx, payload: &Value) -> Result<Value, String
             note_slug: &format!("fix-{clip_id}-{ts_slug}"),
             title: &format!("Learned Fix — {clip_id}"),
             body: &format!(
-                "- **Critique:** {critique}\n- **Winning Fix ({engine_lbl}):** {reasoning}\n- **Patch:** `{}`\n- Linked to [[RULES_COMPILED]] and [[core_rules]].",
-                serde_json::to_string(&patch).unwrap_or_default()
+                "- **Critique:** {critique}\n{fix}- **Patch:** `{}`\n- Linked to [[RULES_COMPILED]] and [[core_rules]].",
+                serde_json::to_string(&named).unwrap_or_default()
             ),
             tags: &["mistake".into(), "learned-fix".into(), cslug.clone()],
             signals: &signals,
@@ -951,8 +1035,13 @@ pub fn sanitize_manual_plan(old: &Value, submitted: &Value, channel: &str) -> Va
 
 pub async fn job_manual_edit(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
     let clip_id = payload["clip_id"].as_str().ok_or("clip_id missing")?;
-    let note_txt = payload["note"].as_str().unwrap_or("Manual edit").trim().to_string();
+    // The same clip made again, for when something outside the plan went wrong the first time.
+    let redo = payload["redo"].as_bool().unwrap_or(false);
+    let note_txt = payload["note"].as_str().unwrap_or(if redo { "Made again" } else { "Manual edit" }).trim().to_string();
     let clip = db::get_clip(clip_id).ok_or_else(|| format!("Clip {clip_id} not found"))?;
+    if clip.status == "trashed" {
+        return Ok(left_alone(GONE));
+    }
     let cslug = clip.channel_slug.clone();
     let prof = load_channel_profile(&cslug);
     // A voice line, opening words or a look belong to this one clip; there's no editing taste to learn.
@@ -971,20 +1060,27 @@ pub async fn job_manual_edit(ctx: &JobCtx, payload: &Value) -> Result<Value, Str
             }
         }
         p
+    } else if redo {
+        clip.plan.clone()
     } else {
         sanitize_manual_plan(&clip.plan, &payload["plan"], &cslug)
     };
-    if new_plan == clip.plan {
-        return Err("No changes in the manual edit".into());
+    if new_plan == clip.plan && !redo {
+        return Ok(left_alone("Nothing needed changing"));
     }
+    let light = extra.is_some() || redo;
     hold_voice(&mut new_plan, &clip.vl_report);
     let new_ver = clip.version + 1;
     let out = export_path(&cslug, clip_id, new_ver);
     let rules = get_compiled_context(&cslug, &note_txt);
     // New words or a new look don't need a second opinion from the vision model, which is slow and fills the graphics card.
-    let mut ins = render_probe_inspect(ctx, &new_plan, &out, &prof, &rules, &note_txt, extra.is_none()).await?;
+    let mut ins = render_probe_inspect(ctx, &new_plan, &out, &prof, &rules, &note_txt, !light).await?;
+    if thrown_away(clip_id) {
+        discard(&out);
+        return Ok(left_alone(GONE));
+    }
     settle_voice(&mut new_plan, &ins.report.segments);
-    if extra.is_some() {
+    if light {
         let render = ins.vl["render"].take();
         ins.vl = clip.vl_report.clone();
         ins.vl["render"] = render;
@@ -996,7 +1092,7 @@ pub async fn job_manual_edit(ctx: &JobCtx, payload: &Value) -> Result<Value, Str
         serde_json::to_string_pretty(&clip.plan).unwrap_or_default()
     );
     let mut rule = None;
-    if extra.is_none() {
+    if !light {
     log_dpo_pair(&cslug, &prompt, &new_plan, &clip.plan, &note_txt, "human-gold");
     log_critic_label(&cslug, clip_id, &clip.probes, "MANUAL_EDIT", &note_txt);
     let signals = signals_from_plan_diff(&clip.plan, &new_plan);
@@ -1207,6 +1303,17 @@ mod tests {
         let (kept, none) = enforce_direction(&plan, &right, &[RuleSignal::new("bgm.volume", "increase")]);
         assert_eq!(kept["bgm.volume"], 0.5);
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn extras_nobody_named_are_spotted() {
+        let plan = json!({"bgm": {"volume": 0.3}, "captions": {"font_size": 90, "color": "white"}});
+        let ai = json!({"bgm.volume": 0.1, "captions.font_size": 120, "captions.color": "white", "cuts": [{"start": 1.0, "end": 2.0}]});
+        assert_eq!(named_part(&plan, &ai, &[RuleSignal::new("captions.size", "increase")]), json!({"captions.font_size": 120, "cuts": [{"start": 1.0, "end": 2.0}]}));
+        assert!(all_understood("the music is too loud and you cut off the ending"));
+        for more in ["", "make it pop", "the captions are too small and make them yellow"] {
+            assert!(!all_understood(more), "{more:?} still needs the AI");
+        }
     }
 
     #[test]

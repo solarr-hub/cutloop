@@ -10,6 +10,58 @@ use cutloop::jobs::JobCtx;
 use cutloop::router::Endpoint;
 use cutloop::{db, harvester, judge, learning, taste, vault};
 use serde_json::{Value, json};
+use std::sync::LazyLock;
+
+/// Stands in for Ollama for the whole file: whatever was asked, it also turns the music down and the
+/// captions up, like a small model that throws in changes of its own.
+static AI: LazyLock<u16> = LazyLock::new(|| {
+    use axum::{Json, Router, routing::post};
+    let on = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = on.local_addr().unwrap().port();
+    on.set_nonblocking(true).unwrap();
+    let chat = post(|Json(b): Json<Value>| async move {
+        let said = b.to_string();
+        if !said.contains("Patch Director") {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if said.contains("GONE-1") {
+            learning::apply_verdict("GONE-1", "TRASH", "").unwrap();
+        }
+        let patch = json!({"patch": {"bgm.volume": 0.11, "captions.font_size": 140}, "reasoning": "Turned the bgm.volume down"});
+        Ok(Json(json!({"message": {"content": patch.to_string()}})))
+    });
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async { axum::serve(tokio::net::TcpListener::from_std(on).unwrap(), Router::new().route("/api/chat", chat)).await.unwrap() })
+    });
+    port
+});
+
+fn home() -> std::path::PathBuf {
+    setup("wall", &format!("EDITOR_PROVIDER=ollama\nEDITOR_BASE_URL=http://127.0.0.1:{}", *AI))
+}
+
+/// A finished clip of a short generated stream, made the way "Make clip" does it.
+async fn small_clip(ch: &str, id: &str) -> db::ClipRecord {
+    let src = home().join(format!("{id}.mp4"));
+    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=320x180:r=15:d=24", "-f", "lavfi", "-i", "sine=f=300:d=24", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", src.to_str().unwrap()]);
+    vault::ensure_channel_vault(ch, ch, "General", "vod_clip", &[], "full_action");
+    let mut prof = vault::load_channel_profile(ch);
+    prof["learning"]["auto_retry_limit"] = json!(0);
+    vault::save_channel_profile(ch, &prof).unwrap();
+    let mut vod = harvester::create_vod(ch, "", src.to_str().unwrap(), "Stream").unwrap();
+    vod.candidates = json!([{"start": 5.0, "end": 12.0, "duration": 7.0, "features": {"loud": 0.5}, "snippet": "", "trim": [0.0, 0.0]}]);
+    vod.status = "ready".into();
+    vod.duration_sec = 24.0;
+    db::upsert_vod(&vod).unwrap();
+    let r = send(&app(), json_req("POST", "/api/wall/make", &json!({"vod_id": vod.id, "start": 5.0, "end": 12.0, "from": [5.0, 12.0], "layout": "full_action"}))).await;
+    let made = body_json(r).await;
+    let mut p = db::get_job(made["job_id"].as_str().unwrap()).unwrap().payload;
+    p["clip_id"] = json!(id);
+    learning::job_import_render(&JobCtx::detached(), &p).await.unwrap();
+    db::finish_job(made["job_id"].as_str().unwrap(), "done", "", "", &json!({}), "");
+    db::get_clip(id).unwrap()
+}
 
 /// 4 minutes of quiet noise with loud bursts at 40, 100, 160 and 210 s.
 fn stream(dir: &std::path::Path) -> std::path::PathBuf {
@@ -35,7 +87,7 @@ async fn the_whole_loop() {
         eprintln!("ffmpeg missing; skipped");
         return;
     }
-    let home = setup("wall", "");
+    let home = home();
     let app = app();
     let ch = "wally";
     vault::ensure_channel_vault(ch, ch, "General", "vod_clip", &[], "full_action");
@@ -118,7 +170,7 @@ async fn the_whole_loop() {
 
 #[tokio::test]
 async fn music_complaints_reach_the_next_clip() {
-    setup("wall", "");
+    home();
     let ch = "carry";
     vault::ensure_channel_vault(ch, ch, "General", "vod_clip", &[], "full_action");
     let plan = |ch: &str| cutloop::renderer::default_plan("vod_clip", &vault::load_channel_profile(ch), "x.mp4", "t", "full_action");
@@ -139,7 +191,7 @@ async fn music_complaints_reach_the_next_clip() {
 
 #[tokio::test]
 async fn verdicts_on_a_clip_keep_what_its_trim_taught() {
-    setup("wall", "");
+    home();
     let ch = "perfect";
     vault::ensure_channel_vault(ch, ch, "General", "vod_clip", &[], "full_action");
     let mut vod = harvester::create_vod(ch, "", "x.mp4", "Stream").unwrap();
@@ -166,7 +218,7 @@ async fn verdicts_on_a_clip_keep_what_its_trim_taught() {
 
 #[tokio::test]
 async fn a_watchlist_scan_cut_short_can_be_tried_again() {
-    setup("wall", "");
+    home();
     let ch = "cutshort";
     db::insert_job(&db::JobRecord { id: "CUT-SHORT".into(), kind: "vod_autopilot".into(), channel_slug: ch.into(), status: "running".into(), payload: json!({"channel_slug": ch, "url": "https://x/1"}), ..Default::default() }).unwrap();
     let mut vod = harvester::create_vod(ch, "https://x/1", "", "").unwrap();
@@ -184,7 +236,7 @@ async fn a_watchlist_scan_cut_short_can_be_tried_again() {
 
 #[tokio::test]
 async fn watchlist_keeps_settings_and_never_duplicates() {
-    setup("wall", "");
+    home();
     let app = app();
     let url = "https://www.twitch.tv/somebody";
     // Paused straight away so the test never reaches the network.
@@ -202,7 +254,7 @@ async fn watchlist_keeps_settings_and_never_duplicates() {
 
 #[tokio::test]
 async fn clips_to_go_by_and_a_twitch_name() {
-    let _home = setup("goby", "");
+    let _home = home();
     let app = app();
     let ch = "goby";
     vault::ensure_channel_vault(ch, ch, "General", "vod_clip", &[], "full_action");
@@ -256,4 +308,154 @@ async fn the_ai_marks_what_was_said() {
     let m = judge::marks(&ep, &words, &wins, &["he fell off the chair".into()], |_| ()).await.unwrap();
     assert_eq!(m.len(), 3, "a moment with no talking gets no mark");
     assert!((m[1].mark - 7.5).abs() < 0.01 && (m[0].mark - 1.5).abs() < 0.01, "{m:?}");
+}
+
+#[tokio::test]
+async fn fix_it_then_perfect_keeps_the_good_and_the_lesson() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ch = "fixed";
+    small_clip(ch, "FIXED-1").await;
+    let app = app();
+    let state = async || {
+        let w = wall(&app, ch).await;
+        (w["taste"]["good"].as_u64().unwrap(), w["taste"]["bad"].as_u64().unwrap(), w["moments"][0]["state"].as_str().unwrap().to_string())
+    };
+    assert_eq!(state().await, (1, 0, "good".into()));
+    learning::job_critique(&JobCtx::detached(), &json!({"clip_id": "FIXED-1", "critique": "you cut off the ending"})).await.unwrap();
+    assert_eq!(state().await, (1, 0, "good".into()), "asking for more of it isn't a Bad");
+    assert!(taste::load(ch).tail_sec > 1.0);
+    learning::apply_verdict("FIXED-1", "APPROVE", "").unwrap();
+    assert_eq!(state().await, (1, 0, "good".into()));
+    assert!(taste::load(ch).tail_sec > 1.0, "Perfect keeps what the fix taught");
+    assert_eq!(db::list_judgements(ch)[0].fix, Some((0.0, 5.0)), "read off the clip they said yes to");
+
+    // Tidying up says nothing; a reason does.
+    let notes = || vault::list_notes(Some(ch)).iter().filter(|n| n.id.starts_with("trashed-")).count();
+    learning::apply_verdict("FIXED-1", "TRASH", "").unwrap();
+    assert_eq!((state().await, notes()), ((1, 0, "good".into()), 0));
+    learning::apply_verdict("FIXED-1", "TRASH", "it's boring").unwrap();
+    assert_eq!((state().await, notes()), ((0, 1, "bad".into()), 1));
+}
+
+#[tokio::test]
+async fn a_moment_that_is_not_funny_is_still_bad_after_a_fix() {
+    if !ffmpeg_available() {
+        return;
+    }
+    small_clip("unfunny", "UNFUNNY-1").await;
+    learning::job_critique(&JobCtx::detached(), &json!({"clip_id": "UNFUNNY-1", "critique": "too long and it isn't funny"})).await.unwrap();
+    let m = taste::load("unfunny");
+    assert_eq!((m.good, m.bad, m.length_votes), (0, 1, 1));
+}
+
+#[tokio::test]
+async fn a_fix_carries_only_what_was_named_and_forget_removes_it() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ch = "named";
+    small_clip(ch, "NAMED-1").await;
+    let start = vault::load_channel_profile(ch);
+    let fix = async |say: &str| {
+        let r = learning::job_critique(&JobCtx::detached(), &json!({"clip_id": "NAMED-1", "critique": say})).await.unwrap();
+        assert!(r["engine"].as_str().unwrap().starts_with("student:"), "the stand-in answered: {r}");
+        r["carried_over"].clone()
+    };
+    let told = |q: &str| vault::get_compiled_context(ch, q);
+    let clip = db::get_clip("NAMED-1").unwrap();
+    let volume = || db::get_clip("NAMED-1").unwrap().plan["bgm"]["volume"].clone();
+    // What was understood is done without the AI's extras. What wasn't is up to it, for this clip only.
+    for (say, after) in [("you cut off the ending", clip.plan["bgm"]["volume"].clone()), ("make it pop", json!(0.11))] {
+        assert_eq!(fix(say).await, json!([]), "{say}");
+        assert_eq!(volume(), after, "{say}");
+        assert!(learning::learned_edits(ch).is_empty());
+        assert_eq!(vault::load_channel_profile(ch), start);
+        assert!(!told(say).contains("bgm.volume"), "{}", told(say));
+    }
+
+    assert_eq!(fix("the music is too loud and the captions are too small").await, json!(["bgm.volume", "captions.size"]));
+    assert!(told("music").contains("bgm.volume") && told("music").contains("too loud"));
+    assert!(learning::forget_edit(ch, "bgm.volume").unwrap());
+    assert_eq!(learning::learned_edits(ch).iter().map(|e| e["key"].clone()).collect::<Vec<_>>(), ["captions.size"]);
+    let left = told("the music is too loud and the captions are too small");
+    assert!(!left.contains("bgm.volume") && !left.contains("too loud") && left.contains("captions.size"), "{left}");
+    assert!(learning::forget_edit(ch, "captions.size").unwrap());
+    let left = told("the music is too loud and the captions are too small");
+    assert!(!left.contains("captions.size") && !left.contains("too small"), "{left}");
+    assert!(vault::rule_views(ch).iter().all(|r| r.status == "forgotten"));
+}
+
+#[tokio::test]
+async fn forgetting_one_part_never_brings_back_an_older_opinion() {
+    home();
+    let ch = "older";
+    vault::ensure_channel_vault(ch, ch, "General", "vod_clip", &[], "full_action");
+    let learn = |id: &str, sig: &[(&str, &str)]| {
+        let signals: Vec<_> = sig.iter().map(|(k, d)| vault::RuleSignal::new(k, d)).collect();
+        vault::record_learned_rule(ch, &vault::NewRule { subfolder: "mistakes", note_slug: id, title: id, body: "- said", tags: &[], signals: &signals, actor: "human" }).unwrap();
+    };
+    learn("both", &[("bgm.volume", "decrease"), ("captions.size", "increase")]);
+    learn("newer", &[("captions.size", "decrease")]);
+    vault::forget_rule(ch, "bgm.volume").unwrap();
+    let active: Vec<_> = vault::rule_views(ch).into_iter().filter(|r| r.status == "active").map(|r| (r.key, r.direction)).collect();
+    assert_eq!(active, [("captions.size".to_string(), "decrease".to_string())]);
+}
+
+#[tokio::test]
+async fn a_change_leaves_a_thrown_away_clip_alone() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ctx = JobCtx::detached();
+    // Thrown away while the AI is thinking about the fix.
+    let old = small_clip("gone", "GONE-1").await;
+    let p = json!({"clip_id": "GONE-1", "critique": "GONE-1 is too loud, the music I mean"});
+    let r = learning::job_critique(&ctx, &p).await.unwrap();
+    let now = db::get_clip("GONE-1").unwrap();
+    assert_eq!((now.status.as_str(), now.version, r["ok"].as_bool()), ("trashed", 1, Some(true)));
+    assert!(r["clip"].is_null() && r["summary"].as_str().unwrap().contains("thrown away"));
+    assert!(!learning::export_path("gone", "GONE-1", 2).exists(), "the render nobody will see is gone too");
+    assert!(learning::learned_edits("gone").is_empty());
+    // Still waiting when it was thrown away: it never gets as far as looking for the video.
+    std::fs::remove_file(&old.source_path).unwrap();
+    for r in [learning::job_critique(&ctx, &p).await, learning::job_manual_edit(&ctx, &json!({"clip_id": "GONE-1", "redo": true})).await] {
+        assert!(r.unwrap()["clip"].is_null());
+        assert_eq!(db::get_clip("GONE-1").unwrap().export_path, old.export_path);
+    }
+
+    // Thrown away while a new look renders.
+    small_clip("gone", "GONE-2").await;
+    let out = learning::export_path("gone", "GONE-2", 2);
+    let edit = json!({"clip_id": "GONE-2", "opener": {"text": "Watch this"}});
+    let (r, _) = tokio::join!(learning::job_manual_edit(&ctx, &edit), async {
+        while !out.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        learning::apply_verdict("GONE-2", "TRASH", "").unwrap();
+    });
+    assert!(r.unwrap()["clip"].is_null());
+    let now = db::get_clip("GONE-2").unwrap();
+    assert_eq!((now.status.as_str(), now.version, out.exists()), ("trashed", 1, false));
+}
+
+#[tokio::test]
+async fn asking_for_what_it_already_has_is_fine_and_redo_makes_it_again() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ctx = JobCtx::detached();
+    let clip = small_clip("same", "SAME-1").await;
+    for p in [json!({"clip_id": "SAME-1", "composition": clip.plan["composition"]}), json!({"clip_id": "SAME-1", "plan": {}})] {
+        let r = learning::job_manual_edit(&ctx, &p).await.unwrap();
+        assert_eq!((r["summary"].as_str(), r["version_note"].as_str()), (Some("Nothing needed changing"), Some("")));
+        assert!(r.get("clip").is_none(), "or it would be saved over what's there");
+        assert_eq!(db::get_clip("SAME-1").unwrap().version, 1);
+    }
+    let r = learning::job_manual_edit(&ctx, &json!({"clip_id": "SAME-1", "redo": true})).await.unwrap();
+    let now = db::get_clip("SAME-1").unwrap();
+    assert_eq!((now.version, &now.plan), (2, &clip.plan));
+    assert!(std::path::Path::new(&now.export_path).is_file() && now.export_path != clip.export_path);
+    assert!(r["rule"].is_null() && vault::rule_views("same").is_empty(), "nothing to learn from making it again");
 }
