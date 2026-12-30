@@ -1,12 +1,12 @@
 /* CutLoop v1.0 Studio Extensions: Onboarding, Agent Teams, Auto-Post/Stats, 6D AI Rater, Cloud & Remote Phone QR */
 (() => {
   const $ = (id) => document.getElementById(id);
-  const { CLOUD, keyKind, keyHint, keyFailed, shareKey, presetPicked } = window.cutloopStudio;
+  const { showLock, CLOUD, keyKind, keyHint, keyFailed, shareKey, presetPicked } = window.cutloopStudio;
   const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
   function showToast(msg) {
     const t = $("toast");
-    if (!t) return;
+    if (!t || msg === "Unauthorized") return; // the lock screen says it
     t.textContent = msg;
     t.classList.remove("hidden");
     clearTimeout(window.__clToast);
@@ -18,11 +18,17 @@
     const method = (opts.method || "GET").toUpperCase();
     const body = !isForm && (method === "POST" || method === "PUT") && opts.body === undefined ? "{}" : opts.body;
     const headers = isForm ? {} : { "Content-Type": "application/json", ...(opts.headers || {}) };
-    const res = await fetch(path, { credentials: "same-origin", ...opts, body, headers });
+    const res = await fetch(path, { credentials: "same-origin", ...opts, body, headers }).catch(() => { throw new Error("CutLoop isn't answering. Check that it's still running."); });
+    if (res.status === 401) { showLock(); throw new Error("Unauthorized"); }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || data.detail || `HTTP ${res.status}`);
     return data;
   }
+
+  // A button that fails says why, even when its own code doesn't catch the error.
+  window.addEventListener("unhandledrejection", (e) => {
+    if (e.reason instanceof Error && e.reason.message) showToast(e.reason.message);
+  });
 
   // Register root-scoped PWA Service Worker for Mobile & Desktop installability
   if ("serviceWorker" in navigator) {
@@ -1208,13 +1214,28 @@
     showToast("Mobile Ready-to-Post Pack generated & caption copied!");
   });
 
+  /** Runs a tool that takes a while: one press at a time, and the "working" line always gives way to a result or a reason. */
+  async function slowTool(btn, working, run) {
+    btn.disabled = true;
+    $("powerToolOut").textContent = working;
+    try {
+      $("powerToolOut").textContent = JSON.stringify(await run(), null, 2);
+    } catch (e) {
+      $("powerToolOut").textContent = e.message;
+      showToast(e.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   $("btnDubClip")?.addEventListener("click", async () => {
     const cid = $("wfClipSelect")?.value;
     if (!cid) return showToast("Select a clip first");
-    $("powerToolOut").textContent = "Translating & auto-dubbing Short...";
-    const r = await api(`/api/clips/${encodeURIComponent(cid)}/dub`, { method: "POST", body: JSON.stringify({ lang: $("dubLang").value }) });
-    $("powerToolOut").textContent = JSON.stringify(r, null, 2);
-    showToast(`Auto-dubbed into ${r.language}!`);
+    await slowTool($("btnDubClip"), "Translating & auto-dubbing Short...", async () => {
+      const r = await api(`/api/clips/${encodeURIComponent(cid)}/dub`, { method: "POST", body: JSON.stringify({ lang: $("dubLang").value }) });
+      showToast(`Auto-dubbed into ${r.language}!`);
+      return r;
+    });
   });
 
   $("btnBeatDetect")?.addEventListener("click", async () => {
@@ -1234,14 +1255,15 @@
   });
 
   $("btnRunArena")?.addEventListener("click", async () => {
-    $("powerToolOut").textContent = "Benchmarking active local/cloud model (tok/s + JSON validity + CTR score)...";
-    const prov = await api("/api/providers");
-    const r = await api("/api/benchmark/run", {
-      method: "POST",
-      body: JSON.stringify({ models: [{ model: prov.editor_model, base_url: prov.editor_base_url, api_key: "" }] }),
+    await slowTool($("btnRunArena"), "Benchmarking active local/cloud model (tok/s + JSON validity + CTR score)...", async () => {
+      const prov = await api("/api/providers");
+      const r = await api("/api/benchmark/run", {
+        method: "POST",
+        body: JSON.stringify({ models: [{ model: prov.editor_model, base_url: prov.editor_base_url, api_key: "" }] }),
+      });
+      showToast("Model Arena benchmark complete!");
+      return r;
     });
-    $("powerToolOut").textContent = JSON.stringify(r, null, 2);
-    showToast("Model Arena benchmark complete!");
   });
 
   $("addCtaForm")?.addEventListener("submit", async (e) => {
@@ -1470,9 +1492,9 @@
     e.preventDefault();
     const body = $("boardMsgInput").value.trim();
     if (!body) return;
-    $("boardMsgInput").value = "";
     const ch = $("impChannel")?.value || "";
     const r = await api("/api/board/messages", { method: "POST", body: JSON.stringify({ channel_slug: ch, author_role: "human", body }) });
+    $("boardMsgInput").value = "";
     showToast((r.replies || []).length ? `Posted & ${(r.replies || []).length} agent(s) replied!` : "Posted to Agent Message Board");
     loadBoardTab();
   });
@@ -1514,6 +1536,7 @@
       showToast("AI Graph Diagnosis complete & pinned to Red-Pin Board!");
       loadBoardTab();
     } catch (e) {
+      $("advisorOut").innerHTML = `<div class="sub">${esc(e.message)}</div>`;
       showToast(e.message);
     }
   });

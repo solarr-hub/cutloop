@@ -29,6 +29,7 @@
   const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
   let toastT = null;
   function toast(msg, ms = 3800) {
+    if (msg === "Unauthorized") return; // the lock screen says it
     $("toast").textContent = msg;
     $("toast").classList.remove("hidden");
     clearTimeout(toastT);
@@ -37,7 +38,7 @@
 
   async function api(path, opts = {}) {
     const headers = opts.body instanceof FormData ? {} : { "Content-Type": "application/json", ...(opts.headers || {}) };
-    const res = await fetch(path, { credentials: "same-origin", ...opts, headers });
+    const res = await fetch(path, { credentials: "same-origin", ...opts, headers }).catch(() => { throw new Error("CutLoop isn't answering. Check that it's still running."); });
     if (res.status === 401) { showLock(); throw new Error("Unauthorized"); }
     let data = {};
     const ct = res.headers.get("content-type") || "";
@@ -76,7 +77,7 @@
   }
 
   // ---------------------------------------------------------------- auth
-  function showLock() { $("appShell").classList.add("hidden"); $("lockScreen").classList.remove("hidden"); }
+  function showLock() { $("onboardingModal").classList.add("hidden"); $("appShell").classList.add("hidden"); $("lockScreen").classList.remove("hidden"); }
   function showApp(pwEnabled) {
     $("lockScreen").classList.add("hidden");
     $("appShell").classList.remove("hidden");
@@ -1572,7 +1573,7 @@
     try { await api("/api/auth/set-password", { method: "POST", body: JSON.stringify({ password: $("newStudioPass").value }) }); $("newStudioPass").value = ""; toast("✓ Studio Password saved — you remain signed in."); $("logoutBtn")?.classList.remove("hidden"); } catch (err) { toast(err.message); }
   });
 
-  window.cutloopStudio = { CLOUD, keyKind, keyHint, keyFailed, shareKey, presetPicked };
+  window.cutloopStudio = { showLock, CLOUD, keyKind, keyHint, keyFailed, shareKey, presetPicked };
 
   // ---------------------------------------------------------------- boot
   async function refreshAll() {
