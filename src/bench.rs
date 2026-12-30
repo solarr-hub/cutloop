@@ -1,15 +1,22 @@
 //! `cutloop bench <links.txt>`: how good are the picks, measured on real streams?
 //!
-//! The answer key is YouTube's "most replayed" curve: the parts real viewers went back to. It is
-//! hidden from the picker during the test. Every score is printed next to two yardsticks — random
-//! picks of the same lengths, and the loudness-only ranking — because a hit rate means nothing alone.
+//! There are two answer keys, both hidden from the picker during the test:
+//! - on Twitch, the moments viewers clipped. They have an exact start and end, so this one also shows
+//!   whether a cut opens too late or stops too soon;
+//! - on YouTube, the "most replayed" curve: the parts real viewers went back to.
 //!
-//! Only audio, chat and metadata are fetched (no video), and results are saved after every stream,
-//! so an interrupted run carries on where it stopped.
+//! Every score is printed next to two yardsticks — random picks of the same lengths, and the
+//! loudness-only ranking — because a hit rate means nothing alone. It also gets a range, because a
+//! handful of streams can't settle a small difference.
+//!
+//! Only audio, chat and metadata are fetched (no video). Each prepared stream is saved in the folder,
+//! so an interrupted run carries on where it stopped, and the same streams can be scored again long
+//! after the site has deleted them.
 
+use crate::crowd::Moment;
 use crate::harvester::{self, Candidate, Signals, WindowOpts};
 use crate::jobs::JobCtx;
-use crate::taste::{self, Judgement, Neighbour, TasteModel};
+use crate::taste::{self, Judgement, TasteModel};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -25,8 +32,13 @@ pub struct Sample {
     pub signals: Signals,
     pub words: Vec<crate::captions::Word>,
     pub chat_messages: usize,
-    /// Most-replayed curve per second (the hidden answer key).
+    /// Most-replayed curve per second (a hidden answer key). Empty when there isn't one.
     pub truth: Vec<f64>,
+    /// Moments viewers clipped (the other hidden answer key). Never put in `signals.crowd`: the
+    /// picker reads that. Only the most watched clips are looked up, so a pick that hits nothing here
+    /// may still have been clipped.
+    #[serde(default)]
+    pub clips: Vec<Moment>,
 }
 
 /// The parts viewers replayed most: up to `k` separate peaks standing clear of the curve's normal
@@ -63,23 +75,48 @@ pub fn truth_peaks(curve: &[f64], k: usize) -> Vec<f64> {
     peaks
 }
 
-/// A pick hits when it comes within `slack` seconds of a replayed peak.
-fn hits(start: f64, end: f64, peaks: &[f64], slack: f64) -> bool {
-    peaks.iter().any(|p| *p >= start - slack && *p <= end + slack)
+/// What viewers showed they liked in one stream.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Key {
+    /// Replayed peaks, and how close a pick has to come to one.
+    Peaks(Vec<f64>, f64),
+    /// Clipped moments, start to end.
+    Clips(Vec<(f64, f64)>),
 }
 
-/// The curve is published in 100 buckets, so a peak is only known to within half a bucket.
-fn slack_for(duration: f64) -> f64 {
-    (duration / 200.0).clamp(5.0, 90.0)
+impl Key {
+    /// The curve is published in 100 buckets, so a peak is only known to within half a bucket.
+    pub fn replays(s: &Sample) -> Key {
+        Key::Peaks(truth_peaks(&s.truth, PICKS), (s.signals.duration / 200.0).clamp(5.0, 90.0))
+    }
+    pub fn clips(s: &Sample) -> Key {
+        Key::Clips(s.clips.iter().map(|m| (m.start, m.end)).collect())
+    }
+    fn len(&self) -> usize {
+        match self {
+            Key::Peaks(p, _) => p.len(),
+            Key::Clips(c) => c.len(),
+        }
+    }
+    /// Does `start..end` show the `i`th thing viewers liked?
+    fn shows(&self, i: usize, start: f64, end: f64) -> bool {
+        match self {
+            Key::Peaks(p, slack) => p[i] >= start - slack && p[i] <= end + slack,
+            Key::Clips(c) => taste::same_moment((start, end), c[i]),
+        }
+    }
+    fn hit(&self, start: f64, end: f64) -> bool {
+        (0..self.len()).any(|i| self.shows(i, start, end))
+    }
 }
 
 /// Chance that a window of this length placed at random would have hit.
-fn random_rate(len: f64, duration: f64, peaks: &[f64], slack: f64) -> f64 {
+fn random_rate(len: f64, duration: f64, key: &Key) -> f64 {
     let span = (duration - len).max(1.0);
     let steps = 2000;
     (0..steps).filter(|i| {
         let s = span * (*i as f64 + 0.5) / steps as f64;
-        hits(s, s + len, peaks, slack)
+        key.hit(s, s + len)
     }).count() as f64 / steps as f64
 }
 
@@ -89,7 +126,8 @@ pub struct Score {
     pub hits: usize,
     /// Expected hits had the same picks been placed at random.
     pub random: f64,
-    pub peaks: usize,
+    /// Moments in the answer key, and how many of them a pick showed.
+    pub moments: usize,
     pub found: usize,
 }
 
@@ -98,125 +136,218 @@ impl Score {
         self.picks += o.picks;
         self.hits += o.hits;
         self.random += o.random;
-        self.peaks += o.peaks;
+        self.moments += o.moments;
         self.found += o.found;
+    }
+    pub fn sum(all: &[Score]) -> Score {
+        let mut t = Score::default();
+        all.iter().for_each(|s| t.add(*s));
+        t
     }
     pub fn precision(&self) -> f64 {
         self.hits as f64 / self.picks.max(1) as f64
     }
     pub fn recall(&self) -> f64 {
-        self.found as f64 / self.peaks.max(1) as f64
+        self.found as f64 / self.moments.max(1) as f64
     }
     pub fn chance(&self) -> f64 {
         self.random / self.picks.max(1) as f64
     }
 }
 
-pub fn score(picks: &[Candidate], peaks: &[f64], duration: f64) -> Score {
-    let slack = slack_for(duration);
+pub fn score(picks: &[Candidate], key: &Key, duration: f64) -> Score {
     Score {
         picks: picks.len(),
-        hits: picks.iter().filter(|c| hits(c.start, c.end, peaks, slack)).count(),
-        random: picks.iter().map(|c| random_rate(c.duration, duration, peaks, slack)).sum(),
-        peaks: peaks.len(),
-        found: peaks.iter().filter(|p| picks.iter().any(|c| hits(c.start, c.end, &[**p], slack))).count(),
+        hits: picks.iter().filter(|c| key.hit(c.start, c.end)).count(),
+        random: picks.iter().map(|c| random_rate(c.end - c.start, duration, key)).sum(),
+        moments: key.len(),
+        found: (0..key.len()).filter(|i| picks.iter().any(|c| key.shows(*i, c.start, c.end))).count(),
     }
 }
 
-/// Signals with some inputs switched off, to see what each one is worth.
-fn only(s: &Signals, chat: bool, words: bool) -> Signals {
-    let mut o = s.clone();
-    o.heatmap.iter_mut().for_each(|v| *v = 0.0);
-    if !chat {
-        o.chat.clear();
+/// Where the hit rate would land nine times out of ten had other streams like these been picked:
+/// whole streams are drawn again and again, because picks from one stream rise and fall together.
+/// `None` under five streams, where it would only look precise.
+pub fn range(streams: &[Score]) -> Option<(f64, f64)> {
+    const DRAWS: usize = 2000;
+    if streams.len() < 5 {
+        return None;
     }
-    if !words {
-        o.hooks.iter_mut().for_each(|v| *v = 0.0);
-    }
-    o
-}
-
-fn pick(s: &Sample, sig: &Signals, words: bool, m: &TasteModel) -> Vec<Candidate> {
-    harvester::build_candidates_with(sig, if words { &s.words } else { &[] }, OPTS, m, &[]).0
-}
-
-/// Judgements a viewer who loves the replayed parts would give on this stream's picks.
-fn judge_like_viewers(s: &Sample) -> (Vec<Judgement>, Vec<Neighbour>) {
-    let peaks = truth_peaks(&s.truth, PICKS);
-    let sig = only(&s.signals, true, true);
-    let wide = WindowOpts { top_k: PICKS * 2, ..OPTS };
-    let cands = harvester::build_candidates(&sig, &s.words, wide).0;
-    let slack = slack_for(sig.duration);
-    let js = cands
-        .iter()
-        .map(|c| Judgement { vod_id: s.id.clone(), start: c.start, end: c.end, good: hits(c.start, c.end, &peaks, slack), features: c.features.clone(), text: c.snippet.clone(), ..Default::default() })
+    let mut seed = 1u64;
+    let mut rates: Vec<f64> = (0..DRAWS)
+        .map(|_| {
+            let mut t = Score::default();
+            for _ in 0..streams.len() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                t.add(streams[(seed >> 33) as usize % streams.len()]);
+            }
+            t.precision()
+        })
         .collect();
-    (js, Vec::new())
+    rates.sort_by(f64::total_cmp);
+    Some((rates[DRAWS / 20], rates[DRAWS - 1 - DRAWS / 20]))
 }
 
-/// Learning test: rate half the streams, then score on the other half (and swap). The model never
-/// sees a stream it is scored on.
-pub fn learning_test(samples: &[&Sample]) -> (Score, Score) {
-    let (mut before, mut after) = (Score::default(), Score::default());
-    for fold in 0..2 {
-        let (mut js, mut ns) = (Vec::new(), Vec::new());
-        for s in samples.iter().enumerate().filter(|(i, _)| i % 2 == fold).map(|x| x.1) {
-            let (j, n) = judge_like_viewers(s);
-            js.extend(j);
-            ns.extend(n);
-        }
-        let model = taste::fit(&js, &ns);
-        for s in samples.iter().enumerate().filter(|(i, _)| i % 2 != fold).map(|x| x.1) {
-            let sig = only(&s.signals, true, true);
-            let peaks = truth_peaks(&s.truth, PICKS);
-            before.add(score(&pick(s, &sig, true, &TasteModel::default()), &peaks, sig.duration));
-            after.add(score(&pick(s, &sig, true, &model), &peaks, sig.duration));
-        }
+/// How the cut compares with the viewers' own, for one clipped moment a pick showed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cut {
+    /// Seconds the pick opens after the clip does (less than zero: before it).
+    pub late: f64,
+    /// Seconds the pick runs on after the clip ends (less than zero: it stops first).
+    pub over: f64,
+}
+
+impl Cut {
+    /// Nothing the viewers kept is missing. Half a second either way can't be heard.
+    pub fn whole(&self) -> bool {
+        self.late <= 0.5 && self.over >= -0.5
     }
-    (before, after)
+}
+
+/// Every clipped moment that was found, against the pick that shows the most of it.
+pub fn cuts(picks: &[Candidate], clips: &[Moment]) -> Vec<Cut> {
+    clips
+        .iter()
+        .filter_map(|m| {
+            let shared = |c: &Candidate| c.end.min(m.end) - c.start.max(m.start);
+            let c = picks.iter().filter(|c| taste::same_moment((c.start, c.end), (m.start, m.end))).max_by(|a, b| shared(a).total_cmp(&shared(b)))?;
+            Some(Cut { late: c.start - m.start, over: c.end - m.end })
+        })
+        .collect()
+}
+
+fn middle(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    if v.is_empty() { 0.0 } else { (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0 }
+}
+
+/// Which inputs the picker gets, to see what each one is worth.
+#[derive(Clone, Copy)]
+struct Inputs {
+    chat: bool,
+    words: bool,
+    ai: bool,
+}
+
+const ALL: Inputs = Inputs { chat: true, words: true, ai: true };
+
+fn pick(s: &Sample, with: Inputs, m: &TasteModel, top_k: usize) -> Vec<Candidate> {
+    let mut sig = s.signals.clone();
+    // The answers stay hidden, whatever the sample holds.
+    sig.heatmap.iter_mut().for_each(|v| *v = 0.0);
+    sig.crowd.clear();
+    if !with.chat {
+        sig.chat.clear();
+    }
+    if !with.words {
+        sig.hooks.iter_mut().for_each(|v| *v = 0.0);
+    }
+    if !with.ai {
+        sig.marks.clear();
+    }
+    harvester::build_candidates_with(&sig, if with.words { &s.words } else { &[] }, WindowOpts { top_k, ..OPTS }, m, &[]).0
+}
+
+/// Taps a viewer who loves what the others loved would give on this stream's picks, best pick first.
+fn judge_like_viewers(s: &Sample, key: &Key) -> Vec<Judgement> {
+    pick(s, ALL, &TasteModel::default(), PICKS * 2)
+        .into_iter()
+        .map(|c| Judgement { vod_id: s.id.clone(), start: c.start, end: c.end, good: key.hit(c.start, c.end), features: c.features, text: c.snippet, ..Default::default() })
+        .collect()
+}
+
+/// Learning test: each stream is scored after `taps` taps on *other* streams, starting with the next
+/// one in the list. The model never sees the stream it is scored on.
+pub fn after_taps(samples: &[&Sample], key: fn(&Sample) -> Key, taps: usize) -> Vec<Score> {
+    let rated: Vec<Vec<Judgement>> = samples.iter().map(|s| judge_like_viewers(s, &key(s))).collect();
+    (0..samples.len())
+        .map(|i| {
+            let js: Vec<Judgement> = (1..samples.len()).flat_map(|k| &rated[(i + k) % samples.len()]).take(taps).cloned().collect();
+            let s = samples[i];
+            score(&pick(s, ALL, &taste::fit(&js, &[]), PICKS), &key(s), s.signals.duration)
+        })
+        .collect()
+}
+
+/// One line of the report per setup, against one answer key.
+fn table(samples: &[&Sample], key: fn(&Sample) -> Key) -> String {
+    let mut out = format!("{:<34}{:>10}{:>14}{:>10}{:>11}{:>17}\n", "", "picks hit", "9 in 10 runs", "random", "vs random", "moments found");
+    let mut row = |name: &str, streams: Vec<Score>| {
+        let s = Score::sum(&streams);
+        let range = range(&streams).map_or("-".to_string(), |(a, b)| format!("{:.0}-{:.0}%", a * 100.0, b * 100.0));
+        out += &format!("{name:<34}{:>9.1}%{range:>14}{:>9.1}%{:>10.2}x{:>8.1}% of {}\n", s.precision() * 100.0, s.chance() * 100.0, s.precision() / s.chance().max(1e-9), s.recall() * 100.0, s.moments);
+    };
+    let read = samples.iter().any(|s| !s.signals.marks.is_empty());
+    let base = Inputs { chat: false, words: false, ai: false };
+    let mut rows = vec![("Loudness only", base), ("+ words said", Inputs { words: true, ..base }), ("+ chat", Inputs { chat: true, ..base })];
+    if read {
+        rows.push(("Everything but the AI", Inputs { ai: false, ..ALL }));
+    }
+    rows.push(("Everything", ALL));
+    for (name, with) in rows {
+        row(name, samples.iter().map(|s| score(&pick(s, with, &TasteModel::default(), PICKS), &key(s), s.signals.duration)).collect());
+    }
+    if samples.len() >= 4 {
+        for taps in [1, 3, 10] {
+            row(&format!("Everything, after {taps} tap{}", if taps == 1 { "" } else { "s" }), after_taps(samples, key, taps));
+        }
+        row("Everything, after learning", after_taps(samples, key, usize::MAX));
+    }
+    out
+}
+
+/// What only exact clips can tell: is the cut right, and did the moment ever reach the AI?
+fn against_clips(samples: &[&Sample]) -> String {
+    let (mut all, mut seen, mut clips) = (Vec::new(), 0, 0);
+    for s in samples {
+        all.extend(cuts(&pick(s, ALL, &TasteModel::default(), PICKS), &s.clips));
+        seen += cuts(&pick(s, ALL, &TasteModel::default(), crate::judge::MOST), &s.clips).len();
+        clips += s.clips.len();
+    }
+    let mut out = format!("\nThe {} moments the AI gets to read hold {seen} of {clips} clipped moments. It can't rescue one it never sees.\n", crate::judge::MOST);
+    if !all.is_empty() {
+        let side = |v: f64, after: &str, before: &str| format!("{:.1} s {}", v.abs(), if v >= 0.0 { after } else { before });
+        out += &format!(
+            "Of the {} it found, half open at least {} the clip does, and half end at least {} it. {} hold the whole clip.\n",
+            all.len(),
+            side(middle(all.iter().map(|c| c.late).collect()), "after", "before"),
+            side(middle(all.iter().map(|c| c.over).collect()), "after", "before"),
+            all.iter().filter(|c| c.whole()).count()
+        );
+    }
+    out
 }
 
 pub fn report(samples: &[Sample]) -> String {
-    let usable: Vec<&Sample> = samples.iter().filter(|s| !truth_peaks(&s.truth, PICKS).is_empty()).collect();
-    let hours: f64 = usable.iter().map(|s| s.signals.duration).sum::<f64>() / 3600.0;
-    let mut out = format!(
-        "{} streams prepared, {} have a most-replayed curve to check against ({hours:.1} hours; {} with chat, {} with a transcript)\n\n",
-        samples.len(),
-        usable.len(),
-        usable.iter().filter(|s| s.chat_messages >= 20).count(),
-        usable.iter().filter(|s| !s.words.is_empty()).count()
-    );
-    if usable.is_empty() {
-        return out + "Nothing to score.\n";
+    let clipped: Vec<&Sample> = samples.iter().filter(|s| !s.clips.is_empty()).collect();
+    let replayed: Vec<&Sample> = samples.iter().filter(|s| !truth_peaks(&s.truth, PICKS).is_empty()).collect();
+    let hours = |v: &[&Sample]| v.iter().map(|s| s.signals.duration).sum::<f64>() / 3600.0;
+    let has = |v: &[&Sample]| format!("{} with chat, {} with a transcript", v.iter().filter(|s| s.chat_messages >= 20).count(), v.iter().filter(|s| !s.words.is_empty()).count());
+    let mut out = format!("{} streams prepared, {} with viewer clips and {} with a most-replayed curve to check against\n", samples.len(), clipped.len(), replayed.len());
+    if clipped.is_empty() && replayed.is_empty() {
+        return out + "\nNothing to score.\n";
     }
-    out += &format!("{:<34}{:>10}{:>12}{:>10}{:>16}\n", "", "picks hit", "random", "vs random", "peaks found");
-    let mut row = |name: &str, s: Score| {
-        out += &format!("{name:<34}{:>9.1}%{:>11.1}%{:>9.2}x{:>9.1}% of {}\n", s.precision() * 100.0, s.chance() * 100.0, s.precision() / s.chance().max(1e-9), s.recall() * 100.0, s.peaks);
-    };
-    for (name, chat, words) in [("Loudness + cuts only", false, false), ("+ words said", false, true), ("+ chat", true, false), ("Everything", true, true)] {
-        let mut t = Score::default();
-        for s in &usable {
-            let sig = only(&s.signals, chat, words);
-            t.add(score(&pick(s, &sig, words, &TasteModel::default()), &truth_peaks(&s.truth, PICKS), sig.duration));
-        }
-        row(name, t);
+    if !clipped.is_empty() {
+        out += &format!("\nAGAINST WHAT VIEWERS CLIPPED ({:.1} hours; {})\n\n{}", hours(&clipped), has(&clipped), table(&clipped, Key::clips));
+        out += &against_clips(&clipped);
+        out += "A pick hits when half of it, or half of the clip, is shared. Only the most watched clips are looked up, so the true rate is a little higher.\n";
     }
-    let alone: Vec<f64> = usable
+    if !replayed.is_empty() {
+        out += &format!("\nAGAINST WHAT VIEWERS REPLAYED ({:.1} hours; {})\n\n{}", hours(&replayed), has(&replayed), table(&replayed, Key::replays));
+        out += "\nA pick hits when it lands on (or within half a curve step of) a most-replayed peak. That's too coarse to show whether a cut starts late.\n";
+    }
+    let alone: Vec<f64> = samples
         .iter()
         .filter(|s| !s.words.is_empty())
         .flat_map(|s| {
             let ls = crate::story::lines(&s.words);
-            pick(s, &only(&s.signals, true, true), true, &TasteModel::default()).into_iter().filter_map(|c| crate::story::stands_alone(&s.words, &ls, c.start, c.end)).collect::<Vec<_>>()
+            pick(s, ALL, &TasteModel::default(), PICKS).into_iter().filter_map(|c| crate::story::stands_alone(&s.words, &ls, c.start, c.end)).collect::<Vec<_>>()
         })
         .collect();
-    if usable.len() >= 4 {
-        let (_, after) = learning_test(&usable);
-        row("Everything, after learning", after);
-    }
     if !alone.is_empty() {
         out += &format!("\nMakes sense on its own (CutLoop's own check, by what was said): {} of {} talking picks\n", alone.iter().filter(|x| **x >= 0.8).count(), alone.len());
     }
-    out += "\nA pick hits when it lands on (or within half a curve step of) a most-replayed peak.\nLearning is tested on streams it was not taught on. The curve shows what viewers replayed, not what makes a good clip.\n";
+    out += "\nLearning is tested on streams it was not taught on. This shows what viewers clipped or replayed, not what makes a good clip.\n";
     out
 }
 
@@ -225,8 +356,10 @@ async fn prepare(url: &str, dir: &Path, transcribe: bool) -> Result<Sample, Stri
     let info = harvester::ytdlp_info(url).await?;
     let id = info["id"].as_str().ok_or("no video id")?.to_string();
     let hm = harvester::parse_heatmap(&info);
-    if hm.is_empty() {
-        return Err("no most-replayed curve on this video".into());
+    let twitch = info["extractor_key"].as_str().is_some_and(|k| k.starts_with("Twitch"));
+    let who = if twitch { info["uploader_id"].as_str().and_then(crate::crowd::login) } else { None };
+    if hm.is_empty() && who.is_none() {
+        return Err("no viewer clips and no most-replayed curve to check against".into());
     }
     let work = dir.join("work").join(&id);
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
@@ -251,6 +384,14 @@ async fn prepare(url: &str, dir: &Path, transcribe: bool) -> Result<Sample, Stri
     if dur <= 0.0 {
         return Err("could not read the audio".into());
     }
+    let mut clips = Vec::new();
+    if let Some(who) = who {
+        let live_from = info["timestamp"].as_f64();
+        clips = crate::crowd::moments(&who, live_from, live_from.unwrap_or(0.0) + dur, dur, &audio, &work, |_, _| ()).await?;
+        if clips.is_empty() && hm.is_empty() {
+            return Err("nobody clipped this stream".into());
+        }
+    }
     let mut sig = Signals::new(dur);
     sig.add_rms(&harvester::scan_loudness(&ctx, &audio, dur, &work, 0.0, 100.0).await?);
     let msgs = if harvester::has_chat_replay(&info) { harvester::ytdlp_chat(url, &work).await } else { Vec::new() };
@@ -262,7 +403,12 @@ async fn prepare(url: &str, dir: &Path, transcribe: bool) -> Result<Sample, Stri
     }
     let mut truth = Signals::new(dur);
     truth.add_heatmap(&hm);
-    let s = Sample { id, title: info["title"].as_str().unwrap_or("").to_string(), signals: sig, words, chat_messages: msgs.len(), truth: truth.heatmap };
+    let mut s = Sample { id, title: info["title"].as_str().unwrap_or("").to_string(), signals: sig, words, chat_messages: msgs.len(), truth: truth.heatmap, clips };
+    if !s.words.is_empty() {
+        // What the AI makes of the same moments a scan would show it. Without an AI there's no such row.
+        let wins: Vec<(f64, f64)> = pick(&s, ALL, &TasteModel::default(), crate::judge::MOST).iter().map(|c| (c.start, c.end)).collect();
+        s.signals.marks = crate::judge::marks(&crate::router::editor_endpoint(None), &s.words, &wins, &[], |_| ()).await.unwrap_or_default();
+    }
     // The audio is only needed once.
     let _ = std::fs::remove_dir_all(&work);
     Ok(s)
@@ -326,7 +472,14 @@ mod tests {
                 }
             }
         }
-        Sample { id: format!("S{n}"), title: String::new(), signals: s, words: vec![], chat_messages: 500, truth }
+        Sample { id: format!("S{n}"), title: String::new(), signals: s, words: vec![], chat_messages: 500, truth, clips: vec![] }
+    }
+
+    /// The same stream, where viewers also clipped the eight good seconds and a little around them.
+    fn clipped(n: usize) -> Sample {
+        let mut s = fake(n);
+        s.clips = (0..12).step_by(3).map(|k| 200.0 + (k * 280 + (n * 37) % 90) as f64).map(|at| Moment { start: at - 6.0, end: at + 10.0, views: 5, clips: 1, title: String::new() }).collect();
+        s
     }
 
     #[test]
@@ -345,17 +498,44 @@ mod tests {
 
     #[test]
     fn random_yardstick_is_fair() {
-        let r = random_rate(60.0, 3660.0, &[1800.0], 0.0);
+        let r = random_rate(60.0, 3660.0, &Key::Peaks(vec![1800.0], 0.0));
         assert!((r - 60.0 / 3600.0).abs() < 0.002, "{r}");
+        // Half of a 20 s clip is shared by any 20 s window starting within 10 s of it.
+        let r = random_rate(20.0, 2020.0, &Key::Clips(vec![(1000.0, 1020.0)]));
+        assert!((r - 20.0 / 2000.0).abs() < 0.002, "{r}");
     }
 
     #[test]
     fn learning_beats_not_learning_on_unseen_streams() {
         let all: Vec<Sample> = (0..6).map(fake).collect();
         let refs: Vec<&Sample> = all.iter().collect();
-        let (before, after) = learning_test(&refs);
+        let (before, after) = (Score::sum(&after_taps(&refs, Key::replays, 0)), Score::sum(&after_taps(&refs, Key::replays, usize::MAX)));
         assert!(before.picks > 0);
         assert!(after.recall() >= before.recall(), "{before:?} -> {after:?}");
-        assert!(report(&all).contains("after learning"));
+        let r = report(&all);
+        assert!(r.contains("after 1 tap ") && r.contains("after 10 taps") && r.contains("after learning"), "{r}");
+        assert!(r.contains("Loudness only") && !r.contains("cuts only"), "cuts are never measured here, so no row may claim them");
+    }
+
+    #[test]
+    fn viewer_clips_are_an_answer_key_and_never_a_hint() {
+        let s = clipped(1);
+        let plain = pick(&fake(1), ALL, &TasteModel::default(), PICKS);
+        assert_eq!(pick(&s, ALL, &TasteModel::default(), PICKS), plain, "knowing the answers changes nothing");
+        // Not even from a sample that was filled in wrongly.
+        let mut told = s.clone();
+        told.signals.crowd = s.clips.clone();
+        assert_eq!(pick(&told, ALL, &TasteModel::default(), PICKS), plain);
+        // Somebody who picks exactly what viewers clipped scores full marks.
+        let perfect: Vec<Candidate> = s.clips.iter().map(|m| Candidate { start: m.start, end: m.end, ..plain[0].clone() }).collect();
+        let t = score(&perfect, &Key::clips(&s), s.signals.duration);
+        assert_eq!((t.precision(), t.recall(), t.moments), (1.0, 1.0, 4));
+        assert!(cuts(&perfect, &s.clips).iter().all(|c| *c == Cut { late: 0.0, over: 0.0 } && c.whole()));
+        let r = report(&(0..5).map(clipped).collect::<Vec<_>>());
+        assert!(r.contains("AGAINST WHAT VIEWERS CLIPPED") && r.contains("of 20 clipped moments") && r.contains("hold the whole clip"), "{r}");
+        // Streams prepared before this existed still open.
+        let mut old = serde_json::to_value(&s).unwrap();
+        old.as_object_mut().unwrap().remove("clips");
+        assert!(serde_json::from_value::<Sample>(old).unwrap().clips.is_empty());
     }
 }
