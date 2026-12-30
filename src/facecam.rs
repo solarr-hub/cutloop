@@ -200,7 +200,7 @@ pub struct Found {
     /// What to show in the face half of a clip.
     pub cam: Area,
     pub face: Area,
-    /// The camera fills the screen, like in a chatting stream.
+    /// The camera is the whole picture, like in a chatting or outdoor stream.
     pub big: bool,
 }
 
@@ -225,7 +225,9 @@ type Edges = (Option<f64>, Option<f64>, Option<f64>, Option<f64>);
 /// Head and shoulders around a face, kept inside the camera window. `shape` is video width / height.
 fn frame_face(face: Area, (l, t, r, b): Edges, shape: f64) -> Found {
     let (cx, cy) = face.mid();
-    let big = (0.25..0.75).contains(&cx) && cy < 0.56 && face.h > 0.2 && l.is_none() && r.is_none();
+    let close = (0.25..0.75).contains(&cx) && cy < 0.56 && face.h > 0.2 && l.is_none() && r.is_none();
+    // One edge can be a door or a shelf behind the person. Two make a window.
+    let window = [l, t, r, b].iter().flatten().count() >= 2;
     let (l, t, r, b) = (l.unwrap_or(0.0), t.unwrap_or(0.0), r.unwrap_or(1.0), b.unwrap_or(1.0));
     // 4:3 looks right on top of the game. Shrink it, never stretch it, when the window is smaller.
     let ratio = 4.0 / 3.0 / shape;
@@ -237,7 +239,26 @@ fn frame_face(face: Area, (l, t, r, b): Edges, shape: f64) -> Found {
     }
     let x = (cx - w / 2.0).clamp(l, (r - w).max(l));
     let y = (cy - h * 0.46).clamp(t, (b - h).max(t));
-    Found { cam: Area { x, y, w, h }, face, big }
+    let cam = Area { x, y, w, h };
+    // Further away from a full-screen camera, a split would show the same person twice: once on top
+    // and once more in the game half. A cut-out camera has no edges either, but it sits low.
+    let (_, game) = halves(cam, shape, 1.0);
+    let twice = !window && cy < 0.56 && (game.x..game.x + game.w).contains(&cx) && (game.y..game.y + game.h).contains(&cy);
+    Found { cam, face, big: close || twice }
+}
+
+/// The two halves of a split clip: how much of the height the camera gets, and what's shown below it.
+fn halves(c: Area, w: f64, h: f64) -> (f64, Area) {
+    let ratio = ((1080.0 * (c.h * h) / (c.w * w)) / 1920.0).clamp(0.24, 0.55);
+    // The biggest piece of the game that fits below, nudged off the camera if that's cheap.
+    let game = 1080.0 / (1920.0 * (1.0 - ratio));
+    let gw = (h * game).min(w) / w;
+    let gh = (w * gw / game / h).min(1.0);
+    let mid = (1.0 - gw) / 2.0;
+    let covered = |x: f64| ((x + gw).min(c.x + c.w) - x.max(c.x)).max(0.0);
+    let spots = [mid, (c.x + c.w).min(1.0 - gw), (c.x - gw).max(0.0)];
+    let gx = spots.into_iter().filter(|x| (x - mid).abs() <= 0.16).min_by(|a, b| (covered(*a) + (a - mid).abs() * 0.4).total_cmp(&(covered(*b) + (b - mid).abs() * 0.4))).unwrap_or(mid);
+    (ratio, Area { x: gx, y: (1.0 - gh) / 2.0, w: gw, h: gh })
 }
 
 // ------------------------------------------------------------------ shapes
@@ -258,16 +279,8 @@ pub fn compose(shape: &str, found: Option<Found>, by_hand: Option<Area>, w: f64,
     let px = |a: Area| json!({"x": (a.x * w).round(), "y": (a.y * h).round(), "w": (a.w * w).round(), "h": (a.h * h).round()});
     let mut comp = match (shape, cam) {
         ("split_facecam", Some(c)) => {
-            let ratio = ((1080.0 * (c.h * h) / (c.w * w)) / 1920.0).clamp(0.24, 0.55);
-            // The biggest piece of the game that fits below, nudged off the camera if that's cheap.
-            let game = 1080.0 / (1920.0 * (1.0 - ratio));
-            let gw = (h * game).min(w) / w;
-            let gh = (w * gw / game / h).min(1.0);
-            let mid = (1.0 - gw) / 2.0;
-            let covered = |x: f64| ((x + gw).min(c.x + c.w) - x.max(c.x)).max(0.0);
-            let spots = [mid, (c.x + c.w).min(1.0 - gw), (c.x - gw).max(0.0)];
-            let gx = spots.into_iter().filter(|x| (x - mid).abs() <= 0.16).min_by(|a, b| (covered(*a) + (a - mid).abs() * 0.4).total_cmp(&(covered(*b) + (b - mid).abs() * 0.4))).unwrap_or(mid);
-            json!({"mode": "split_facecam", "split_ratio_top": (ratio * 1000.0).round() / 1000.0, "facecam_crop": px(c), "gameplay_crop": px(Area { x: gx, y: (1.0 - gh) / 2.0, w: gw, h: gh }), "cam": c})
+            let (ratio, game) = halves(c, w, h);
+            json!({"mode": "split_facecam", "split_ratio_top": (ratio * 1000.0).round() / 1000.0, "facecam_crop": px(c), "gameplay_crop": px(game), "cam": c})
         }
         ("full_facecam", Some(_)) if big => {
             // A tall slice of the whole picture, centred on the face.
@@ -505,6 +518,25 @@ mod tests {
         assert_eq!(compose("full_facecam", Some(small), None, 1920.0, 1080.0)["mode"], "fit");
         // Drawn by hand beats found.
         assert_eq!(compose("split_facecam", Some(small), Some(a(0.5, 0.5, 0.25, 0.25)), 1920.0, 1080.0)["facecam_crop"]["x"], 960.0);
+    }
+
+    #[test]
+    fn nobody_is_shown_twice() {
+        let none = (None, None, None, None);
+        let mode = |face: Area, edges: Edges| compose("auto", Some(frame_face(face, edges, 16.0 / 9.0)), None, 1920.0, 1080.0)["mode"].as_str().unwrap().to_string();
+        // Someone a few steps from a camera that is the whole picture.
+        for face in [a(0.45, 0.2, 0.07, 0.14), a(0.45, 0.25, 0.09, 0.19), a(0.62, 0.2, 0.08, 0.142)] {
+            assert_eq!(mode(face, none), "full_facecam", "{face:?}");
+            assert_eq!(mode(face, (Some(0.4), None, None, None)), "full_facecam", "a door frame isn't a camera window");
+            assert_eq!(mode(face, (Some(face.x - 0.05), None, None, Some(face.y + face.h + 0.1))), "split_facecam", "a camera window near the middle");
+        }
+        // Webcams over a game: cut out and low, and in a corner without an edge anyone could find.
+        for face in [a(0.64, 0.68, 0.08, 0.142), a(0.45, 0.72, 0.09, 0.19), a(0.06, 0.08, 0.08, 0.15), a(0.86, 0.1, 0.08, 0.15)] {
+            assert_eq!(mode(face, none), "split_facecam", "{face:?}");
+        }
+        // Asked for by name, it's still a split.
+        let far = frame_face(a(0.45, 0.2, 0.07, 0.14), none, 16.0 / 9.0);
+        assert_eq!(compose("split_facecam", Some(far), None, 1920.0, 1080.0)["mode"], "split_facecam");
     }
 
     #[test]
