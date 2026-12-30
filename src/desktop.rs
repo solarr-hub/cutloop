@@ -6,6 +6,12 @@
 //! when the window closes. On Linux headless servers (e.g. Ubuntu/Docker), desktop mode falls
 //! back cleanly to server mode without requiring GTK/X11 libraries.
 
+use std::sync::mpsc::Receiver;
+
+/// How long the program may take to finish once its window is closed.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+const LAST_WORK: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Where a link that asks for its own window goes.
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 #[derive(Debug, PartialEq)]
@@ -42,15 +48,41 @@ fn first_size(screen: Option<(f64, f64)>) -> (f64, f64, bool) {
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 const SMALLEST: (f64, f64) = (640.0, 480.0);
 
+/// A page with only a few words on it, for when CutLoop can't open. The words are never from outside.
+pub fn notice_page(title: &str, text: &str) -> String {
+    let page = format!(
+        "<!doctype html><meta charset=utf-8><title>CutLoop</title>\
+         <body style='margin:0;min-height:100vh;display:grid;place-content:center;background:#24101d;color:#fdeee4;font:18px/1.5 Segoe UI,system-ui,sans-serif'>\
+         <main style='max-width:560px;padding:24px'><h1 style='font-size:28px;margin:0 0 12px'>{title}</h1><p>{text}</p></main>"
+    );
+    format!("data:text/html;base64,{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, page))
+}
+
+/// `version` comes from whatever answered, so only what a version is made of is repeated.
+pub fn older_one_text(version: &str) -> String {
+    let v: String = version.chars().filter(|c| c.is_ascii_alphanumeric() || ".-+".contains(*c)).take(20).collect();
+    let which = if v.is_empty() { String::new() } else { format!("It's version {v}, and this one is {}. ", crate::updater::CURRENT_VERSION) };
+    format!("{which}Close the older one, then open CutLoop again. If you can't find it, restart the computer first.")
+}
+
+/// Show `url` in a window of its own, and end the program when that window is closed.
+///
+/// `ended` hears when the server in this program is done (or gone), after which the window closes
+/// too: that's how an update or a stop from the page leaves no dead window behind. Closing the window
+/// calls `on_close` and waits for the same word, up to [`LAST_WORK`]. Without a server in this program
+/// it's `None`, and there is nothing to wait for.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-pub fn run_native_window(url: String, on_close: impl FnOnce() + Send + 'static) {
+pub fn run_native_window(url: String, ended: Option<Receiver<()>>, on_close: impl FnOnce() + Send + 'static) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
     use tao::dpi::LogicalSize;
-    use tao::event::{Event, WindowEvent};
-    use tao::event_loop::{ControlFlow, EventLoop};
+    use tao::event::{Event, StartCause, WindowEvent};
+    use tao::event_loop::{ControlFlow, EventLoopBuilder};
     use tao::window::WindowBuilder;
     use wry::WebViewBuilder;
 
-    let event_loop = EventLoop::new();
+    let event_loop = EventLoopBuilder::<()>::with_user_event().build();
     let screen = event_loop.primary_monitor().map(|m| m.size().to_logical::<f64>(m.scale_factor())).map(|s| (s.width, s.height));
     let (width, height, fill) = first_size(screen);
     let window = match WindowBuilder::new()
@@ -87,8 +119,8 @@ pub fn run_native_window(url: String, on_close: impl FnOnce() + Send + 'static) 
         .with_devtools(cfg!(debug_assertions))
         .build(&window);
 
-    let _webview = match webview_res {
-        Ok(wv) => wv,
+    let mut webview = match webview_res {
+        Ok(wv) => Some(wv),
         Err(e) => {
             tracing::warn!(error = %e, "WebView2/WKWebView init failed — opening browser fallback");
             crate::remote::launch_desktop_window(&url);
@@ -96,24 +128,57 @@ pub fn run_native_window(url: String, on_close: impl FnOnce() + Send + 'static) 
         }
     };
 
+    let done = Arc::new(AtomicBool::new(ended.is_none()));
+    if let Some(ended) = ended {
+        let (done, tell) = (done.clone(), event_loop.create_proxy());
+        std::thread::spawn(move || {
+            let _ = ended.recv();
+            done.store(true, Ordering::SeqCst);
+            let _ = tell.send_event(());
+        });
+    }
     let mut close_cb = Some(on_close);
-    event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
-        if let Event::WindowEvent {
-            event: WindowEvent::CloseRequested,
-            ..
-        } = event
-        {
+    // `run` ends the whole program when the loop does, so whatever has to happen first happens in here.
+    event_loop.run(move |event, _, control_flow| match event {
+        // It keeps to this until told otherwise, instead of asking over and over.
+        Event::NewEvents(StartCause::Init) => *control_flow = ControlFlow::Wait,
+        Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+            window.set_visible(false);
+            // Its open connections go with it.
+            drop(webview.take());
             if let Some(cb) = close_cb.take() {
                 cb();
             }
+            *control_flow = if done.load(Ordering::SeqCst) { ControlFlow::Exit } else { ControlFlow::WaitUntil(Instant::now() + LAST_WORK) };
+        }
+        Event::UserEvent(()) => {
+            window.set_visible(false);
+            drop(webview.take());
+            close_cb = None;
             *control_flow = ControlFlow::Exit;
         }
+        // Only ever waited for after the window was closed.
+        Event::NewEvents(StartCause::ResumeTimeReached { .. }) => *control_flow = ControlFlow::Exit,
+        Event::LoopDestroyed => {
+            // Quitting from the Mac's Dock comes straight here.
+            if let Some(cb) = close_cb.take() {
+                cb();
+                let until = Instant::now() + LAST_WORK;
+                while !done.load(Ordering::SeqCst) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            if !done.load(Ordering::SeqCst) {
+                tracing::warn!("CutLoop didn't finish in time, so it's stopped here");
+                crate::updater::stop_helpers(&[]);
+            }
+        }
+        _ => {}
     });
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-pub fn run_native_window(url: String, _on_close: impl FnOnce() + Send + 'static) {
+pub fn run_native_window(url: String, _ended: Option<Receiver<()>>, _on_close: impl FnOnce() + Send + 'static) {
     crate::remote::launch_desktop_window(&url);
 }
 
@@ -138,6 +203,14 @@ mod tests {
         for no in ["", "about:blank", "javascript:alert(1)", "file:///C:/Windows/win.ini", "blob:https://evil.com/x", "ms-settings:", "data:text/html,hi"] {
             assert_eq!(to(no), Opens::Nowhere, "{no}");
         }
+    }
+
+    #[test]
+    fn an_older_copy_is_named_and_nothing_else_it_says_is_repeated() {
+        let said = older_one_text("1.8.0");
+        assert!(said.contains("version 1.8.0") && said.contains(crate::updater::CURRENT_VERSION) && said.contains("Close the older one"), "{said}");
+        assert!(older_one_text("").starts_with("Close the older one"));
+        assert!(!older_one_text("1<script>alert(1)</script>").contains(['<', '(']));
     }
 
     #[test]

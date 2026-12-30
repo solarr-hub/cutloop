@@ -6,7 +6,7 @@
 //! * Pure-Rust SVG QR Code Generator (zero external CDN) for instant iPhone/Android pairing!
 
 use crate::auth::is_password_enabled;
-use crate::config::load_settings;
+use crate::config::{data_dir, load_settings};
 use qrcode::QrCode;
 use qrcode::render::svg;
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ use std::io::{BufRead, BufReader};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 struct TunnelState {
     mode: String,
@@ -241,20 +242,66 @@ pub fn stop_tunnel() {
     g.public_url = None;
 }
 
-/// Is there already a CutLoop on this port of this computer?
-pub fn already_open(port: u16) -> bool {
+/// The version of the CutLoop that's already on this port of this computer. Empty if it doesn't say.
+pub fn already_open(port: u16) -> Option<String> {
     use std::io::{Read, Write};
-    let wait = std::time::Duration::from_millis(700);
-    let Ok(mut s) = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), wait) else { return false };
+    let wait = Duration::from_millis(700);
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), wait) else { return None };
     let _ = s.set_read_timeout(Some(wait));
     // In one piece: a quick answer between two halves would look like a dropped line.
     let ask = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    if s.write_all(ask.as_bytes()).is_err() {
-        return false;
-    }
+    s.write_all(ask.as_bytes()).ok()?;
     let mut said = Vec::new();
     let _ = s.take(4096).read_to_end(&mut said);
-    String::from_utf8_lossy(&said).contains("\"cutloop-rust\"")
+    let said = String::from_utf8_lossy(&said);
+    let body: Value = serde_json::from_str(said.split_once("\r\n\r\n")?.1.trim()).ok()?;
+    (body["service"] == "cutloop-rust").then(|| body["version"].as_str().unwrap_or("").to_string())
+}
+
+/// Who may work with the files in this CutLoop folder.
+#[derive(Debug)]
+pub enum Claim {
+    /// This copy, for as long as it holds on to the file. There is none on a drive that can't lock.
+    Ours(Option<std::fs::File>),
+    /// Another copy, open on this port.
+    Open { port: u16, version: String },
+    /// Another copy that doesn't answer.
+    Busy,
+}
+
+fn port_note() -> std::path::PathBuf {
+    data_dir().join("cutloop.port")
+}
+
+/// Make sure only one CutLoop at a time works with this folder. Two would take each other's running
+/// jobs for ones that were cut short. The system lets go of the lock when a copy ends, even in a
+/// crash. One that's just closing gets `patience` to finish.
+pub fn claim_folder(patience: Duration) -> Claim {
+    use std::fs::{File, TryLockError};
+    let until = Instant::now() + patience;
+    loop {
+        match File::options().create(true).truncate(false).write(true).open(data_dir().join("cutloop.lock")).map(|f| (f.try_lock(), f)) {
+            Ok((Ok(()), f)) => return Claim::Ours(Some(f)),
+            Ok((Err(TryLockError::WouldBlock), _)) => {}
+            _ => return Claim::Ours(None),
+        }
+        // It may have had to take another port than the usual one.
+        let port = std::fs::read_to_string(port_note()).ok().and_then(|p| p.trim().parse().ok());
+        if let Some((port, version)) = port.and_then(|p| Some((p, already_open(p)?))) {
+            return Claim::Open { port, version };
+        }
+        if Instant::now() >= until {
+            return Claim::Busy;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Leave word of where this copy answers, for [`claim_folder`].
+pub fn note_port(port: u16) {
+    if let Err(e) = std::fs::write(port_note(), port.to_string()) {
+        tracing::warn!(error = %e, "couldn't note which port this is on");
+    }
 }
 
 /// This port, or the next one nothing else is using.
@@ -310,12 +357,14 @@ mod tests {
             });
             port
         };
-        let (ours, other) = (answer(r#"{"ok":true,"service":"cutloop-rust"}"#), answer("hello"));
-        assert!(already_open(ours));
-        assert!(!already_open(other));
+        let other = answer("hello");
+        assert_eq!(already_open(answer(r#"{"ok":true,"service":"cutloop-rust","version":"1.8.0"}"#)).as_deref(), Some("1.8.0"));
+        assert_eq!(already_open(answer(r#"{"ok":true,"service":"cutloop-rust"}"#)).as_deref(), Some(""), "one from before it told its version");
+        assert_eq!(already_open(other), None);
+        assert_eq!(already_open(answer(r#"{"service":"something else","version":"1.8.0"}"#)), None);
         assert_ne!(free_port([127, 0, 0, 1].into(), other), other);
         let quiet = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        assert!(!already_open(quiet));
+        assert_eq!(already_open(quiet), None);
         assert_eq!(free_port([127, 0, 0, 1].into(), quiet), quiet);
     }
 

@@ -12,9 +12,9 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::Notify;
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -39,7 +39,6 @@ static UPDATE_STATE: LazyLock<Mutex<UpdateStatus>> = LazyLock::new(|| {
 
 static EXE: OnceLock<PathBuf> = OnceLock::new();
 static RESTART_FLAG: AtomicBool = AtomicBool::new(false);
-static SHUTDOWN_NOTIFY: LazyLock<Arc<Notify>> = LazyLock::new(|| Arc::new(Notify::new()));
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateStatus {
@@ -74,10 +73,6 @@ struct GhAsset {
     browser_download_url: String,
 }
 
-pub fn shutdown_notifier() -> Arc<Notify> {
-    SHUTDOWN_NOTIFY.clone()
-}
-
 pub fn restart_requested() -> bool {
     RESTART_FLAG.load(Ordering::SeqCst)
 }
@@ -85,14 +80,63 @@ pub fn restart_requested() -> bool {
 /// Graceful shutdown without restart (SIGINT / SIGTERM / Ctrl+C).
 pub fn trigger_shutdown() {
     crate::jobs::request_shutdown();
-    SHUTDOWN_NOTIFY.notify_waiters();
-    SHUTDOWN_NOTIFY.notify_one();
 }
 
 pub fn trigger_restart() {
     RESTART_FLAG.store(true, Ordering::SeqCst);
     update_state(|st| st.message = format!("{} Restarting CutLoop...", st.message));
     trigger_shutdown();
+}
+
+/// What CutLoop runs to get its own work done. A browser or Obsidian it opened for the person isn't
+/// here, and neither is anything it doesn't know. (On Windows the AI programs start through `cmd`.)
+const HELPERS: &[&str] = &["ffmpeg", "ffprobe", "yt-dlp", "whisper", "ollama", "cloudflared", "claude", "codex", "agy", "cmd"];
+
+/// A helper that's running, and when it started, because Windows uses the numbers again.
+pub type Helper = (Pid, u64);
+
+/// The helpers this CutLoop started that are still running, and everything they started in turn.
+/// Another CutLoop's, or the person's own, are never among them.
+pub fn helpers() -> Vec<Helper> {
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    let Some(us) = sysinfo::get_current_pid().ok().and_then(|p| sys.process(p)) else { return Vec::new() };
+    // Something older than its parent only has a parent whose number was used before.
+    let started_by = |p: &sysinfo::Process| {
+        let (id, since) = (p.pid(), p.start_time());
+        sys.processes().values().filter(move |c| c.parent() == Some(id) && c.start_time() >= since && c.thread_kind().is_none())
+    };
+    let ours = |p: &&sysinfo::Process| {
+        let name = p.name().to_string_lossy().to_lowercase();
+        HELPERS.iter().any(|h| name.starts_with(h))
+    };
+    let mut found: Vec<&sysinfo::Process> = started_by(us).filter(ours).collect();
+    let mut at = 0;
+    while at < found.len() {
+        let more: Vec<_> = started_by(found[at]).filter(|c| found.iter().all(|f| f.pid() != c.pid())).collect();
+        found.extend(more);
+        at += 1;
+    }
+    found.iter().map(|p| (p.pid(), p.start_time())).collect()
+}
+
+/// End the helpers that are still running, and the ones in `seen` that lost the program that started
+/// them in the meantime.
+pub fn stop_helpers(seen: &[Helper]) {
+    let mut left = seen.to_vec();
+    // Work that was under way may start the next one just as this one is stopped.
+    for _ in 0..3 {
+        left.extend(helpers());
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        left.retain(|(id, since)| sys.process(*id).is_some_and(|p| p.start_time() == *since));
+        if left.is_empty() {
+            return;
+        }
+        for p in left.iter().filter_map(|(id, _)| sys.process(*id)) {
+            p.kill();
+        }
+    }
 }
 
 /// Where this program is saved. `main` asks first thing, because after an update has swapped the
@@ -496,6 +540,61 @@ mod tests {
         let out = std::process::Command::new(&copy).args(["--exact", "updater::tests::swapped_while_running", "--nocapture"]).env("CUTLOOP_SWAP_ME", "1").output().unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success() && said.contains("swapped"), "{said}");
+    }
+
+    /// The helper in `closing_stops_what_we_started_and_nothing_else`: this test program under
+    /// another name, which starts one more of itself and then does nothing.
+    #[test]
+    fn pretend_helper() {
+        let Some(more) = std::env::var_os("CUTLOOP_HELPER") else { return };
+        if more == "2" {
+            let next = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "updater::tests::pretend_helper", "--nocapture"]).env("CUTLOOP_HELPER", "1").spawn().unwrap();
+            println!("next {}", next.id());
+        }
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn closing_stops_what_we_started_and_nothing_else() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+        struct Stop(Child);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let start = |name: &str, more: &str| {
+            let copy = dir.path().join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+            Stop(Command::new(copy).args(["--exact", "updater::tests::pretend_helper", "--nocapture"]).env("CUTLOOP_HELPER", more).stdout(Stdio::piped()).spawn().unwrap())
+        };
+        let (mut tool, mut browser) = (start("yt-dlp", "2"), start("msedge", "1"));
+        let lines = BufReader::new(tool.0.stdout.take().unwrap()).lines().map_while(Result::ok);
+        let next: u32 = lines.into_iter().find_map(|l| l.rsplit_once("next ")?.1.trim().parse().ok()).unwrap();
+
+        let seen = helpers();
+        let ids: Vec<u32> = seen.iter().map(|(p, _)| p.as_u32()).collect();
+        assert!(ids.contains(&tool.0.id()) && ids.contains(&next), "the launcher and what it launched: {ids:?}");
+        assert!(!ids.contains(&browser.0.id()), "a browser is the person's");
+
+        // The launcher goes first, as it does when its job is dropped. The rest is still found.
+        tool.0.kill().unwrap();
+        tool.0.wait().unwrap();
+        let mine: Vec<Helper> = seen.into_iter().filter(|(p, _)| [tool.0.id(), next].contains(&p.as_u32())).collect();
+        stop_helpers(&mine);
+        let mut sys = System::new();
+        for _ in 0..50 {
+            sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+            if sys.process(Pid::from_u32(next)).is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(sys.process(Pid::from_u32(next)).is_none(), "nothing is left behind");
+        assert!(browser.0.try_wait().unwrap().is_none(), "the browser stays open");
     }
 
     #[test]
