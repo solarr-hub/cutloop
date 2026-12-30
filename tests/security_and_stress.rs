@@ -19,11 +19,29 @@ async fn req_json(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
 
 #[tokio::test]
 async fn security_pen_test_and_v12_board_comfy_niches() {
-    common::setup("sec_stress", "");
+    let home = common::setup("sec_stress", "NOTE=outside-marker");
     let app = common::app();
 
     // 1. Path Traversal Attack Matrix (Windows + Unix + URL-encoded + null-byte)
+    // Real files right outside each folder, with names the routes would serve if they were inside.
+    std::fs::write(home.join("outside.mp3"), "outside-marker").unwrap();
+    std::fs::write(home.join("outside.md"), "outside-marker").unwrap();
+    std::fs::write(cutloop::config::assets_library_dir().join("inside.mp3"), "inside-marker").unwrap();
+    std::fs::write(cutloop::config::vault_dir().join("inside.md"), "inside-marker").unwrap();
+    for uri in ["/api/assets/file?path=inside.mp3", "/api/vault/note?path=inside.md"] {
+        let resp = common::send(&app, common::get(uri)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        assert!(String::from_utf8_lossy(&common::body_bytes(resp).await).contains("inside-marker"), "{uri}");
+    }
     let traversal_payloads = [
+        "/api/assets/file?path=../outside.mp3",
+        "/api/assets/file?path=..\\outside.mp3",
+        "/api/assets/file?path=..%2Foutside.mp3",
+        "/api/assets/file?path=x/../../outside.mp3",
+        "/api/vault/note?path=../outside.md",
+        "/api/vault/note?path=..%2Foutside.md",
+        "/api/vault/note?path=../.env",
+        "/api/assets/file?path=../.env",
         "/api/vault/note?path=../../.env",
         "/api/vault/note?path=..\\..\\.env",
         "/api/vault/note?path=..%2F..%2F.env",
@@ -39,6 +57,7 @@ async fn security_pen_test_and_v12_board_comfy_niches() {
             "Traversal URI {uri} must be blocked, got {}",
             resp.status()
         );
+        assert!(!String::from_utf8_lossy(&common::body_bytes(resp).await).contains("outside-marker"), "{uri} gave the file away");
     }
 
     // 2. SQL Injection & FTS5 Syntax Fuzzing Matrix (must NEVER 500 or corrupt DB!)

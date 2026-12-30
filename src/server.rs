@@ -5,12 +5,13 @@ use crate::auth::{
     COOKIE_NAME, SESSION_TTL_SEC, check_rate_limit, clear_failed_login, client_ip, create_session_token, is_password_enabled, record_failed_login, set_password,
     verify_headers_session, verify_password,
 };
-use crate::config::{backups_dir, load_settings, save_env_updates, uploads_dir};
+use crate::config::{Settings, backups_dir, load_settings, save_env_updates, uploads_dir};
 use crate::db::{self, ClipRecord};
 use crate::events;
 use crate::harvester;
 use crate::jobs;
 use crate::learning::{self, dataset_summary};
+use crate::posting;
 use crate::publisher;
 use crate::renderer::{encoder_name, list_plugins};
 use crate::router::probe_endpoint;
@@ -215,7 +216,21 @@ async fn health() -> impl IntoResponse {
 }
 
 async fn auth_status(headers: HeaderMap) -> impl IntoResponse {
-    Json(json!({"password_enabled": is_password_enabled(), "authenticated": verify_headers_session(&headers)}))
+    let limit = upload_limit_mb(load_settings().max_upload_mb, headers.contains_key("cf-ray"));
+    Json(status_view(is_password_enabled(), verify_headers_session(&headers), limit))
+}
+
+/// Cloudflare turns away anything over 100 MB before it gets here. A little under that leaves room for the rest of the form.
+fn upload_limit_mb(own: u64, through_cloudflare: bool) -> u64 {
+    if through_cloudflare { own.min(95) } else { own }
+}
+
+fn status_view(password_enabled: bool, authenticated: bool, limit_mb: u64) -> Value {
+    let mut v = json!({"password_enabled": password_enabled, "authenticated": authenticated});
+    if authenticated {
+        v["upload_max_mb"] = json!(limit_mb);
+    }
+    v
 }
 
 #[derive(Deserialize)]
@@ -317,6 +332,8 @@ async fn api_events() -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infa
 
 async fn api_system() -> ApiResult {
     let s = load_settings();
+    // The one that really does the writing, which may have been picked on the front page.
+    let writer = crate::router::editor_endpoint(None);
     let channels = list_channels();
     let clips = db::list_clips(None);
     let jobs = db::list_jobs(25);
@@ -336,7 +353,7 @@ async fn api_system() -> ApiResult {
         "plugins": list_plugins(),
         "stt": {"configured": crate::captions::stt_configured(), "provider": s.stt_provider},
         "models": {
-            "editor": format!("{} · {}", s.editor_provider, s.editor_model),
+            "editor": format!("{} · {}", writer.name.trim_start_matches("cli-"), writer.model),
             "vision": format!("{} · {}", s.vision_provider, s.vision_model),
             "teacher": if s.teacher_enabled { s.teacher_model } else { "Disabled ($0 local mode)".into() },
             "tts": s.tts_provider,
@@ -541,58 +558,170 @@ async fn api_ref_url(Json(body): Json<RefUrlReq>) -> ApiResult {
     accepted(json!({"ok": true, "job": job}))
 }
 
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+/// Kept free while a file comes in, because everything else CutLoop saves needs room too.
+const SPARE: u64 = GIB;
+/// How often the free space is looked at again while a file comes in.
+const LOOK_EVERY: u64 = 256 * MIB;
+/// The words sent along with a file (channel, title and so on) are never longer than this.
+const FIELD_MAX: usize = 64 * 1024;
+
+/// A size the way the computer's own file window shows it.
+fn size_text(bytes: u64) -> String {
+    if bytes >= GIB { format!("{:.1} GB", bytes as f64 / GIB as f64) } else { format!("{} MB", bytes.div_ceil(MIB)) }
+}
+
+fn too_big(max: u64) -> ApiErr {
+    err(StatusCode::PAYLOAD_TOO_LARGE, format!("This file is too big. CutLoop takes up to {} at a time. The limit is MAX_UPLOAD_MB in the .env file.", size_text(max)))
+}
+
+fn disk_full() -> ApiErr {
+    err(StatusCode::INSUFFICIENT_STORAGE, "The disk is full, so the upload stopped. Free up some space, then try again.")
+}
+
+fn cut_off() -> ApiErr {
+    bad("The connection dropped before the whole file arrived. Try again.")
+}
+
+fn save_failed(e: std::io::Error) -> ApiErr {
+    if e.kind() == std::io::ErrorKind::StorageFull {
+        return disk_full();
+    }
+    err(StatusCode::INTERNAL_SERVER_ERROR, format!("Couldn't save the file: {e}"))
+}
+
+/// Why an upload of `len` bytes would never fit, said before any of it is copied.
+fn wont_fit(len: u64, max: u64, free: u64) -> Option<ApiErr> {
+    // `len` counts the rest of the form too.
+    if len > max.saturating_add(MIB) {
+        return Some(too_big(max));
+    }
+    let need = len.saturating_add(SPARE);
+    (need > free).then(|| {
+        err(
+            StatusCode::INSUFFICIENT_STORAGE,
+            format!("This file needs {} of free space, counting 1 GB to spare, and there's {} left. Free up some space, then try again.", size_text(need), size_text(free)),
+        )
+    })
+}
+
+async fn free_bytes() -> u64 {
+    let gb = tokio::task::spawn_blocking(|| crate::installer::free_disk_gb(&uploads_dir())).await.unwrap_or(f64::MAX);
+    (gb * 1e9) as u64
+}
+
+/// A file that is still arriving. It is deleted when this goes away, so an upload that breaks off
+/// leaves nothing behind. Once `move_into` has moved it there is nothing left to delete.
+struct Incoming(PathBuf);
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Delete what a crash or a power cut left half copied. Anything younger may still be arriving.
+fn sweep_incoming(dir: &Path) {
+    let old = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(24 * 3600));
+    for p in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && old(p)) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 /// Stream one multipart file field straight to disk (no full-file buffering in RAM).
-async fn save_field(mut field: axum::extract::multipart::Field<'_>, dest: &Path) -> Result<u64, String> {
+async fn save_field(mut field: axum::extract::multipart::Field<'_>, dest: &Path, max: u64) -> Result<u64, ApiErr> {
     if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
+        tokio::fs::create_dir_all(parent).await.map_err(save_failed)?;
     }
-    let mut f = tokio::fs::File::create(dest).await.map_err(|e| e.to_string())?;
-    let mut total = 0u64;
-    while let Some(chunk) = field.chunk().await.map_err(|e| format!("Upload interrupted: {e}"))? {
+    let mut f = tokio::fs::File::create(dest).await.map_err(save_failed)?;
+    let (mut total, mut look_at) = (0u64, LOOK_EVERY);
+    while let Some(chunk) = field.chunk().await.map_err(|_| cut_off())? {
         total += chunk.len() as u64;
-        f.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        if total > max {
+            return Err(too_big(max));
+        }
+        if total >= look_at {
+            look_at = total + LOOK_EVERY;
+            if free_bytes().await < SPARE {
+                return Err(disk_full());
+            }
+        }
+        f.write_all(&chunk).await.map_err(save_failed)?;
     }
-    f.flush().await.map_err(|e| e.to_string())?;
+    f.flush().await.map_err(save_failed)?;
     Ok(total)
 }
 
+/// The text fields of a form, and its file with the name it came with.
+type Upload = (HashMap<String, String>, Option<(Incoming, String)>);
+
 /// Read a multipart form: text fields into a map, the `file` field streamed into `incoming/`.
-async fn read_upload(mut mp: Multipart) -> Result<(HashMap<String, String>, Option<(PathBuf, String)>), String> {
+async fn read_upload(headers: &HeaderMap, mut mp: Multipart) -> Result<Upload, ApiErr> {
+    let got = take_upload(headers, &mut mp).await;
+    if got.is_err() {
+        // A browser only looks at the answer once it has sent everything. Hanging up on it would show
+        // "the upload stopped" instead of why, so let it finish for a while and keep none of it.
+        tokio::spawn(tokio::time::timeout(Duration::from_secs(60), async move {
+            while let Ok(Some(mut field)) = mp.next_field().await {
+                while let Ok(Some(_)) = field.chunk().await {}
+            }
+        }));
+    }
+    got
+}
+
+async fn take_upload(headers: &HeaderMap, mp: &mut Multipart) -> Result<Upload, ApiErr> {
+    let dir = uploads_dir().join("incoming");
+    let d = dir.clone();
+    let _ = tokio::task::spawn_blocking(move || sweep_incoming(&d)).await;
+    let max = load_settings().max_upload_mb.saturating_mul(MIB);
+    let len = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    if let Some(why) = wont_fit(len, max, free_bytes().await) {
+        return Err(why);
+    }
     let mut fields = HashMap::new();
-    let mut file: Option<(PathBuf, String)> = None;
-    while let Some(field) = mp.next_field().await.map_err(|e| format!("Bad multipart body: {e}"))? {
+    let mut file: Option<(Incoming, String)> = None;
+    while let Some(mut field) = mp.next_field().await.map_err(|_| cut_off())? {
         let name = field.name().unwrap_or("").to_string();
         if name == "file" {
             let fname = sanitize_filename(field.file_name().unwrap_or("upload.mp4"));
-            let dest = uploads_dir().join("incoming").join(format!("{}_{fname}", &Uuid::new_v4().simple().to_string()[..8]));
-            let n = save_field(field, &dest).await?;
-            if n == 0 {
-                let _ = tokio::fs::remove_file(&dest).await;
-                return Err("Uploaded file is empty".into());
+            let dest = Incoming(dir.join(format!("{}_{fname}", &Uuid::new_v4().simple().to_string()[..8])));
+            if save_field(field, &dest.0, max).await? == 0 {
+                return Err(bad("Uploaded file is empty"));
             }
             file = Some((dest, fname));
         } else {
-            fields.insert(name, field.text().await.unwrap_or_default());
+            let mut text = Vec::new();
+            while let Some(chunk) = field.chunk().await.map_err(|_| cut_off())? {
+                text.extend_from_slice(&chunk);
+                if text.len() > FIELD_MAX {
+                    return Err(bad("One of the words sent with the file is far too long."));
+                }
+            }
+            fields.insert(name, String::from_utf8_lossy(&text).into_owned());
         }
     }
     Ok((fields, file))
 }
 
-async fn move_into(src: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
-    tokio::fs::create_dir_all(dir).await.map_err(|e| e.to_string())?;
+async fn move_into(src: Incoming, dir: &Path, name: &str) -> Result<PathBuf, ApiErr> {
+    tokio::fs::create_dir_all(dir).await.map_err(save_failed)?;
     let dest = dir.join(name);
-    if tokio::fs::rename(src, &dest).await.is_err() {
-        tokio::fs::copy(src, &dest).await.map_err(|e| e.to_string())?;
-        let _ = tokio::fs::remove_file(src).await;
+    if tokio::fs::rename(&src.0, &dest).await.is_err()
+        && let Err(e) = tokio::fs::copy(&src.0, &dest).await
+    {
+        let _ = tokio::fs::remove_file(&dest).await;
+        return Err(save_failed(e));
     }
     Ok(dest)
 }
 
-async fn api_ref_upload(mp: Multipart) -> ApiResult {
-    let (f, file) = read_upload(mp).await.map_err(bad)?;
+async fn api_ref_upload(headers: HeaderMap, mp: Multipart) -> ApiResult {
+    let (f, file) = read_upload(&headers, mp).await?;
     let (tmp, fname) = file.ok_or_else(|| bad("Attach a video file"))?;
     let cslug = slugify(f.get("channel_slug").map(String::as_str).unwrap_or(""));
-    let dest = move_into(&tmp, &uploads_dir().join("references").join(&cslug), &format!("ref_{}_{fname}", &Uuid::new_v4().simple().to_string()[..8])).await.map_err(bad)?;
+    let dest = move_into(tmp, &uploads_dir().join("references").join(&cslug), &format!("ref_{}_{fname}", &Uuid::new_v4().simple().to_string()[..8])).await?;
     let job = jobs::enqueue(
         "reference_clone",
         &cslug,
@@ -654,12 +783,12 @@ async fn api_get_clip(AxPath(id): AxPath<String>) -> ApiResult {
     ok(json!({"clip": clip_json(&c)}))
 }
 
-async fn api_import_clip(mp: Multipart) -> ApiResult {
-    let (f, file) = read_upload(mp).await.map_err(bad)?;
+async fn api_import_clip(headers: HeaderMap, mp: Multipart) -> ApiResult {
+    let (f, file) = read_upload(&headers, mp).await?;
     let (tmp, fname) = file.ok_or_else(|| bad("Attach a video file"))?;
     let cslug = slugify(f.get("channel_slug").map(String::as_str).unwrap_or("starter"));
     let clip_id = learning::new_clip_id(&cslug);
-    let src = move_into(&tmp, &uploads_dir().join("sources").join(&cslug), &format!("{clip_id}_{fname}")).await.map_err(bad)?;
+    let src = move_into(tmp, &uploads_dir().join("sources").join(&cslug), &format!("{clip_id}_{fname}")).await?;
     let get = |k: &str, d: &str| f.get(k).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| d.to_string());
     let payload = json!({
         "clip_id": clip_id,
@@ -686,18 +815,61 @@ fn def_reedit() -> String {
     "RE_EDIT".into()
 }
 
+/// Stop everything lined up for a clip. Returns the accounts where it is out, or may still go out.
+async fn stop_posts(clip_id: String) -> Vec<String> {
+    // Nobody knows whether these went out, so there is nothing to take back, only something to check.
+    let unsure = |p: &db::ScheduledPost| p.status == "unknown" || (p.status == "failed" && p.last_error.contains("before you try again"));
+    let live: Vec<_> = db::scheduled_posts_in(&["scheduled", "ready", "handed", "posting", "unknown", "failed"])
+        .into_iter()
+        .filter(|p| p.clip_id == clip_id && (p.status != "failed" || unsure(p)))
+        .collect();
+    let stopped = futures_util::future::join_all(live.iter().map(|p| async move {
+        !unsure(p)
+            && match posting::cancel(&p.id).await {
+                Ok(()) => true,
+                // Somebody else took it off first, or "Throw away" was tapped twice.
+                Err(_) if db::get_scheduled_post(&p.id).is_none() => true,
+                Err(e) => {
+                    tracing::warn!(post = %p.id, "a thrown away clip may still go out: {e}");
+                    false
+                }
+            }
+    }))
+    .await;
+    let mut names: Vec<String> = Vec::new();
+    for (p, _) in live.iter().zip(stopped).filter(|(_, ok)| !ok) {
+        let name = db::get_social_account(&p.account_id).map_or("an account you removed".to_string(), |a| a.account_name);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Asking for a change to a clip that was thrown away means the person wants it back. This has to
+/// happen before the change is queued: a new version of a thrown away clip stays thrown away.
+fn bring_back(clip: &ClipRecord) -> Result<(), ApiErr> {
+    if clip.status == "trashed" {
+        db::upsert_clip(&ClipRecord { status: "pending".into(), ..clip.clone() }).map_err(bad)?;
+    }
+    Ok(())
+}
+
 async fn api_critique(AxPath(clip_id): AxPath<String>, Json(body): Json<CritiqueReq>) -> ApiResult {
     let clip = db::get_clip(&clip_id).ok_or_else(|| not_found("Clip not found"))?;
     let verdict = body.verdict.to_uppercase();
     match verdict.as_str() {
         "APPROVE" | "TRASH" => {
             learning::apply_verdict(&clip_id, &verdict, body.critique.trim()).map_err(bad)?;
-            ok(json!({"ok": true, "clip": clip_json(&db::get_clip(&clip_id).unwrap_or(clip))}))
+            // On its own task, so closing the page straight after doesn't leave half of them lined up.
+            let still_up = if verdict == "TRASH" { tokio::spawn(stop_posts(clip_id.clone())).await.map_err(|e| bad(e.to_string()))? } else { Vec::new() };
+            ok(json!({"ok": true, "clip": clip_json(&db::get_clip(&clip_id).unwrap_or(clip)), "still_up": still_up}))
         }
         "RE_EDIT" => {
             if body.critique.trim().is_empty() {
                 return Err(bad("Write what needs fixing (e.g. 'music too loud')"));
             }
+            bring_back(&clip)?;
             let job = jobs::enqueue(
                 "critique",
                 &clip.channel_slug,
@@ -745,6 +917,7 @@ async fn api_manual_edit(AxPath(clip_id): AxPath<String>, Json(body): Json<Manua
     if !body.plan.is_object() {
         return Err(bad("plan must be an object"));
     }
+    bring_back(&clip)?;
     let note = if body.note.trim().is_empty() { "Manual timeline / crop edit".to_string() } else { body.note.trim().to_string() };
     let job = jobs::enqueue("manual_edit", &clip.channel_slug, &clip_id, json!({"clip_id": clip_id, "plan": body.plan, "note": note})).await.map_err(bad)?;
     accepted(json!({"ok": true, "job": job}))
@@ -1122,15 +1295,90 @@ struct UpdateProvidersReq {
     updates: HashMap<String, String>,
 }
 
-async fn api_save_providers(Json(body): Json<UpdateProvidersReq>) -> ApiResult {
+/// Settings that name a program to run, or where updates come from. Whoever can change one can run
+/// anything on this computer, so being signed in from somewhere else isn't enough.
+pub const THIS_PC_ONLY: &[&str] = &["WHISPER_CPP_BIN", "CHROME_BINARY_PATH", "UPDATE_REPO"];
+
+/// Did this come from the computer CutLoop runs on? A tunnel or proxy on the same computer also
+/// connects from here, but it passes on who is really asking or the outside address they used.
+fn from_this_pc(ip: &str, headers: &HeaderMap) -> bool {
+    let here = |v: &str| v == "localhost" || v.parse::<std::net::IpAddr>().is_ok_and(|a| a.to_canonical().is_loopback());
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).map(crate::util::host_without_port);
+    let passed_on = ["cf-connecting-ip", "cf-ray", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded"].iter().any(|h| headers.contains_key(*h));
+    here(ip) && !passed_on && host.is_none_or(|h| here(&h))
+}
+
+/// The settings in `updates` that would change something only this computer may change. A form that
+/// sends the old value along is fine.
+fn locked_changes(s: &Settings, updates: &HashMap<String, String>) -> Vec<&'static str> {
+    let now = |k: &str| match k {
+        "WHISPER_CPP_BIN" => &s.whisper_cpp_bin,
+        "CHROME_BINARY_PATH" => &s.chrome_binary_path,
+        _ => &s.update_repo,
+    };
+    THIS_PC_ONLY.iter().copied().filter(|k| updates.get(*k).is_some_and(|v| v.trim() != now(k))).collect()
+}
+
+/// Same scheme, host and port. Comparing the text would let `api.openai.com.example.net` pass.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a.trim()), reqwest::Url::parse(b.trim())) {
+        (Ok(x), Ok(y)) if x.origin().is_tuple() && y.origin().is_tuple() => x.origin() == y.origin(),
+        _ => a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/'),
+    }
+}
+
+/// The keys CutLoop fills in for programs on this computer that don't need one.
+fn real_key(k: &str) -> bool {
+    !matches!(k.trim(), "" | "ollama" | "local")
+}
+
+/// What has to change along with a new AI choice. A saved key stays with the address it was saved
+/// for: a new address without its own key gets none. And picking another writing AI undoes the one
+/// picked on the front page, which would win otherwise. Returns the keys that were dropped.
+pub fn settle_ai_choice(s: &Settings, updates: &mut HashMap<String, String>) -> Vec<&'static str> {
+    let homes = [
+        ("EDITOR_BASE_URL", &s.editor_base_url, "EDITOR_API_KEY", &s.editor_api_key),
+        ("VISION_BASE_URL", &s.vision_base_url, "VISION_API_KEY", &s.vision_api_key),
+        ("TEACHER_BASE_URL", &s.teacher_base_url, "TEACHER_API_KEY", &s.teacher_api_key),
+        ("OPENPIPE_BASE_URL", &s.openpipe_base_url, "OPENPIPE_API_KEY", &s.openpipe_api_key),
+        ("STT_BASE_URL", &s.stt_base_url, "STT_API_KEY", &s.stt_api_key),
+        ("TTS_BASE_URL", &s.tts_base_url, "TTS_API_KEY", &s.tts_api_key),
+        ("ZERNIO_BASE_URL", &s.zernio_base_url, "ZERNIO_API_KEY", &s.zernio_api_key),
+        ("IMAGE_GEN_BASE_URL", &s.image_gen_base_url, "IMAGE_GEN_API_KEY", &s.image_gen_api_key),
+    ];
+    let mut dropped = Vec::new();
+    for (url, old_url, key, old_key) in homes {
+        let moved = updates.get(url).is_some_and(|v| !same_origin(v, old_url));
+        if moved && real_key(old_key) && updates.get(key).is_none_or(|k| k.trim().is_empty()) {
+            updates.insert(key.into(), String::new());
+            dropped.push(key);
+        }
+    }
+    let other = |k: &str, old: &str| updates.get(k).is_some_and(|v| v.trim().trim_end_matches('/') != old.trim_end_matches('/'));
+    if other("EDITOR_PROVIDER", &s.editor_provider) || other("EDITOR_BASE_URL", &s.editor_base_url) || other("EDITOR_MODEL", &s.editor_model) {
+        updates.insert("WRITER".into(), String::new());
+    }
+    dropped
+}
+
+async fn api_save_providers(headers: HeaderMap, Extension(ClientIp(ip)): Extension<ClientIp>, Json(body): Json<UpdateProvidersReq>) -> ApiResult {
     let allowed: HashSet<&str> = PROVIDER_KEYS.iter().copied().collect();
     let rejected: Vec<String> = body.updates.keys().filter(|k| !allowed.contains(k.as_str())).cloned().collect();
-    let filtered: HashMap<String, String> = body.updates.into_iter().filter(|(k, _)| allowed.contains(k.as_str())).collect();
+    let mut filtered: HashMap<String, String> = body.updates.into_iter().filter(|(k, _)| allowed.contains(k.as_str())).collect();
+    let s = load_settings();
+    let locked = locked_changes(&s, &filtered);
+    if !locked.is_empty() && !from_this_pc(&ip, &headers) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            format!("Nothing was saved. {} can only be changed on the computer CutLoop runs on. Open CutLoop there, or change it in the .env file.", locked.join(" and ")),
+        ));
+    }
+    let dropped = settle_ai_choice(&s, &mut filtered);
     save_env_updates(&filtered).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     telemetry::invalidate_model_cache().await;
     let mut keys: Vec<&String> = filtered.keys().collect();
     keys.sort();
-    ok(json!({"ok": true, "updated_keys": keys, "rejected_keys": rejected, "restart_needed": filtered.keys().any(|k| ["QUEUE_BACKEND", "MAX_CONCURRENT_WORKERS", "REDIS_URL", "MAX_UPLOAD_MB", "VIDEO_ENCODER"].contains(&k.as_str()))}))
+    ok(json!({"ok": true, "updated_keys": keys, "rejected_keys": rejected, "cleared_keys": dropped, "restart_needed": filtered.keys().any(|k| ["QUEUE_BACKEND", "MAX_CONCURRENT_WORKERS", "REDIS_URL", "VIDEO_ENCODER"].contains(&k.as_str()))}))
 }
 
 #[derive(Deserialize)]
@@ -1144,14 +1392,23 @@ struct TestProvReq {
 
 async fn api_test_provider(Json(body): Json<TestProvReq>) -> ApiResult {
     let s = load_settings();
-    let key = if !body.api_key.trim().is_empty() && body.api_key.trim() != "local" {
-        body.api_key.trim().to_string()
-    } else if body.role == "vision" || body.base_url.trim_end_matches('/') == s.vision_base_url.trim_end_matches('/') {
-        s.vision_api_key
-    } else {
-        s.editor_api_key
+    let typed = body.api_key.trim();
+    if !typed.is_empty() && typed != "local" {
+        return ok(probe_endpoint(&body.base_url, typed).await);
+    }
+    // A saved key only ever goes back to the address it was saved for.
+    let (editor, vision) = ((&s.editor_base_url, &s.editor_api_key), (&s.vision_base_url, &s.vision_api_key));
+    let saved = match body.role.as_str() {
+        "vision" => vec![vision],
+        "editor" => vec![editor],
+        _ => vec![editor, vision],
     };
-    ok(probe_endpoint(&body.base_url, &key).await)
+    let key = saved.iter().find(|(url, _)| same_origin(url, &body.base_url)).map(|(_, k)| k.as_str());
+    let mut v = probe_endpoint(&body.base_url, key.unwrap_or("")).await;
+    if key.is_none_or(|k| !real_key(k)) && matches!(v["status"].as_u64(), Some(401 | 403)) {
+        v["error"] = json!("This address needs its own key. Paste it, then test again.");
+    }
+    ok(v)
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,21 +1464,15 @@ async fn api_assets(Query(q): Query<AssetQuery>) -> ApiResult {
     ok(json!({"assets": list}))
 }
 
-async fn api_asset_upload(mp: Multipart) -> ApiResult {
-    let (f, file) = read_upload(mp).await.map_err(bad)?;
+async fn api_asset_upload(headers: HeaderMap, mp: Multipart) -> ApiResult {
+    let (f, file) = read_upload(&headers, mp).await?;
     let (tmp, fname) = file.ok_or_else(|| bad("Attach an audio file"))?;
     let kind = f.get("kind").cloned().unwrap_or_else(|| "bgm".into());
     let ch = f.get("channel_slug").cloned().unwrap_or_default();
-    let dest = match audio_lib::upload_destination(&kind, if ch.is_empty() { None } else { Some(ch.as_str()) }, &fname) {
-        Ok(d) => d,
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(bad(e));
-        }
-    };
+    let dest = audio_lib::upload_destination(&kind, if ch.is_empty() { None } else { Some(ch.as_str()) }, &fname).map_err(bad)?;
     let parent = dest.parent().map(Path::to_path_buf).unwrap_or_default();
     let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(fname);
-    move_into(&tmp, &parent, &name).await.map_err(bad)?;
+    move_into(tmp, &parent, &name).await?;
     ok(json!({"ok": true, "assets": audio_lib::list_assets(if ch.is_empty() { None } else { Some(ch.as_str()) })}))
 }
 
@@ -1281,13 +1532,13 @@ async fn api_vod_url(Json(b): Json<VodUrlReq>) -> ApiResult {
     accepted(json!({"ok": true, "vod": vod, "job": job}))
 }
 
-async fn api_vod_upload(mp: Multipart) -> ApiResult {
-    let (f, file) = read_upload(mp).await.map_err(bad)?;
+async fn api_vod_upload(headers: HeaderMap, mp: Multipart) -> ApiResult {
+    let (f, file) = read_upload(&headers, mp).await?;
     let (tmp, fname) = file.ok_or_else(|| bad("Attach a long-form video file"))?;
     let ch = slugify(f.get("channel_slug").map(String::as_str).unwrap_or("starter"));
     ensure_channel_vault(&ch, &ch, "General", "vod_clip", &[], "full_action");
     let vod = harvester::create_vod(&ch, "", "", f.get("title").map(String::as_str).filter(|t| !t.is_empty()).unwrap_or(&fname)).map_err(bad)?;
-    let dest = move_into(&tmp, &harvester::vod_dir(&ch), &format!("{}_{fname}", vod.id)).await.map_err(bad)?;
+    let dest = move_into(tmp, &harvester::vod_dir(&ch), &format!("{}_{fname}", vod.id)).await?;
     let mut v = vod.clone();
     v.source_path = dest.to_string_lossy().to_string();
     db::upsert_vod(&v).map_err(bad)?;
@@ -1457,9 +1708,10 @@ async fn api_publish_push(AxPath(clip_id): AxPath<String>, Json(b): Json<PushReq
 /// Default request-body cap: JSON routes never buffer more than 2 MB into RAM.
 pub const JSON_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
-/// Large streaming-upload cap (`MAX_UPLOAD_MB`, default 8 GB) for multipart upload routes only.
+/// For upload routes that don't go through `read_upload`, which counts for itself. Those hold the
+/// whole file in memory (a voice note, a zip of notes), so `MAX_UPLOAD_MB` would let one fill it.
 pub fn upload_body_limit() -> DefaultBodyLimit {
-    DefaultBodyLimit::max((load_settings().max_upload_mb as usize).saturating_mul(1024 * 1024))
+    DefaultBodyLimit::max(64 * MIB as usize)
 }
 
 pub fn build_router() -> Router {
@@ -1489,9 +1741,9 @@ pub fn build_router() -> Router {
         .route("/api/channels/{slug}", put(api_update_channel_meta))
         .route("/api/channels/{slug}/profile", put(api_update_profile))
         .route("/api/references/url", post(api_ref_url))
-        .route("/api/references/upload", post(api_ref_upload).layer(upload_body_limit()))
+        .route("/api/references/upload", post(api_ref_upload).layer(DefaultBodyLimit::disable()))
         .route("/api/clips", get(api_list_clips))
-        .route("/api/clips/import", post(api_import_clip).layer(upload_body_limit()))
+        .route("/api/clips/import", post(api_import_clip).layer(DefaultBodyLimit::disable()))
         .route("/api/clips/{id}", get(api_get_clip))
         .route("/api/clips/{id}/critique", post(api_critique))
         .route("/api/clips/{id}/versions", get(api_versions))
@@ -1516,11 +1768,11 @@ pub fn build_router() -> Router {
         .route("/api/providers", get(api_get_providers).post(api_save_providers))
         .route("/api/providers/test", post(api_test_provider))
         .route("/api/assets", get(api_assets).delete(api_asset_delete))
-        .route("/api/assets/upload", post(api_asset_upload).layer(upload_body_limit()))
+        .route("/api/assets/upload", post(api_asset_upload).layer(DefaultBodyLimit::disable()))
         .route("/api/assets/file", get(api_asset_file))
         .route("/api/vods", get(api_vods))
         .route("/api/vods/url", post(api_vod_url))
-        .route("/api/vods/upload", post(api_vod_upload).layer(upload_body_limit()))
+        .route("/api/vods/upload", post(api_vod_upload).layer(DefaultBodyLimit::disable()))
         .route("/api/vods/{id}", get(api_vod))
         .route("/api/vods/{id}/render", post(api_vod_render))
         .route("/api/publish/{id}", get(api_publish_get).put(api_publish_save))
@@ -1553,6 +1805,53 @@ pub fn build_router() -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_belongs_to_one_origin() {
+        let home = "https://api.openai.com/v1";
+        for same in ["https://api.openai.com/v1/", "https://API.openai.com:443/other", " https://api.openai.com "] {
+            assert!(same_origin(same, home), "{same}");
+        }
+        for other in ["https://api.openai.com.evil.example/v1", "https://api.openai.com@evil.example/v1", "http://api.openai.com/v1", "https://api.openai.com:8443/v1", "", "nonsense"] {
+            assert!(!same_origin(other, home), "{other}");
+        }
+        assert!(same_origin("antigravity://local", "antigravity://local") && same_origin("", ""));
+    }
+
+    #[test]
+    fn only_this_computer_counts_as_this_computer() {
+        let with = |h: &[(&'static str, &str)]| h.iter().map(|(k, v)| (header::HeaderName::from_static(k), v.parse().unwrap())).collect::<HeaderMap>();
+        assert!(from_this_pc("127.0.0.1", &with(&[("host", "localhost:8420")])));
+        assert!(from_this_pc("::1", &with(&[("host", "[::1]:8420")])));
+        assert!(from_this_pc("::ffff:127.0.0.1", &with(&[])));
+        for (ip, h) in [
+            ("192.168.1.20", with(&[("host", "192.168.1.5:8420")])),
+            ("local", with(&[])),
+            // Tunnels and proxies on this computer, which connect from 127.0.0.1 themselves.
+            ("127.0.0.1", with(&[("host", "localhost:8420"), ("cf-connecting-ip", "8.8.8.8")])),
+            ("127.0.0.1", with(&[("host", "localhost:8420"), ("x-forwarded-for", "127.0.0.1")])),
+            ("127.0.0.1", with(&[("host", "clips.example.com")])),
+        ] {
+            assert!(!from_this_pc(ip, &h), "{ip} {h:?}");
+        }
+    }
+
+    #[test]
+    fn uploads_are_turned_away_before_they_start() {
+        let code = |len, max, free| wont_fit(len, max, free).map(|e| e.0.status());
+        assert!(code(8 * GIB, 8 * GIB, 100 * GIB).is_none());
+        assert_eq!(code(9 * GIB, 8 * GIB, 100 * GIB), Some(StatusCode::PAYLOAD_TOO_LARGE));
+        assert_eq!(code(9 * GIB, 64 * GIB, 9 * GIB), Some(StatusCode::INSUFFICIENT_STORAGE));
+        assert_eq!(code(0, 64 * GIB, GIB / 2), Some(StatusCode::INSUFFICIENT_STORAGE), "no length sent, but the disk is already full");
+        assert_eq!((size_text(16 * MIB), size_text(3 * GIB / 2)), ("16 MB".to_string(), "1.5 GB".to_string()));
+    }
+
+    #[test]
+    fn the_upload_limit_is_only_told_to_someone_signed_in() {
+        assert!(status_view(true, false, 8192).get("upload_max_mb").is_none());
+        assert_eq!(status_view(true, true, 8192)["upload_max_mb"], 8192);
+        assert_eq!((upload_limit_mb(8192, true), upload_limit_mb(8192, false), upload_limit_mb(16, true)), (95, 8192, 16));
+    }
 
     #[test]
     fn range_parsing() {
