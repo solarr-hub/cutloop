@@ -42,22 +42,26 @@
   });
 
   let loading = false, again = false;
-  const load = guard(async () => {
+  let saved = 0;                      // ratings the server has taken
+  async function refresh() {
     if (loading) { again = true; return; }
     loading = true;
     try {
-      const w = await api(`/api/wall?channel=${encodeURIComponent(store.get("cl.channel") || "")}`);
+      const at = saved, w = await api(`/api/wall?channel=${encodeURIComponent(store.get("cl.channel") || "")}`);
       if (w.first_time) return location.replace("/start");
-      P = await api(`/api/wall/posting?channel=${encodeURIComponent(w.channel)}`);
-      show(w);
+      const p = await api(`/api/wall/posting?channel=${encodeURIComponent(w.channel)}`);
+      if (at !== saved) { again = true; return; }  // asked before the latest rating, so it would bring that card back
+      P = p; show(w);
     }
     finally { loading = false; if (again) { again = false; setTimeout(load, 200); } }
-  });
+  }
+  const load = guard(refresh);
   let soonT;
   const soon = () => { clearTimeout(soonT); soonT = setTimeout(load, 350); };
 
   function show(w) {
     W = w;
+    if (cur && !cur.found) cur = find(key(cur)) || cur;  // same moment, new object
     live.clear();
     for (const j of w.jobs) live.set(j.id, j);
     if (stream && !w.vods.some((v) => v.id === stream)) stream = "";
@@ -246,10 +250,12 @@
 
   // ------------------------------------------------------------ teaching
   const find = (k) => W.moments.find((m) => key(m) === k);
+  // The wall may have been refreshed while an answer was on its way, so write to the card that's there now too.
+  const mark = (m, to) => { saved++; Object.assign(m, to); Object.assign(find(key(m)) || {}, to); };
   async function judge(m, verdict, extra = {}) {
     const d = await api("/api/wall/judge", { vod_id: m.vod_id, start: m.start, end: m.end, verdict, reasons: extra.reasons || [], note: extra.note || "" });
     const fresh = m.state === "new";
-    m.state = verdict === "clear" ? "new" : verdict; m.reasons = d.understood; m.note = extra.note || "";
+    mark(m, { state: verdict === "clear" ? "new" : verdict, reasons: d.understood, note: extra.note || "" });
     if (verdict === "clear") taught = Math.max(0, taught - 1); else if (fresh) taught++;
     W.taste = d.taste;
     return d;
@@ -260,13 +266,13 @@
     then?.(); draw();
   }
   async function finishAsk(k, note) {
-    const a = asking.get(k), m = find(k); if (!a || !m) return;
+    const a = asking.get(k), m = find(k) || (isOpen(k) && cur); if (!a || !m) return;
     a.note = note.trim();
     let d;
     if (a.reasons.length || a.note) d = await judge(m, "bad", a);
     if (d?.note_missed && a.reasons.length) toast("Saved. I didn't follow the words, but I got the reasons you tapped.", 6000);
     else if (d?.understood.length) toast(`Got it: ${reasonNames(d.understood).toLowerCase()}.`);
-    if (d?.note_missed && !a.reasons.length) { a.missed = true; if (D.open && cur === m) reasonsBox(); else draw(); return false; }
+    if (d?.note_missed && !a.reasons.length) { a.missed = true; if (isOpen(k)) reasonsBox(); else draw(); return false; }
     asking.delete(k);
     return true;
   }
@@ -297,7 +303,7 @@
   async function make(m, s, e, layout) {
     const d = await api("/api/wall/make", { vod_id: m.vod_id, start: s, end: e, from: [m.start, m.end], layout });
     if (m.state === "new" && !m.found) taught++;  // a search result isn't a pick, so nothing was learned
-    m.state = "good"; m.clip_id = d.clip_id;
+    mark(m, { state: "good", clip_id: d.clip_id });
     live.set(d.job_id, { id: d.job_id, kind: "import_render", clip_id: d.clip_id, status: "queued", pct: 0, text: "" });
     toast("Making it. It'll show up under Finished."); soon();
   }
@@ -324,6 +330,7 @@
   // ------------------------------------------------------------ big player: watch, trim, rate, next
   const D = $("player"), V = $("pv");
   let cur = null, a = 0, b = 0, pask = null;
+  const isOpen = (k) => !!cur && key(cur) === k;
   function open(m) {
     stopHover(); cur = m; a = m.start; b = m.end; pask = asking.get(key(m)) || null;
     const dur = W.vods.find((v) => v.id === m.vod_id)?.duration || m.end + 30, lo = Math.max(0, m.start - 30), hi = Math.min(dur, m.end + 30);
@@ -355,29 +362,31 @@
       await judge(cur, "clear");
       asking.delete(k);
       // The player may have been closed or moved on while waiting.
-      if (cur && key(cur) === k) { pask = null; reasonsBox(); }
+      if (isOpen(k)) { pask = null; reasonsBox(); }
       draw();
     }
     if (act === "done") return pdone();
   }));
-  const pdone = async () => { if (await finishAsk(key(cur), $("pReasons").querySelector("input").value)) next(1); };
+  const pdone = async () => { const k = key(cur); if (await finishAsk(k, $("pReasons").querySelector("input").value)) { if (isOpen(k)) next(1); else draw(); } };
   function close() { D.close(); }
   D.addEventListener("close", () => { V.pause(); if (cur) draw(); cur = null; });
   $("pClose").addEventListener("click", close);
   function next(dir) {
     if (!cur) return;
     if (cur.found) return close();
-    const list = W.moments.filter((m) => (!stream || m.vod_id === stream) && (m === cur || m.state === (tab === "clips" ? "new" : tab))).sort((x, y) => (y.score ?? 0) - (x.score ?? 0) || x.start - y.start);
-    const i = list.indexOf(cur), n = list[i + dir] || (dir > 0 && cur.state !== tab ? list.find((m) => m !== cur) : null);
+    const pile = ["good", "bad"].includes(tab) ? tab : "new";
+    // The open one is always in the list, even when a refresh took it off the wall.
+    const list = [cur, ...W.moments.filter((m) => (!stream || m.vod_id === stream) && !isOpen(key(m)) && m.state === pile)].sort((x, y) => (y.score ?? 0) - (x.score ?? 0) || x.start - y.start);
+    const i = list.indexOf(cur), n = list[i + dir] || (dir > 0 && cur.state !== pile ? list.find((m) => m !== cur) : null);
     if (n) open(n); else { close(); toast("That's all of them."); }
   }
   // One press at a time, so a double click can't make two clips. The player may be closed or moved on while it's sending.
   // It stays locked a moment longer, or the second click of a quick double click would land on the next clip.
   let sending = false;
   const once = (fn) => guard(async () => { if (sending || !cur) return; sending = true; try { await fn(cur); } finally { setTimeout(() => { sending = false; }, 350); } });
-  const pBad = once(async (m) => { if (pask || m.found) return; await judge(m, "bad"); const box = { reasons: [], note: "" }; asking.set(key(m), box); if (cur !== m) return draw(); pask = box; reasonsBox(); $("pReasons").scrollIntoView({ block: "nearest" }); });
-  const pGood = once(async (m) => { if (m.found) return; asking.delete(key(m)); await judge(m, "good"); if (cur === m) next(1); else draw(); });
-  const pMake = once(async (m) => { asking.delete(key(m)); await make(m, a, b, document.querySelector("[name=layout]:checked").value); if (cur === m) next(1); });
+  const pBad = once(async (m) => { if (pask || m.found) return; await judge(m, "bad"); const box = { reasons: [], note: "" }; asking.set(key(m), box); if (!isOpen(key(m))) return draw(); pask = box; reasonsBox(); $("pReasons").scrollIntoView({ block: "nearest" }); });
+  const pGood = once(async (m) => { if (m.found) return; asking.delete(key(m)); await judge(m, "good"); if (isOpen(key(m))) next(1); else draw(); });
+  const pMake = once(async (m) => { asking.delete(key(m)); await make(m, a, b, document.querySelector("[name=layout]:checked").value); if (isOpen(key(m))) next(1); });
   $("pBad").addEventListener("click", pBad); $("pGood").addEventListener("click", pGood); $("pMake").addEventListener("click", pMake);
   const playIcon = () => $("pPlay").classList.toggle("paused", V.paused);
   $("pPlay").addEventListener("click", () => (V.paused ? V.play().catch(() => {}) : V.pause()));
