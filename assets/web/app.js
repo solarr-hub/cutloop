@@ -196,11 +196,15 @@
         loadSystem();
       }
       if (j.kind === "publish_package" && j.clip_id === S.selectedClipId) loadPublish(true);
-      if (j.kind === "vod_harvest") loadVods();
+      if (["vod_harvest", "vod_autopilot"].includes(j.kind)) loadVods();
       if (j.kind === "reference_clone") loadChannels();
     } else if (d.status === "failed") {
       if (j.kind === "manual_edit" && j.clip_id === pane.edit.id) pane.edit.sent = false; // still only on this page
       toast(`❌ ${j.kind} failed: ${(d.error || d.text || "").slice(0, 160)}`, 7000);
+      loadSystem();
+    } else if (d.status === "cancelled") {
+      if (j.kind === "manual_edit" && j.clip_id === pane.edit.id) pane.edit.sent = false;
+      if (["vod_harvest", "vod_autopilot"].includes(j.kind)) loadVods();
       loadSystem();
     }
   }
@@ -215,9 +219,9 @@
 
   function showInlineJob(j) {
     const box = $("revJob");
-    if (j.status === "done" || j.status === "failed") {
+    if (["done", "failed", "cancelled"].includes(j.status)) {
       box.querySelector(".bar > span").style.width = "100%";
-      box.querySelector(".sub").textContent = j.status === "done" ? `✅ ${j.progress_text}` : `❌ ${j.error || j.progress_text}`;
+      box.querySelector(".sub").textContent = j.status === "done" ? `✅ ${j.progress_text}` : j.status === "cancelled" ? "Stopped" : `❌ ${j.error || j.progress_text}`;
       setTimeout(() => box.classList.add("hidden"), 4000);
       return;
     }
@@ -235,9 +239,9 @@
     $("topJobsTag").className = `tag ${active ? "tag-sky" : ""}`;
     $("jobsList").innerHTML = list.length
       ? list.map((j) => {
-          const cls = j.status === "done" ? "tag-green" : j.status === "failed" || j.status === "interrupted" ? "tag-red" : "tag-sky";
+          const cls = j.status === "done" ? "tag-green" : j.status === "failed" || j.status === "interrupted" ? "tag-red" : j.status === "cancelled" ? "" : "tag-sky";
           const pct = j.status === "done" ? 100 : clamp(j.progress_pct || 0, 0, 100);
-          const retry = j.status === "failed" || j.status === "interrupted" ? `<button class="btn btn-sm" data-retry="${esc(j.id)}" type="button">↻ Retry</button>` : "";
+          const retry = ["failed", "interrupted", "cancelled"].includes(j.status) ? `<button class="btn btn-sm" data-retry="${esc(j.id)}" type="button">↻ Retry</button>` : "";
           return `<div class="item">
             <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;"><strong>${esc(j.kind)} · ${esc(j.channel_slug || "")}${j.clip_id ? ` · <span class="mono">${esc(j.clip_id)}</span>` : ""}</strong><span style="display:flex;gap:6px;align-items:center;">${retry}<span class="tag ${cls}">${esc(j.status)}</span></span></div>
             ${j.status === "running" || j.status === "queued" ? `<div class="jbar" style="margin-top:6px;"><span style="width:${pct}%"></span></div>` : ""}
@@ -449,7 +453,7 @@
     if ($("chTone") && c.tone) $("chTone").value = c.tone;
     if ($("chDefaultPack") && c.default_pack_id) $("chDefaultPack").value = c.default_pack_id;
     $("chPipeline").value = c.pipeline || "vod_clip";
-    $("chLayout").value = c.profile?.layout?.default_mode || "full_action";
+    $("chLayout").value = c.profile?.layout?.default_mode || "auto";
     const plats = new Set(c.platforms || []);
     document.querySelectorAll(".ch-plat-cb").forEach((cb) => { cb.checked = plats.size ? plats.has(cb.value) : true; });
     $("chName").focus();
@@ -654,6 +658,7 @@
     $("vodDetail").classList.remove("hidden");
     $("vodTitle").textContent = v.title || v.id;
     const sig = v.signals || {};
+    $("vodNote").textContent = v.status === "failed" ? sig.error || "" : sig.note || "";
     $("vodMeta").textContent = `${v.channel_slug} · ${fmtTs(v.duration_sec)} · heatmap ${sig.has_heatmap ? "yes" : "no"} · transcript ${sig.transcript?.words ? `${sig.transcript.words} words` : "no"} · status ${v.status}`;
     const vid = $("vodVideo");
     const src = `/media/vod/${encodeURIComponent(v.id)}`;
@@ -669,7 +674,7 @@
             <div class="reasons">${(c.reasons || []).map((r) => `<span class="tag">${esc(r)}</span>`).join("")}</div>
             ${c.snippet ? `<div class="sub" style="margin-top:4px;">“${esc(c.snippet)}”</div>` : ""}
           </div></div>`).join("")
-      : `<div class="item sub">${v.status === "ready" ? "No candidates found." : "Analysis in progress…"}</div>`;
+      : `<div class="item sub">${v.status === "ready" ? "No candidates found." : v.status === "failed" ? "This scan didn't finish." : "Analysis in progress…"}</div>`;
   }
   $("vodCandidates").addEventListener("click", (e) => { const b = e.target.closest("[data-seek]"); if (b) { const vid = $("vodVideo"); vid.currentTime = Number(b.dataset.seek); vid.play().catch(() => {}); } });
   $("vodCandidates").addEventListener("change", (e) => {
@@ -677,10 +682,14 @@
     if (b && t) { if (b.checked) t.add(b.dataset.at); else t.delete(b.dataset.at); }
   });
   $("btnVodRender").addEventListener("click", async () => {
-    const idx = [...document.querySelectorAll("[data-cand]:checked")].map((c) => Number(c.dataset.cand));
-    if (!idx.length) return toast("Tick at least one window");
+    const id = S.selectedVodId, ticked = new Set([...document.querySelectorAll("[data-cand]:checked")].map((c) => c.dataset.at));
+    if (!ticked.size) return toast("Tick at least one window");
     try {
-      const r = await api(`/api/vods/${S.selectedVodId}/render`, { method: "POST", body: JSON.stringify({ indices: idx, layout_mode: $("vodLayout").value }) });
+      // The list may have been sorted again since it was drawn, so ask where those moments are now.
+      const now = ((await api("/api/vods")).vods || []).find((v) => v.id === id);
+      const picked = (now?.candidates || []).filter((c) => ticked.has(candAt(c)));
+      if (picked.length < ticked.size) { loadVods(); return toast("The list of moments just changed. Check your ticks and try again."); }
+      const r = await api(`/api/vods/${id}/render`, { method: "POST", body: JSON.stringify({ indices: picked.map((c) => c.index), moments: picked.map((c) => ({ start: c.start, end: c.end })), layout_mode: $("vodLayout").value }) });
       toast(`Queued ${r.queued.length} Short render(s) — they land in Clip Review`);
     } catch (err) { toast(err.message); }
   });
@@ -1586,7 +1595,8 @@
   }
   async function saveEnv(updates, msg) {
     const r = await api("/api/providers", { method: "POST", body: JSON.stringify({ updates }) });
-    toast(r.restart_needed ? `${msg} — restart CutLoop to apply queue/worker changes` : msg);
+    const key = r.cleared_keys?.length ? ". The saved key was for the old address, so it was removed. Paste the key for the new one if it needs one" : "";
+    toast(`${msg}${key}${r.restart_needed ? " — restart CutLoop to apply queue/worker changes" : ""}`, key ? 9000 : undefined);
     return r;
   }
   $("btnCheckUpdate").addEventListener("click", async () => {

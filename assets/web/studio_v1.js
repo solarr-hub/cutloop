@@ -478,11 +478,11 @@
       }
       $("wizInstallBar").style.width = `${Math.max(2, Math.min(100, j.progress_pct || 0))}%`;
       $("wizInstallStatus").textContent = j.progress_text || j.status;
-      if (!["done", "failed", "interrupted"].includes(j.status)) return;
+      if (!["done", "failed", "interrupted", "cancelled"].includes(j.status)) return;
       clearInterval(installPoll);
       installJobId = null;
       const failed = j.result?.failed || [];
-      $("wizInstallStatus").textContent = j.status === "done" ? j.result?.summary || "Done" : `Install failed: ${j.error || j.progress_text}`;
+      $("wizInstallStatus").textContent = j.status === "done" ? j.result?.summary || "Done" : j.status === "cancelled" ? "You stopped the install. Press it again to go on." : `Install failed: ${j.error || j.progress_text}`;
       await loadSetupComponents();
       const statusById = {};
       failed.forEach((f) => {
@@ -792,7 +792,7 @@
 
   $("titleMakerForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    $("agentToolOut").textContent = "Generating high-CTR titles & A/B pair...";
+    $("agentToolOut").textContent = "Writing titles...";
     try {
       const r = await api("/api/agents/title-maker", {
         method: "POST",
@@ -1139,15 +1139,11 @@
   });
 
   // -------------------------------------------------------------------------
-  // 6. Phase 8 Durable Workflows, Chrome CDP Scheduler & Next-10 Power Tools
+  // 6. Phase 8 Durable Workflows & Next-10 Power Tools
   // -------------------------------------------------------------------------
   async function loadAutomationsTab() {
     try {
       const [wf, clips] = await Promise.all([api("/api/workflows"), api("/api/clips")]);
-      if ($("wfChromeBadge")) {
-        $("wfChromeBadge").textContent = wf.chrome_available ? "✓ Chrome/Edge Ready" : "○ Chrome Not Found";
-        $("wfChromeBadge").className = `tag ${wf.chrome_available ? "tag-green" : ""}`;
-      }
       if ($("wfDefSelect")) {
         $("wfDefSelect").innerHTML = (wf.definitions || []).map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("");
       }
@@ -1165,29 +1161,34 @@
             ${r.last_error ? `<div class="sub" style="color:#fca5a5;">${esc(r.last_error)}</div>` : ""}
           </div>
         `)
-        .join("") || `<div class="sub">No workflow runs yet — select a clip and click Dry-Run or Run Live Pipeline!</div>`;
+        .join("") || `<div class="sub">Nothing here yet. Pick a clip and try it.</div>`;
     } catch (e) {
       showToast(e.message);
     }
   }
 
-  $("btnOpenLoginBrowser")?.addEventListener("click", async () => {
-    try {
-      const r = await api("/api/browser/login", { method: "POST", body: JSON.stringify({ platform: "all" }) });
-      showToast("Opened a browser to sign in. Only dry runs use it. To post, connect your accounts on your clips page.");
-      $("powerToolOut").textContent = JSON.stringify(r, null, 2);
-    } catch (e) { showToast(e.message); }
-  });
+  /** What a run did, for people: how many posts wait to go out, and who was left out and why. */
+  function workflowInWords(r, dryRun) {
+    const skipped = r.skipped || [], would = (r.context?.publish_outcomes || []).filter((o) => o.scheduled_for);
+    const at = (o) => new Date(o.scheduled_for).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+    const lines = [];
+    if (dryRun && would.length) lines.push("Nothing was posted. This is what a real run would line up:", ...would.map((o) => `• ${o.account}, around ${at(o)}`));
+    else if (r.queued) lines.push(`Lined up ${r.queued} ${r.queued === 1 ? "post" : "posts"}:`, ...would.map((o) => `• ${o.account}, ${at(o)}`));
+    else lines.push(dryRun ? "Nothing was posted, and a real run wouldn't line anything up." : "Nothing was lined up.");
+    if (skipped.length) lines.push("", "Left out:", ...skipped.map((s) => `• ${s.account}: ${s.why}`));
+    else if (!would.length) lines.push("No account is connected for this channel. Connect one on your clips page.");
+    return lines.join("\n");
+  }
 
   async function runSelectedWorkflow(dryRun) {
     const cid = $("wfClipSelect")?.value;
     const wfid = $("wfDefSelect")?.value || "default-shorts-pipeline";
     if (!cid) return showToast("Select a clip first");
-    $("powerToolOut").textContent = dryRun ? "Running safe workflow dry-run..." : "Running durable checkpointed workflow...";
+    $("powerToolOut").textContent = dryRun ? "Checking the clip..." : "Checking the clip and lining it up...";
     try {
       const r = await api("/api/workflows/run", { method: "POST", body: JSON.stringify({ workflow_id: wfid, clip_id: cid, dry_run: dryRun }) });
-      $("powerToolOut").textContent = JSON.stringify(r, null, 2);
-      showToast(dryRun ? "Workflow dry-run complete!" : "Workflow completed cleanly!");
+      $("powerToolOut").textContent = workflowInWords(r, dryRun);
+      showToast(dryRun ? "Tried it. Nothing was posted." : r.queued ? "Lined up" : "Nothing was lined up");
       loadAutomationsTab();
     } catch (e) {
       $("powerToolOut").textContent = e.message;
@@ -1875,7 +1876,6 @@
         tbar.innerHTML = [
           pill("FFmpeg", v18Tools.ffmpeg),
           pill("Git", v18Tools.git),
-          pill("Node.js", v18Tools.node),
           pill("Blender", v18Tools.blender),
           pill("yt-dlp", v18Tools.yt_dlp),
         ].join("");
@@ -2189,7 +2189,7 @@
           clip_count: Number($("apClipCount")?.value) || 3,
           min_sec,
           max_sec,
-          layout_mode: $("apLayout")?.value || "full_action",
+          layout_mode: $("apLayout")?.value || "auto",
           check_every_hours: Number($("apCheckHours")?.value) || 6,
         }),
       });
@@ -2210,7 +2210,7 @@
     const msg = $("apRunMsg");
     const { min_sec, max_sec } = parseLengthPreset();
     if (btn) btn.disabled = true;
-    if (msg) msg.textContent = "⏳ Starting Auto-Clipper pipeline (Download → Clip → Upload)…";
+    if (msg) msg.textContent = "⏳ Starting Auto-Clipper pipeline (download, clip, line up)…";
     try {
       const r = await api("/api/clips/autopilot/run", {
         method: "POST",
@@ -2222,11 +2222,11 @@
           clip_count: Number($("apClipCount")?.value) || 3,
           min_sec,
           max_sec,
-          layout_mode: $("apLayout")?.value || "full_action",
+          layout_mode: $("apLayout")?.value || "auto",
         }),
       });
       if (msg) msg.textContent = `✓ Auto-Clipper started (Job ${r.job?.id || ""})! Watch live progress on Home — finished Shorts appear in Review & Fix.`;
-      showToast("🚀 Auto-Clipper running! Download → Clip → Upload in progress.");
+      showToast("🚀 Auto-Clipper is running");
       if ($("apUrl")) $("apUrl").value = "";
     } catch (err) {
       if (msg) msg.textContent = `Error: ${err.message}`;
