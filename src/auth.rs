@@ -8,7 +8,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,6 +21,16 @@ const LIMITER_MAX_ENTRIES: usize = 10_000;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Who a try is counted against. A home gets a whole /64 of IPv6 addresses and can send each try from
+/// another one, so they count together.
+fn counted_as(ip: &str) -> String {
+    match ip.parse::<IpAddr>().map(|a| a.to_canonical()) {
+        Ok(IpAddr::V6(a)) => format!("{}/64", Ipv6Addr::from_bits(a.to_bits() >> 64 << 64)),
+        Ok(a) => a.to_string(),
+        Err(_) => ip.to_string(),
+    }
+}
+
 /// Per-IP brute-force limiter (5 failures → 15 min lockout).
 #[derive(Debug, Default)]
 pub struct LoginLimiter {
@@ -29,7 +39,7 @@ pub struct LoginLimiter {
 
 impl LoginLimiter {
     pub fn check(&self, ip: &str, now: u64) -> Result<(), u64> {
-        if let Some((_, locked_until)) = self.entries.get(ip)
+        if let Some((_, locked_until)) = self.entries.get(&counted_as(ip))
             && *locked_until > now {
                 return Err((*locked_until - now) / 60 + 1);
             }
@@ -44,16 +54,25 @@ impl LoginLimiter {
                 self.entries.clear();
             }
         }
-        let (count, until) = self.entries.get(ip).copied().unwrap_or((0, 0));
+        let ip = counted_as(ip);
+        let (count, until) = self.entries.get(&ip).copied().unwrap_or((0, 0));
         // A lockout that has expired starts a fresh window.
         let count = if until != 0 && until <= now { 0 } else { count };
         let next = count + 1;
         let until = if next >= MAX_FAILED_LOGINS { now + LOCKOUT_SEC } else { 0 };
-        self.entries.insert(ip.to_string(), (next, until));
+        self.entries.insert(ip, (next, until));
+    }
+
+    /// Count a try before looking at the password, so many at once can't all slip in under the limit.
+    /// [`clear`](Self::clear) it when the password was right.
+    pub fn take_a_try(&mut self, ip: &str, now: u64) -> Result<(), u64> {
+        self.check(ip, now)?;
+        self.record_failure(ip, now);
+        Ok(())
     }
 
     pub fn clear(&mut self, ip: &str) {
-        self.entries.remove(ip);
+        self.entries.remove(&counted_as(ip));
     }
 }
 
@@ -274,10 +293,9 @@ pub fn check_rate_limit(ip: &str) -> Result<(), u64> {
     LIMITER.lock().map(|l| l.check(ip, now_sec())).unwrap_or(Ok(()))
 }
 
-pub fn record_failed_login(ip: &str) {
-    if let Ok(mut l) = LIMITER.lock() {
-        l.record_failure(ip, now_sec());
-    }
+/// Count this try, or say for how many more minutes this address is locked out.
+pub fn take_a_login_try(ip: &str) -> Result<(), u64> {
+    LIMITER.lock().map(|mut l| l.take_a_try(ip, now_sec())).unwrap_or(Ok(()))
 }
 
 pub fn clear_failed_login(ip: &str) {
@@ -301,27 +319,40 @@ pub fn sign_session(secret: &str, exp: u64) -> String {
 }
 
 pub fn verify_session_with_epoch(secret: &str, token: &str, now: u64, expected_epoch: u64) -> bool {
-    let Some((encoded, sig)) = token.split_once('.') else {
-        return false;
-    };
-    let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
-        return false;
-    };
+    session_ends(secret, token, now, expected_epoch).is_some()
+}
+
+/// When this session runs out, or `None` if it isn't a good one.
+fn session_ends(secret: &str, token: &str, now: u64, expected_epoch: u64) -> Option<u64> {
+    let (encoded, sig) = token.split_once('.')?;
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
     mac.update(encoded.as_bytes());
     let expected = hex::encode(mac.finalize().into_bytes());
     if !constant_time_eq(sig.as_bytes(), expected.as_bytes()) {
-        return false;
+        return None;
     }
-    let Ok(bytes) = URL_SAFE_NO_PAD.decode(encoded) else {
-        return false;
-    };
-    serde_json::from_slice::<SessionPayload>(&bytes)
-        .map(|p| p.exp > now && p.epoch == expected_epoch)
-        .unwrap_or(false)
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    let p = serde_json::from_slice::<SessionPayload>(&bytes).ok()?;
+    (p.exp > now && p.epoch == expected_epoch).then_some(p.exp)
+}
+
+/// A fresh session for somebody whose good one is past half its life.
+fn renew_session(secret: &str, token: &str, now: u64, epoch: u64) -> Option<String> {
+    let ends = session_ends(secret, token, now, epoch)?;
+    // Signed with what the old one was checked against. If the password changes a moment later, this one ends too.
+    (ends - now < SESSION_TTL_SEC / 2).then(|| sign_session_with_epoch(secret, now + SESSION_TTL_SEC, epoch))
 }
 
 pub fn verify_session(secret: &str, token: &str, now: u64) -> bool {
     verify_session_with_epoch(secret, token, now, 1)
+}
+
+/// See [`renew_session`]. `None` without a password, or while the session still has long enough to go.
+pub fn renewed_session_token(headers: &HeaderMap) -> Option<String> {
+    if !is_password_enabled() {
+        return None;
+    }
+    renew_session(&effective_secret(), &session_cookie_value(headers)?, now_sec(), crate::db::get_session_epoch())
 }
 
 pub fn create_session_token() -> String {
@@ -416,6 +447,39 @@ mod tests {
         assert!(l.check("1.2.3.4", 100 + LOCKOUT_SEC + 2).is_ok());
         l.clear("1.2.3.4");
         assert!(l.check("1.2.3.4", 0).is_ok());
+    }
+
+    #[test]
+    fn a_whole_home_counts_as_one_address() {
+        let mut l = LoginLimiter::default();
+        for i in 1..=5 {
+            l.take_a_try(&format!("2001:db8:1:2:{i}::{i}"), 100).unwrap();
+        }
+        assert!(l.take_a_try("2001:db8:1:2:ffff::9", 100).is_err(), "the same /64");
+        assert!(l.take_a_try("2001:db8:1:3::1", 100).is_ok(), "the neighbours");
+        assert!(l.take_a_try("::1", 100).is_ok(), "this computer");
+        // IPv4 addresses never count together, however they're written.
+        for _ in 0..5 {
+            l.take_a_try("::ffff:203.0.113.5", 100).unwrap();
+        }
+        assert!(l.check("203.0.113.5", 100).is_err());
+        assert!(l.check("::ffff:203.0.113.6", 100).is_ok());
+        l.clear("203.0.113.5");
+        assert!(l.check("::ffff:203.0.113.5", 100).is_ok());
+    }
+
+    #[test]
+    fn a_session_in_use_is_renewed_in_its_second_half() {
+        let half = SESSION_TTL_SEC / 2;
+        let tok = sign_session_with_epoch("k", 1_000 + SESSION_TTL_SEC, 3);
+        assert_eq!(renew_session("k", &tok, 1_000 + half, 3), None, "still long enough to go");
+        let now = 1_001 + half;
+        let new = renew_session("k", &tok, now, 3).unwrap();
+        assert_eq!(session_ends("k", &new, now, 3), Some(now + SESSION_TTL_SEC));
+        assert_eq!(renew_session("k", &tok, 1_000 + SESSION_TTL_SEC, 3), None, "left alone for 7 days");
+        assert_eq!(renew_session("k", &tok, now, 4), None, "the password was changed");
+        assert_eq!(renew_session("other", &tok, now, 3), None);
+        assert!(!verify_session_with_epoch("k", &new, now, 4), "changing the password ends the new one too");
     }
 
     #[test]

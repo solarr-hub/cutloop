@@ -2,8 +2,8 @@
 
 use crate::audio_lib;
 use crate::auth::{
-    COOKIE_NAME, SESSION_TTL_SEC, check_rate_limit, clear_failed_login, client_ip, create_session_token, is_password_enabled, record_failed_login, set_password,
-    verify_headers_session, verify_password,
+    COOKIE_NAME, SESSION_TTL_SEC, check_rate_limit, clear_failed_login, client_ip, create_session_token, is_password_enabled, renewed_session_token, set_password,
+    take_a_login_try, verify_headers_session, verify_password,
 };
 use crate::config::{Settings, backups_dir, load_settings, save_env_updates, uploads_dir};
 use crate::db::{self, ClipRecord};
@@ -39,6 +39,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
@@ -74,6 +75,11 @@ fn bad(msg: impl Into<String>) -> ApiErr {
 
 fn not_found(msg: impl Into<String>) -> ApiErr {
     err(StatusCode::NOT_FOUND, msg)
+}
+
+/// Why a job couldn't be lined up. A clip that's still being changed is a conflict, not a mistake.
+fn not_queued(why: String) -> ApiErr {
+    err(if why == db::CLIP_BUSY { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST }, why)
 }
 
 fn ok(v: Value) -> ApiResult {
@@ -158,8 +164,16 @@ async fn guard(mut req: Request, next: Next) -> Response {
     if !is_public_path(&path) && !verify_headers_session(req.headers()) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
+    // Opening a page or changing something means a person is here, so their login keeps going. The
+    // rest a page also fetches by itself, and one left open for a week isn't somebody using it.
+    let used = path == "/api/auth/status" || !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
+    let renewed = if used { renewed_session_token(req.headers()).and_then(|t| session_cookie(&t, req.headers())) } else { None };
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
+    // Logging in, logging out and changing the password already said what the cookie should be.
+    if let Some(c) = renewed.filter(|_| !h.contains_key(header::SET_COOKIE)) {
+        h.insert(header::SET_COOKIE, c);
+    }
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
     h.insert("referrer-policy", HeaderValue::from_static("same-origin"));
@@ -238,9 +252,18 @@ struct LoginReq {
     password: String,
 }
 
+fn session_cookie(token: &str, headers: &HeaderMap) -> Option<HeaderValue> {
+    let secure = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https");
+    HeaderValue::from_str(&format!("{COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SEC}{}", if secure { "; Secure" } else { "" })).ok()
+}
+
+fn locked_out(mins: u64) -> Response {
+    err_resp(StatusCode::TOO_MANY_REQUESTS, format!("Locked out. Try again in {mins} min."))
+}
+
 async fn auth_login(headers: HeaderMap, Extension(ClientIp(ip)): Extension<ClientIp>, Json(body): Json<LoginReq>) -> Response {
     if let Err(mins) = check_rate_limit(&ip) {
-        return err_resp(StatusCode::TOO_MANY_REQUESTS, format!("Locked out. Try again in {mins} min."));
+        return locked_out(mins);
     }
     // Locked because the settings can't be read, so no password would be right. Say that instead.
     if let Err(why) = crate::config::try_load_settings() {
@@ -248,20 +271,33 @@ async fn auth_login(headers: HeaderMap, Extension(ClientIp(ip)): Extension<Clien
         let msg = if from_this_pc(&ip, &headers) { why } else { "CutLoop can't read its settings right now. Have a look on the computer it runs on.".into() };
         return err_resp(StatusCode::SERVICE_UNAVAILABLE, msg);
     }
-    let pw = body.password.clone();
-    // PBKDF2 (200k rounds) is CPU-heavy: keep it off the async workers.
-    let valid = tokio::task::spawn_blocking(move || verify_password(&pw)).await.unwrap_or(false);
+    if let Err(mins) = take_a_login_try(&ip) {
+        return locked_out(mins);
+    }
+    // Checking a password takes a lot of work on purpose, so a flood of guesses would slow a game down.
+    // One at a time from outside, and one at a time from this computer, which never waits for the others.
+    static OUTSIDE: Semaphore = Semaphore::const_new(1);
+    static HERE: Semaphore = Semaphore::const_new(1);
+    let turn = if from_this_pc(&ip, &headers) { &HERE } else { &OUTSIDE }.acquire().await;
+    let (pw, who) = (body.password, ip.clone());
+    let valid = tokio::task::spawn_blocking(move || {
+        // Held until the work is done, even if the person has gone.
+        let _turn = turn;
+        let right = verify_password(&pw);
+        if right {
+            clear_failed_login(&who);
+        }
+        right
+    })
+    .await
+    .unwrap_or(false);
     if !valid {
-        record_failed_login(&ip);
         tracing::warn!(ip = %ip, "failed Studio login");
         return err_resp(StatusCode::UNAUTHORIZED, "Incorrect password.");
     }
-    clear_failed_login(&ip);
-    let secure = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https");
-    let cookie = format!("{COOKIE_NAME}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SEC}{}", create_session_token(), if secure { "; Secure" } else { "" });
     let mut resp = Json(json!({"ok": true})).into_response();
-    if let Ok(val) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(header::SET_COOKIE, val);
+    if let Some(c) = session_cookie(&create_session_token(), &headers) {
+        resp.headers_mut().insert(header::SET_COOKIE, c);
     }
     resp
 }
@@ -281,15 +317,9 @@ async fn auth_set_password(headers: HeaderMap, Json(body): Json<LoginReq>) -> Re
         Ok(Ok(())) => {
             // Immediately issue a valid session cookie so setting a password in the Setup Wizard
             // or Settings never locks the active user out on the very next request!
-            let secure = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https");
-            let cookie = format!(
-                "{COOKIE_NAME}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SEC}{}",
-                create_session_token(),
-                if secure { "; Secure" } else { "" }
-            );
             let mut resp = Json(json!({"ok": true, "password_enabled": true, "authenticated": true})).into_response();
-            if let Ok(val) = HeaderValue::from_str(&cookie) {
-                resp.headers_mut().insert(header::SET_COOKIE, val);
+            if let Some(c) = session_cookie(&create_session_token(), &headers) {
+                resp.headers_mut().insert(header::SET_COOKIE, c);
             }
             resp
         }
@@ -883,7 +913,7 @@ async fn api_critique(AxPath(clip_id): AxPath<String>, Json(body): Json<Critique
                 json!({"clip_id": clip_id, "verdict": "RE_EDIT", "critique": body.critique.trim(), "force_teacher": body.force_teacher}),
             )
             .await
-            .map_err(bad)?;
+            .map_err(not_queued)?;
             accepted(json!({"ok": true, "job": job}))
         }
         other => Err(bad(format!("Unknown verdict {other}"))),
@@ -925,7 +955,7 @@ async fn api_manual_edit(AxPath(clip_id): AxPath<String>, Json(body): Json<Manua
     }
     bring_back(&clip)?;
     let note = if body.note.trim().is_empty() { "Manual timeline / crop edit".to_string() } else { body.note.trim().to_string() };
-    let job = jobs::enqueue("manual_edit", &clip.channel_slug, &clip_id, json!({"clip_id": clip_id, "plan": body.plan, "note": note})).await.map_err(bad)?;
+    let job = jobs::enqueue("manual_edit", &clip.channel_slug, &clip_id, json!({"clip_id": clip_id, "plan": body.plan, "note": note})).await.map_err(not_queued)?;
     accepted(json!({"ok": true, "job": job}))
 }
 
@@ -1156,7 +1186,7 @@ async fn api_job(AxPath(id): AxPath<String>) -> ApiResult {
 }
 
 async fn api_job_retry(AxPath(id): AxPath<String>) -> ApiResult {
-    let j = jobs::retry(&id).await.map_err(bad)?;
+    let j = jobs::retry(&id).await.map_err(not_queued)?;
     accepted(json!({"ok": true, "job": j}))
 }
 
@@ -1647,6 +1677,10 @@ struct SavePackageReq {
 async fn api_publish_save(AxPath(clip_id): AxPath<String>, Json(b): Json<SavePackageReq>) -> ApiResult {
     db::get_clip(&clip_id).ok_or_else(|| not_found("Clip not found"))?;
     let mut pkg = b.package;
+    // Posting reads these by name, so anything else would only go wrong later.
+    if !pkg["platforms"].as_object().is_some_and(|p| p.values().all(Value::is_object)) {
+        return Err(bad("I can't save this, because the words for each platform aren't in it. Reload the page and try again."));
+    }
     // Re-enforce platform limits on human edits too.
     for p in publisher::PLATFORMS {
         if pkg["platforms"][*p].is_object() {
@@ -1808,9 +1842,52 @@ pub fn build_router() -> Router {
         .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT))
 }
 
+/// Answer requests until `stop`. New ones are turned away from then on, and the open ones get `grace`
+/// to finish: a paused video or a slow upload would otherwise hold everything up.
+pub async fn serve(listener: tokio::net::TcpListener, app: Router, stop: impl Future<Output = ()> + Send + 'static, grace: Duration) {
+    let (told, stopping) = tokio::sync::oneshot::channel::<()>();
+    let served = async {
+        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+            .with_graceful_shutdown(async move {
+                stop.await;
+                let _ = told.send(());
+            })
+            .await
+    };
+    let enough = async {
+        let _ = stopping.await;
+        tokio::time::sleep(grace).await;
+    };
+    tokio::select! {
+        r = served => if let Err(e) = r { tracing::error!(error = %e, "server error") },
+        _ = enough => tracing::info!("not waiting any longer for requests that are still open"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stuck_request_doesnt_hold_up_closing() {
+        let app = Router::new().route("/quick", get(|| async { "hi" })).route("/stuck", get(|| std::future::pending::<&'static str>()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve(listener, app, async move { drop(stopped.await) }, Duration::from_millis(300)));
+        let ask = async |path: &str| {
+            let mut s = tokio::net::TcpStream::connect(at).await.unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            s
+        };
+        let _stuck = ask("/stuck").await;
+        let mut said = String::new();
+        ask("/quick").await.read_to_string(&mut said).await.unwrap();
+        assert!(said.ends_with("hi"), "{said}");
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server).await.expect("it closes anyway").unwrap();
+        assert!(tokio::net::TcpStream::connect(at).await.is_err(), "and the port is free again");
+    }
 
     #[test]
     fn a_key_belongs_to_one_origin() {
