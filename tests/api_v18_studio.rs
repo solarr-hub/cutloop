@@ -144,3 +144,89 @@ async fn v18_studio_packs_channels_and_autopilot() {
     assert_eq!(fetched_ap["config"]["layout_mode"], "split_facecam");
     assert_eq!(fetched_ap["config"]["watch_urls"].as_array().unwrap().len(), 1);
 }
+
+/// A style is somebody else's project. CutLoop reads its guide and starts nothing from it.
+#[tokio::test]
+async fn installing_a_style_starts_no_npm() {
+    let _g = LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    cutloop::config::set_root_override(dir.path().join("home"));
+    cutloop::config::ensure_runtime_dirs();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("SKILL.md"), "Draw it by hand.").unwrap();
+    std::fs::write(repo.join("package.json"), r#"{"scripts":{"postinstall":"echo ran"}}"#).unwrap();
+    for a in [&["init", "-q"][..], &["add", "."], &["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "x"]] {
+        assert!(std::process::Command::new("git").current_dir(&repo).args(a).status().unwrap().success());
+    }
+    // A stand-in npm that leaves a mark, and a GitHub that is really the folder above.
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("npm.cmd"), "@echo ran> \"%~dp0ran.txt\"\r\n").unwrap();
+    std::fs::write(bin.join("npm"), "#!/bin/sh\necho ran > \"$(dirname \"$0\")/ran.txt\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("npm"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let local = format!("url.file:///{}.insteadOf", repo.to_string_lossy().replace('\\', "/").trim_start_matches('/'));
+    // SAFETY: the tests in this file take turns, and nothing else here reads these.
+    unsafe {
+        std::env::set_var("PATH", path);
+        std::env::set_var("GIT_ALLOW_PROTOCOL", "file");
+        std::env::set_var("GIT_CONFIG_COUNT", "1");
+        std::env::set_var("GIT_CONFIG_KEY_0", local);
+        std::env::set_var("GIT_CONFIG_VALUE_0", "https://github.com/example-org/hand-drawn");
+    }
+    let pack = cutloop::packs::add_custom_pack("https://github.com/example-org/hand-drawn", None, None, None).unwrap();
+    let done = cutloop::packs::job_pack_install(&cutloop::jobs::JobCtx::detached(), &json!({"pack_id": pack.id})).await.unwrap();
+    assert_eq!(done["ok"], true);
+    assert!(!bin.join("ran.txt").exists(), "npm was started");
+    let list = cutloop::packs::list_packs_with_status();
+    let p = list["packs"].as_array().unwrap().iter().find(|p| p["id"] == pack.id.as_str()).unwrap();
+    assert_eq!((&p["installed"], &p["ready"], &p["skill_file"]), (&json!(true), &json!(true), &json!("SKILL.md")));
+    assert!(list["packs"].as_array().unwrap().iter().all(|p| !p["requires"].to_string().contains("node")));
+}
+
+fn zipped(files: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, body) in files {
+        z.start_file(*name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+        z.write_all(body).unwrap();
+    }
+    z.finish().unwrap().into_inner()
+}
+
+#[tokio::test]
+async fn an_imported_brain_stays_inside_the_vault() {
+    let _g = LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    cutloop::config::set_root_override(dir.path().join("home"));
+    cutloop::config::ensure_runtime_dirs();
+    let vault = cutloop::config::vault_dir();
+    let outside = dir.path().join("outside.md");
+    let abs = outside.to_string_lossy().replace('\\', "/");
+    let names = [format!("channel/{abs}"), format!("skills/{abs}"), format!("channel//{abs}"), "channel/../../../outside.md".into(), "skills/..\\..\\..\\outside.md".into(), "/channel/x.md".into()];
+    let mut files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"evil"[..])).collect();
+    files.push(("channel/PROFILE.yaml", b"niche: Cars"));
+    files.push(("skills/mine/helper.py", b"print(1)"));
+    let r = cutloop::cluster::import_channel_brain(&zipped(&files), "copy").unwrap();
+    assert_eq!((&r["imported_files"], &r["refused_files"]), (&json!(2), &json!(5)), "{r}");
+    assert!(!outside.exists());
+    assert_eq!(std::fs::read(vault.join("channels/copy/PROFILE.yaml")).unwrap(), b"niche: Cars");
+    assert_eq!(std::fs::read(vault.join("skills/mine/helper.py")).unwrap(), b"print(1)");
+
+    // A tiny file that unpacks to something huge writes nothing at all.
+    let bomb = zipped(&[("channel/a.md", b"small"), ("channel/b.md", &vec![0u8; 65 * 1024 * 1024])]);
+    assert!(bomb.len() < 1024 * 1024);
+    assert!(cutloop::cluster::import_channel_brain(&bomb, "bomb").unwrap_err().contains("too big"));
+    assert!(!vault.join("channels/bomb").exists());
+
+    // What CutLoop exports still comes back in.
+    let out = cutloop::cluster::export_channel_brain("copy").unwrap();
+    let r = cutloop::cluster::import_channel_brain(&std::fs::read(out).unwrap(), "again").unwrap();
+    assert_eq!((&r["imported_files"], &r["refused_files"]), (&json!(2), &json!(0)));
+    assert_eq!(std::fs::read(vault.join("channels/again/PROFILE.yaml")).unwrap(), b"niche: Cars");
+}

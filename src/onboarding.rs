@@ -93,7 +93,7 @@ pub fn model_tiers() -> Vec<Value> {
         }),
         json!({
             "id": "claude_gemini_direct",
-            "name": "Claude + Gemini Direct API (API Keys)",
+            "name": "Claude + Gemini Direct API (2 API Keys)",
             "min_ram_gb": 4,
             "min_vram_gb": 0,
             "provider": "anthropic",
@@ -106,7 +106,24 @@ pub fn model_tiers() -> Vec<Value> {
             "recommended_preset": "growth_squad",
             "recommended_agents": 5,
             "recommended_channels": 5,
-            "notes": "Main dual-brain flagship: Claude Sonnet 4.5 edits/scripts/titles + Gemini 2.5 Flash inspects video frames & audio at near-instant speed. Zero GPU VRAM required!"
+            "notes": "Main dual-brain flagship: Claude Sonnet 4.5 edits/scripts/titles + Gemini 2.5 Flash inspects video frames & audio at near-instant speed. Zero GPU VRAM required! Needs a key from each company."
+        }),
+        json!({
+            "id": "claude_direct",
+            "name": "Claude Direct (1 API Key — Editor + Vision)",
+            "min_ram_gb": 4,
+            "min_vram_gb": 0,
+            "provider": "anthropic",
+            "base_url": "https://api.anthropic.com/v1",
+            "editor_model": "claude-sonnet-4-5",
+            "vision_provider": "anthropic",
+            "vision_base_url": "https://api.anthropic.com/v1",
+            "vision_model": "claude-sonnet-4-5",
+            "packaging_model": "claude-sonnet-4-5",
+            "recommended_preset": "growth_squad",
+            "recommended_agents": 5,
+            "recommended_channels": 5,
+            "notes": "One Claude key does both jobs: it writes, and it looks at pictures from your clips. Each use costs money on that key."
         }),
         json!({
             "id": "claude_gemini_openrouter",
@@ -123,7 +140,7 @@ pub fn model_tiers() -> Vec<Value> {
             "recommended_preset": "growth_squad",
             "recommended_agents": 5,
             "recommended_channels": 5,
-            "notes": "Run both Claude Sonnet 4 (Editor) + Gemini 2.5 Flash (VL Eyes) using a single OpenRouter API key — zero GPU needed."
+            "notes": "Run both Claude Sonnet 4 (Editor) + Gemini 2.5 Flash (VL Eyes) using a single OpenRouter API key — zero GPU needed. These models spend your OpenRouter credit."
         }),
         json!({
             "id": "gemini_direct",
@@ -436,8 +453,23 @@ pub async fn pull_ollama_model(model: &str) -> Result<Value, String> {
     Ok(json!({"ok": true, "model": model, "response": body}))
 }
 
+/// These name a program to run or where updates come from. The wizard never sends them.
+const NOT_FROM_SETUP: &[&str] = &["WHISPER_CPP_BIN", "CHROME_BINARY_PATH", "UPDATE_REPO"];
+
+/// Save what the wizard sent. Only names the settings page may write count, so this can't blank the
+/// password or point CutLoop at another program.
 pub fn complete_onboarding(updates: &HashMap<String, String>) -> Result<(), String> {
-    let mut all = updates.clone();
+    let mut all: HashMap<String, String> = updates
+        .iter()
+        .filter(|(k, _)| crate::server::PROVIDER_KEYS.contains(&k.as_str()) && !NOT_FROM_SETUP.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let s = load_settings();
+    let new = |k: &str, now: &str| all.get(k).is_some_and(|v| v.trim().trim_end_matches('/') != now.trim_end_matches('/'));
+    // The front page's choice comes first, so without this a new one made here would do nothing.
+    if !s.writer.is_empty() && (new("EDITOR_PROVIDER", &s.editor_provider) || new("EDITOR_BASE_URL", &s.editor_base_url) || new("EDITOR_MODEL", &s.editor_model)) {
+        all.insert("WRITER".into(), String::new());
+    }
     all.insert("ONBOARDING_COMPLETED".into(), "true".into());
     save_env_updates(&all)
 }
@@ -510,6 +542,20 @@ pub async fn run_interactive_demo() -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Setup asks for one key, so one key has to be enough.
+    #[test]
+    fn one_key_does_both_jobs() {
+        let tiers = model_tiers();
+        for (provider, id) in [("anthropic", "claude_direct"), ("gemini", "gemini_direct"), ("openrouter", "openrouter_cloud")] {
+            let t = tiers.iter().find(|t| t["id"] == id).unwrap();
+            assert_eq!((&t["provider"], &t["vision_provider"]), (&json!(provider), &json!(provider)), "{id}");
+            assert_eq!(t["base_url"], t["vision_base_url"], "{id}");
+        }
+        for t in tiers.iter().filter(|t| t["name"].as_str().unwrap().contains("1 API Key")) {
+            assert_eq!(t["provider"], t["vision_provider"], "{}", t["name"]);
+        }
+    }
 
     #[test]
     fn every_computer_gets_a_model_that_fits_it() {

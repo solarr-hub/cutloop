@@ -1,4 +1,4 @@
-use crate::config::{load_settings, save_env_updates};
+use crate::config::{load_settings, save_env_updates, try_load_settings};
 use axum::http::HeaderMap;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -107,9 +107,9 @@ pub fn verify_password_hash(plain: &str, salt_hex: &str, hash_hex: &str, rounds:
     constant_time_eq(&hash_password(plain, &salt, rounds), &expected)
 }
 
+/// Locked too when `.env` is there but can't be read, since there may be a password in it.
 pub fn is_password_enabled() -> bool {
-    let s = load_settings();
-    !s.password_salt.is_empty() && !s.password_hash.is_empty()
+    try_load_settings().map_or(true, |s| !s.password_salt.is_empty() && !s.password_hash.is_empty())
 }
 
 fn effective_secret() -> String {
@@ -263,7 +263,7 @@ pub fn verify_worker_token(headers: &HeaderMap, expected: &str) -> bool {
 }
 
 pub fn verify_password(plain: &str) -> bool {
-    let s = load_settings();
+    let Ok(s) = try_load_settings() else { return false };
     if s.password_salt.is_empty() || s.password_hash.is_empty() {
         return true;
     }
