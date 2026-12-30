@@ -27,6 +27,16 @@ open_version() {
   echo "${version:-an old one}"
 }
 
+# Is this program that version? CutLoop sets up a folder even when it's only asked that. In a
+# throwaway one, so the next install doesn't find an empty CutLoop and take it for the one in use.
+is_version() {
+  local dir same=1
+  dir="$(mktemp -d)"
+  if CUTLOOP_HOME="$dir" "$1" version </dev/null | grep -F "CutLoop v$2 (" >/dev/null; then same=0; fi
+  rm -rf "$dir"
+  return "$same"
+}
+
 main() {
   local repo="${CUTLOOP_REPO:-solarr-hub/cutloop}" bin="$HOME/.local/bin" file tmp want got from apps data old="" others="" start="$HOME" cmd=cutloop port open d
   case "$(uname -s)-$(uname -m)" in
@@ -135,7 +145,7 @@ DESK
   # Opening CutLoop while another one is open only shows that other one.
   port="$(sed -n "s/^[[:space:]]*CUTLOOP_PORT[[:space:]]*=[[:space:]]*[\"']\{0,1\}\([0-9][0-9]*\).*/\1/p" "${CUTLOOP_HOME:-${old:-$data}}/.env" 2>/dev/null | tail -n 1 || true)"
   open="$(open_version "${port:-8420}")"
-  if [ -n "$open" ] && ! "$bin/cutloop" version </dev/null | grep -F "CutLoop v$open (" >/dev/null; then
+  if [ -n "$open" ] && ! is_version "$bin/cutloop" "$open"; then
     echo "Another CutLoop ($open) is still open. Close it, then open CutLoop again to get this one."
     return
   fi

@@ -52,6 +52,15 @@ function Get-OpenCutLoop([int]$Port) {
     if ($h.service -eq 'cutloop-rust') { if ($h.version) { "$($h.version)" } else { 'an old one' } }
 }
 
+# CutLoop sets up a folder even when it's only asked its version. In a throwaway one, so the next
+# install doesn't find an empty CutLoop and take it for the one in use.
+function Test-CutLoopVersion([string]$Exe, [string]$Version) {
+    $was = $env:CUTLOOP_HOME
+    $temp = Join-Path ([IO.Path]::GetTempPath()) "cutloop-$([guid]::NewGuid())"
+    try { $env:CUTLOOP_HOME = $temp; "$(& $Exe version)" -like "*CutLoop v$Version (*" }
+    finally { $env:CUTLOOP_HOME = $was; Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 function Install-CutLoop {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'   # Windows PowerShell downloads far slower with the bar on
@@ -177,7 +186,7 @@ function Install-CutLoop {
     $envFile = Join-Path $(if ($saved) { $saved } elseif ($old) { $old } else { $data }) '.env'
     if ([IO.File]::Exists($envFile) -and [IO.File]::ReadAllText($envFile) -match '(?m)^\s*CUTLOOP_PORT\s*=\s*["'']?(\d+)') { $Port = $Matches[1] }
     $open = Get-OpenCutLoop $Port
-    if ($open -and "$(& $exe version)" -notlike "*CutLoop v$open (*") {
+    if ($open -and -not (Test-CutLoopVersion $exe $open)) {
         Write-Host "`nAnother CutLoop ($open) is still open. Close it, then open CutLoop again to get this one."
         return
     }

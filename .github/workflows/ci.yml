@@ -94,6 +94,13 @@ jobs:
           [ "$(old_folders)" = "$HOME/Downloads/old" ]
           touch -d 2026-02-01 "$HOME/cutloop/data/cutloop.db"
           [ "$(old_folders)" = "$HOME/cutloop"$'\n'"$HOME/Downloads/old" ]
+          # A stand-in that leaves its things where it's told to, like the real one.
+          printf '%s\n' '#!/bin/sh' 'mkdir -p "$CUTLOOP_HOME/data"; echo "$CUTLOOP_HOME" > "$HOME/asked"; echo "CutLoop v1.2.3 (x)"' > "$HOME/fake"
+          chmod +x "$HOME/fake"
+          export CUTLOOP_HOME="$HOME/mine"
+          is_version "$HOME/fake" 1.2.3
+          if is_version "$HOME/fake" 1.2; then exit 1; fi
+          [ ! -e "$HOME/mine" ] && [ -s "$HOME/asked" ] && [ ! -e "$(cat "$HOME/asked")" ]
 
   windows-installer:
     runs-on: windows-2022
@@ -130,3 +137,11 @@ jobs:
               Assert 'moved to the new program' (@(Get-CutLoopIcon "$top\Desktop")[0].Exe) "$top\new\cutloop.exe"
           }
           Assert 'nothing open on a quiet port' (Get-OpenCutLoop 9) ''
+
+          # A stand-in that leaves its things where it's told to, like the real one.
+          $fake = "$env:RUNNER_TEMP\fake.cmd"; $env:CUTLOOP_HOME = "$env:RUNNER_TEMP\mine"
+          [IO.File]::WriteAllText($fake, "@mkdir `"%CUTLOOP_HOME%\data`"`r`n@echo %CUTLOOP_HOME%>`"%~dp0asked.txt`"`r`n@echo CutLoop v1.2.3 (x)`r`n")
+          Assert 'the same version' (Test-CutLoopVersion $fake '1.2.3') $true
+          Assert 'another version' (Test-CutLoopVersion $fake '1.2') $false
+          Assert 'nothing left behind' "$(Test-Path $env:CUTLOOP_HOME) $(Test-Path ([IO.File]::ReadAllText("$env:RUNNER_TEMP\asked.txt").Trim()))" 'False False'
+          Assert 'the setting is put back' $env:CUTLOOP_HOME "$env:RUNNER_TEMP\mine"
