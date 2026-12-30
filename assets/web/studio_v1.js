@@ -25,9 +25,10 @@
     return data;
   }
 
-  // A button that fails says why, even when its own code doesn't catch the error.
+  // A button that fails says why, even when its own code doesn't catch the error. Only plain errors are
+  // written for people: a TypeError is a mistake in this page, and its words help nobody.
   window.addEventListener("unhandledrejection", (e) => {
-    if (e.reason instanceof Error && e.reason.message) showToast(e.reason.message);
+    if (e.reason?.name === "Error" && e.reason.message) showToast(e.reason.message);
   });
 
   // Register root-scoped PWA Service Worker for Mobile & Desktop installability
@@ -204,7 +205,7 @@
       ? "🚀 Antigravity Account (Opus 5.5 + Gemini 4 Neon — instant, zero downloads)"
       : prov === "ollama" || prov === "llamacpp" || prov === "lmstudio"
         ? "💻 Free Built-In AI ($0 — runs privately on your computer)"
-        : wizCloud && !wizKey()
+        : wizKeyMissing()
           ? "☁️ No key pasted, so your AI choice stays as it was. Add a key any time in Settings."
           : `☁️ ${CLOUD[prov]?.name || "Your own AI service"}`;
     const enc = /nvenc|videotoolbox|qsv|amf|vaapi/i.test(hwCache?.encoder || "")
@@ -236,11 +237,14 @@
     }
     $("wizKeyHint").textContent = keyHint(wizKey(), id);
   }
+  const wizFilled = () => !!($("wizBaseUrl").value.trim() && $("wizEdModel").value.trim());
+  /** Cloud AI with no key can't work. Someone's own server may not need one. */
+  const wizKeyMissing = () => wizCloud && !wizKey() && !($("wizCloudSvc").value === "other" && wizFilled());
   function wizKeyProblem() {
     if (!wizCloud) return "";
-    if (!wizKey()) return "Paste your key first.";
+    if (!wizKey() && $("wizCloudSvc").value !== "other") return "Paste your key first.";
     if (!$("wizCloudSvc").value) return "Choose which service your key is from first.";
-    return $("wizBaseUrl").value.trim() && $("wizEdModel").value.trim() ? "" : "Fill in your service's address and model under Advanced first.";
+    return wizFilled() ? "" : "Fill in your service's address and model under Advanced first.";
   }
   $("wizApiKey")?.addEventListener("input", () => {
     if (!wizKey()) wizSvcByHand = false;
@@ -556,14 +560,15 @@
     };
     const edKey = wizCloud ? wizKey() : "";
     const visKey = ($("wizVisKey")?.value || "").trim();
-    if (edKey) updates.EDITOR_API_KEY = edKey;
+    // No key for their own server: an older saved one mustn't be sent there.
+    if (wizCloud) updates.EDITOR_API_KEY = edKey || "local";
     if (visKey) updates.VISION_API_KEY = visKey;
     // Nothing filled in for looking at clips: the writing AI does both.
     if (!$("wizVisUrl").value.trim()) Object.assign(updates, { VISION_PROVIDER: updates.EDITOR_PROVIDER, VISION_BASE_URL: updates.EDITOR_BASE_URL });
     if (!updates.VISION_MODEL) updates.VISION_MODEL = updates.EDITOR_MODEL;
     shareKey(updates, false);
-    // Cloud AI without a key can't work, so leave the AI choice as it was.
-    if (wizCloud && !edKey) for (const k of Object.keys(updates)) if (/^(EDITOR|VISION)_/.test(k)) delete updates[k];
+    // Nothing to work with yet, so leave the AI choice as it was.
+    if (wizKeyMissing()) for (const k of Object.keys(updates)) if (/^(EDITOR|VISION)_/.test(k)) delete updates[k];
     if (updates.EDITOR_PROVIDER && !(updates.EDITOR_BASE_URL && updates.EDITOR_MODEL)) throw new Error("Fill in the AI address and model under Advanced, on step 2.");
     await api("/api/onboarding/complete", { method: "POST", body: JSON.stringify({ updates }) });
     if (pw.length >= 8) {
@@ -595,7 +600,7 @@
         method: "POST",
         body: JSON.stringify({
           base_url: $("wizBaseUrl").value.trim(),
-          api_key: (wizCloud && wizKey()) || "local",
+          api_key: wizCloud ? wizKey() || "none" : "local", // "local" stands for the saved key
         }),
       });
       if (r.ok) {

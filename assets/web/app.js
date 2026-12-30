@@ -1476,7 +1476,7 @@
   /** The line under the key box. `picked` is the service in the list, `kind` what the key looks like. */
   function keyHint(key, picked) {
     const kind = keyKind(key);
-    if (!String(key || "").trim()) return "Paste your key and CutLoop works out which service it's from.";
+    if (!String(key || "").trim()) return picked === "other" ? "If your service needs a key, paste it above." : "Paste your key and CutLoop works out which service it's from.";
     if (!picked) return "I don't recognise this key. Choose where it's from, so it isn't sent to the wrong company.";
     if (kind && picked !== kind) return `This looks like ${CLOUD[kind].a} key. Check that the service above is right.`;
     return `${kind ? `This looks like ${CLOUD[kind].a} key. If that's wrong, change it above. ` : ""}${CLOUD[picked]?.cost || ""}`;
@@ -1511,7 +1511,7 @@
     if (!key) svcByHand = false;
     if (!svcByHand) {
       // A key for someone's own server is none of our business; anything else unknown has to be asked about.
-      const own = !CLOUD[prov] && !["", "ollama", "antigravity"].includes(prov);
+      const own = !CLOUD[prov] && !NOT_CLOUD.includes(prov);
       putService(keyKind(key) || (own ? "other" : key ? "" : cloudCard && CLOUD[saved.editor_provider] ? saved.editor_provider : ""));
     }
     $("pKeyHint").textContent = keyHint(key, $("pCloudSvc").value);
@@ -1528,14 +1528,24 @@
     keyChanged();
   }
   $("pEdProv").addEventListener("change", presetPicked);
+  const NOT_CLOUD = ["", "ollama", "antigravity"], ON_THIS_PC = [...NOT_CLOUD, "llamacpp", "lmstudio", "vllm"];
+  const originOf = (url) => { try { return new URL(url).origin; } catch { return ""; } };
+  /** With no key pasted, the saved one is used. Is it for this service, or would it go to another company? */
+  function savedKeyFits(role, prov, url) {
+    if (!saved[`${role}_has_key`] || ON_THIS_PC.includes(prov) || /^https?:\/\/(localhost|127\.|\[::1\])/i.test(url)) return true;
+    return prov === (saved[`${role}_provider`] || saved.editor_provider) && (!!CLOUD[prov] || originOf(url) === originOf(saved[`${role}_base_url`]));
+  }
+  const otherKey = (box) => `Your saved key is from another service. Paste the one for this address under ${box}, or type none if it doesn't need one.`;
   /** What still has to be filled in before a key can be sent or saved, or "". */
   function keyProblem() {
     const key = $("pEdKey").value.trim(), prov = $("pEdProv").value.trim(), c = CLOUD[prov];
     if (key && !$("pCloudSvc").value) return "Choose which service your key is from first.";
     const theirs = c && $("pEdUrl").value.trim().startsWith(new URL(c.url).origin);
-    if (key && $("pCloudSvc").value === "other" && (theirs || ["", "ollama", "antigravity"].includes(prov))) return "Open Advanced and fill in your service's name, address and model first.";
-    if (cloudCard && !key && !(c && saved.editor_has_key)) return "Paste your key first.";
+    const other = $("pCloudSvc").value === "other";
+    if (other && (key || cloudCard) && (theirs || NOT_CLOUD.includes(prov))) return "Open Advanced and fill in your service's name, address and model first.";
+    if (cloudCard && !key && !other && !(c && saved.editor_has_key)) return "Paste your key first.";
     if (theirs && !key && !(saved.editor_has_key && saved.editor_provider === prov)) return `Paste your ${c.name} key first.`;
+    if (!key && !savedKeyFits("editor", prov, $("pEdUrl").value.trim())) return otherKey("API Key");
     return "";
   }
 
@@ -1638,7 +1648,8 @@
     };
     if ($("pEdKey").value.trim()) updates.EDITOR_API_KEY = $("pEdKey").value.trim();
     if ($("pVisKey").value.trim()) updates.VISION_API_KEY = $("pVisKey").value.trim();
-    shareKey(updates, saved.vision_has_key);
+    shareKey(updates, saved.vision_has_key && saved.vision_provider === updates.VISION_PROVIDER);
+    if (!updates.VISION_API_KEY && !savedKeyFits("vision", updates.VISION_PROVIDER, updates.VISION_BASE_URL)) { $("testResult").textContent = otherKey("Vision API Key"); return toast(otherKey("Vision API Key")); }
     if ($("pTeachKey").value) updates.TEACHER_API_KEY = $("pTeachKey").value;
     if ($("pElKey").value) updates.ELEVENLABS_API_KEY = $("pElKey").value;
     try { await saveEnv(updates, "Saved provider config to .env"); ["pEdKey", "pVisKey", "pTeachKey", "pElKey"].forEach((id) => { $(id).value = ""; }); loadProviders(); loadSystem(); } catch (err) { toast(err.message); }
@@ -1653,6 +1664,7 @@
     const url = $("pVisUrl").value.trim(), prov = $("pVisProv").value.trim();
     const key = $("pVisKey").value.trim() || (url === $("pEdUrl").value.trim() ? $("pEdKey").value.trim() : "");
     if (CLOUD[prov] && !key && !(saved.vision_has_key && saved.vision_provider === prov)) { $("testResult").textContent = `Paste your ${CLOUD[prov].name} key first.`; return; }
+    if (!key && !savedKeyFits("vision", prov, url)) { $("testResult").textContent = otherKey("Vision API Key"); return; }
     $("testResult").textContent = "Testing VL Eyes connection...";
     try { const r = await api("/api/providers/test", { method: "POST", body: JSON.stringify({ base_url: url, api_key: key, role: "vision" }) }); $("testResult").textContent = r.ok ? `✓ VL Eyes connected in ${r.latency_ms} ms! Models: ${(r.models || []).slice(0, 6).join(", ") || "ready"}` : keyFailed(r, prov); } catch (err) { $("testResult").textContent = err.message; }
   });
