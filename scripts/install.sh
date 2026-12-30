@@ -3,8 +3,32 @@
 #   curl -fsSL https://raw.githubusercontent.com/solarr-hub/cutloop/main/scripts/install.sh | bash
 set -euo pipefail
 
+# Folders with an older CutLoop's things in them: the usual places, and one folder down. Newest first.
+old_folders() {
+  local d where=("$HOME/cutloop" "$HOME/Downloads" "$HOME/Desktop" "$HOME/Documents") under=() at=()
+  # On a Linux that isn't in English these have other names.
+  if command -v xdg-user-dir >/dev/null; then where+=("$(xdg-user-dir DOWNLOAD)" "$(xdg-user-dir DESKTOP)" "$(xdg-user-dir DOCUMENTS)"); fi
+  for d in "${where[@]}"; do
+    if [ "$d" != "$HOME" ]; then under+=("$d"/*); fi
+  done
+  for d in "$HOME" "${where[@]}" "${under[@]}"; do
+    if [ -f "$d/data/cutloop.db" ]; then at+=("$d/data/cutloop.db"); fi
+  done
+  # shellcheck disable=SC2012  # find can't sort by date on a Mac
+  if [ ${#at[@]} -gt 0 ]; then ls -t "${at[@]}" | sed 's|/data/cutloop\.db$||' | awk '!seen[$0]++'; fi
+}
+
+# The version of the CutLoop that's open on this port, or nothing.
+open_version() {
+  local said version
+  said="$(curl -fs --noproxy '*' --max-time 3 "http://127.0.0.1:$1/health" || true)"
+  case "$said" in *'"cutloop-rust"'*) ;; *) return 0 ;; esac
+  version="$(printf '%s' "$said" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')"
+  echo "${version:-an old one}"
+}
+
 main() {
-  local repo="${CUTLOOP_REPO:-solarr-hub/cutloop}" bin="$HOME/.local/bin" file tmp want got from apps data old="" start="$HOME" cmd=cutloop
+  local repo="${CUTLOOP_REPO:-solarr-hub/cutloop}" bin="$HOME/.local/bin" file tmp want got from apps data old="" others="" start="$HOME" cmd=cutloop port open d
   case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) file=cutloop-linux-x86_64 ;;
     Linux-aarch64 | Linux-arm64) file=cutloop-linux-arm64 ;;
@@ -47,6 +71,19 @@ main() {
       old="$(sed -n 's/^Path=//p' "$apps/cutloop.desktop" | head -n 1)"
       if [ ! -f "$old/data/cutloop.db" ]; then old=""; fi
     fi
+  fi
+  # Otherwise look in the usual places. Only one, and nothing newer in use? That's it. More than one
+  # and it's not for me to guess.
+  if [ -z "$old" ] && [ -z "${CUTLOOP_HOME:-}" ]; then
+    echo "Looking for an older CutLoop in Downloads, Desktop and Documents..."
+    if [ "$(uname -s)" = Darwin ]; then echo "Your Mac may ask if that's OK. If you never had CutLoop before, you can say no."; fi
+    others="$(old_folders)"
+    if [ -n "$others" ] && [ ! -f "$data/data/cutloop.db" ] && [ "$(printf '%s\n' "$others" | wc -l)" -eq 1 ]; then
+      old="$others"
+      others=""
+    fi
+  fi
+  if [ "$(uname -s)" = Linux ]; then
     cat > "$apps/cutloop.desktop" <<DESK
 [Desktop Entry]
 Type=Application
@@ -77,14 +114,32 @@ DESK
     start="$old"
     echo "Your channels and clips are in $old, so I'll open that."
     echo "From any other folder, type: CUTLOOP_HOME=\"$old\" $cmd"
+  elif [ -n "$others" ] && [ ! -f "$data/data/cutloop.db" ]; then
+    echo "I found more than one older CutLoop folder, so I didn't open one. To use one, type its line each time. The last one used is first:"
+    printf '%s\n' "$others" | while IFS= read -r d; do echo "  CUTLOOP_HOME=\"$d\" $cmd"; done
+    echo "To start fresh instead, type: $cmd"
+    echo "The older folders stay as they are."
   else
     echo "It keeps everything in: $data"
-    echo "To use an older CutLoop folder instead, type: CUTLOOP_HOME=\"/that/folder\" $cmd"
+    if [ -n "$others" ]; then
+      echo "There are older CutLoop folders too. To use one instead, type its line each time:"
+      printf '%s\n' "$others" | while IFS= read -r d; do echo "  CUTLOOP_HOME=\"$d\" $cmd"; done
+      others=""
+    else
+      echo "To use an older CutLoop folder instead, type: CUTLOOP_HOME=\"/that/folder\" $cmd"
+    fi
   fi
   if [ "$(uname -s)" = Darwin ] && ! command -v brew >/dev/null && [ ! -x /opt/homebrew/bin/brew ] && [ ! -x /usr/local/bin/brew ]; then
     echo "One more thing: CutLoop's setup needs Homebrew on a Mac. Get it from https://brew.sh first."
   fi
-  if [ "${1:-}" != --no-launch ] && [ -t 1 ]; then
+  # Opening CutLoop while another one is open only shows that other one.
+  port="$(sed -n "s/^[[:space:]]*CUTLOOP_PORT[[:space:]]*=[[:space:]]*[\"']\{0,1\}\([0-9][0-9]*\).*/\1/p" "${CUTLOOP_HOME:-${old:-$data}}/.env" 2>/dev/null | tail -n 1 || true)"
+  open="$(open_version "${port:-8420}")"
+  if [ -n "$open" ] && ! "$bin/cutloop" version </dev/null | grep -F "CutLoop v$open (" >/dev/null; then
+    echo "Another CutLoop ($open) is still open. Close it, then open CutLoop again to get this one."
+    return
+  fi
+  if [ "${1:-}" != --no-launch ] && [ -z "$others" ] && [ -t 1 ]; then
     rm -rf "$tmp"
     cd "$start"
     exec "$bin/cutloop"
