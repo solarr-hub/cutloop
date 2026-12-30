@@ -39,6 +39,8 @@ pub struct Answers {
     pub language: String,
     pub time: String,
     pub name: String,
+    /// They have a channel and only want to clip for it: no plan, no ideas.
+    pub have: bool,
 }
 
 fn list(n: &VaultNote, k: &str) -> Vec<String> {
@@ -169,7 +171,7 @@ fn plan_note(p: &Value) -> String {
 
 pub async fn begin(a: Answers) -> Result<Value, String> {
     let pace = PACES.iter().find(|p| p.0 == a.time).unwrap_or(&PACES[0]);
-    let own = a.niche.split_whitespace().collect::<Vec<_>>().join(" ");
+    let own = if a.have { "Stream clips".to_string() } else { a.niche.split_whitespace().collect::<Vec<_>>().join(" ") };
     if own.chars().count() > 60 {
         return Err("Describe your niche in a few words.".into());
     }
@@ -191,7 +193,7 @@ pub async fn begin(a: Answers) -> Result<Value, String> {
         vec![first]
     });
     let name = a.name.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(50).collect::<String>();
-    let name = if name.is_empty() { names(&words, db::now_f64() as u64).into_iter().next().unwrap_or("My channel".into()) } else { name };
+    let name = if name.is_empty() && a.have { "My clips".into() } else if name.is_empty() { names(&words, db::now_f64() as u64).into_iter().next().unwrap_or("My channel".into()) } else { name };
     let ideas = note.as_ref().map(|n| list(n, "ideas")).filter(|i| !i.is_empty()).unwrap_or_else(|| own_ideas(&niche));
     let blurb = note.as_ref().map(|n| text(n, "blurb")).filter(|b| !b.is_empty()).unwrap_or_else(|| format!("Short videos about {}", niche.to_lowercase()));
     let slug = free_slug(&name);
@@ -208,10 +210,14 @@ pub async fn begin(a: Answers) -> Result<Value, String> {
     vault::ensure_channel_vault(&slug, &name, &niche, &pipeline, &ids, if niche == "Stream clips" { "split_facecam" } else { "full_action" });
     let mut prof = vault::load_channel_profile(&slug);
     prof["language"] = json!(lang);
-    prof["bio"] = plan["bio"].clone();
-    prof["plan"] = plan.clone();
+    if !a.have {
+        prof["bio"] = plan["bio"].clone();
+        prof["plan"] = plan.clone();
+    }
     vault::save_channel_profile(&slug, &prof)?;
-    save_plan(&slug, &plan)?;
+    if !a.have {
+        save_plan(&slug, &plan)?;
+    }
     save_env_updates(&HashMap::from([("ONBOARDING_COMPLETED".to_string(), "true".to_string())]))?;
     Ok(plan)
 }
@@ -232,7 +238,7 @@ pub async fn more_ideas(slug: &str) -> Result<Value, String> {
     let niche = plan["niche"].as_str().or(prof["niche"].as_str()).unwrap_or("short videos").to_string();
     let ideas = written(&niche, plan["language_name"].as_str().unwrap_or("English"), 8, &crate::stats::said(slug, 12)).await.map_err(|e| {
         tracing::info!(error = %e, "no new ideas");
-        if crate::brain::chosen() == "local" { "The AI on this computer isn't ready. Finish the install, or pick another one under Writing AI.".to_string() } else { crate::brain::plain(&e) }
+        if crate::brain::chosen() == "local" { "The AI on this computer isn't ready. Install it on the setup page, or pick another one under Writing AI.".to_string() } else { crate::brain::plain(&e) }
     })?;
     plan["ideas"] = json!(ideas);
     if plan["slug"].is_string() {
@@ -247,36 +253,52 @@ pub async fn more_ideas(slug: &str) -> Result<Value, String> {
     Ok(plan)
 }
 
-/// What this computer can do, in words.
-fn computer(rep: &Value, hw: &Value) -> Value {
+/// What this computer can do, in words. `shares` is a Mac whose graphics side can use all the memory.
+fn computer(rep: &Value, hw: &Value, shares: bool) -> Value {
     let gb = |v: &Value| v.as_f64().unwrap_or(0.0).round() as i64;
-    let gpu = hw["gpus"][0]["name"].as_str().map(String::from);
     let (ram, vram) = (gb(&hw["memory"]["total_gb"]), hw["total_vram_gb"].as_f64().unwrap_or(0.0));
-    let can = if vram >= 7.5 || ram >= 28 {
+    let can = if vram >= 7.5 || (shares && ram >= 28) {
         "Fast enough for everything, with the AI running right here."
     } else if ram >= 12 {
-        "Good. Making clips is quick, and the AI runs here but takes its time."
+        "Good for making clips. The AI runs here too, but takes its time."
     } else {
         "Fine for making clips. The AI would be slow here, so CutLoop works without it, or you can use one online."
     };
     let os = match hw["os"].as_str().unwrap_or("") { "windows" => "Windows", "macos" => "Mac", "linux" => "Linux", _ => "This computer" };
+    // Only NVIDIA's cards are looked for, so that's all there is to say. No Mac has one.
+    let gpu = hw["gpus"][0]["name"].as_str().or((os != "Mac").then_some("no NVIDIA card found"));
     json!({"os": os, "cores": hw["cpu"]["logical_cores"], "ram_gb": ram, "gpu": gpu, "free_gb": gb(&rep["free_disk_gb"]), "can": can, "small": vram < 7.5 && ram < 12})
+}
+
+/// Whether the AI's box starts ticked, and what's said next to it. `download_mb` is all of it, and
+/// `model_mb` only the model.
+fn ai_offer(pc: &Value, vram: f64, shares: bool, own_ai: bool, model_mb: f64, download_mb: f64) -> (bool, &'static str) {
+    let gb = model_mb / 1000.0;
+    if own_ai {
+        (false, "You already use another AI, and it stays in charge. This adds a free one that runs here.")
+    } else if pc["free_gb"].as_f64().unwrap_or(0.0) * 1000.0 <= download_mb * 1.3 + 5000.0 {
+        (false, "Free and private, but it needs more room than this disk has free.")
+    } else if pc["small"] == true {
+        (false, "Free and private, but slow on this computer. CutLoop works without it.")
+    } else if gb > 7.0 && !shares && vram < gb {
+        (false, "Free and private, but this one is big, and slow on this computer. CutLoop works without it.")
+    } else {
+        (true, "Free and private. Writes titles and answers your questions.")
+    }
 }
 
 async fn api_start() -> Response {
     let (rep, hw) = tokio::join!(installer::component_report(), onboarding::scan_hardware_and_deps());
-    let pc = computer(&rep, &hw);
+    let shares = onboarding::shares_memory();
+    let pc = computer(&rep, &hw, shares);
     let niches: Vec<Value> = library::niches().iter().map(|n| json!({"title": n.title, "blurb": text(n, "blurb"), "effort": text(n, "effort"), "names": names(&list(n, "words"), 0)})).collect();
     // On a Mac, the video engine and the listener come through Homebrew.
     let needs_brew = rep["os"] == "macos" && rep["brew"] != true
         && rep["components"].as_array().into_iter().flatten().any(|c| c["installed"] != true && (c["id"] == "ffmpeg" || c["id"] == "whisper"));
     let s = load_settings();
-    // Somebody who set up another AI doesn't need this one, and installing it would switch them over.
-    let own_ai = !installer::uses_ollama(&s.editor_provider);
     // Without Homebrew the listener counts as unsupported, but it's listed so one press gets it afterwards.
     let tools: Vec<Value> = rep["components"].as_array().into_iter().flatten().filter(|c| c["installed"] != true && c["id"] != "cloudflared")
         .filter(|c| c["supported"] == true || (needs_brew && c["id"] == "whisper"))
-        .filter(|c| !(own_ai && (c["id"] == "ollama" || c["id"] == "models")))
         .map(|c| {
             let id = c["id"].as_str().unwrap_or("");
             let (name, need) = match id {
@@ -286,8 +308,10 @@ async fn api_start() -> Response {
             json!({"id": id, "name": name, "need": need, "mb": c["approx_mb"]})
         })
         .collect();
+    let mb = |id: &str| tools.iter().find(|t| t["id"] == id).and_then(|t| t["mb"].as_f64()).unwrap_or(0.0);
+    let (on, why) = ai_offer(&pc, hw["total_vram_gb"].as_f64().unwrap_or(0.0), shares, installer::own_ai(&s), mb("models"), mb("ollama") + mb("models"));
     Json(json!({
-        "done": s.onboarding_completed, "pc": pc, "tools": tools, "niches": niches,
+        "done": s.onboarding_completed, "pc": pc, "tools": tools, "ai": {"on": on, "why": why}, "niches": niches,
         "needs_brew": needs_brew,
         "platforms": PLATFORMS.iter().map(|p| json!({"id": p.0, "name": p.1})).collect::<Vec<_>>(),
         "languages": LANGUAGES.iter().map(|p| json!({"id": p.0, "name": p.1})).collect::<Vec<_>>(),
@@ -343,6 +367,33 @@ pub fn routes() -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_said_about_a_computer_is_true() {
+        let rep = json!({"free_disk_gb": 500.0});
+        let pc = |os: &str, ram: f64, vram: f64, shares| {
+            let gpus = if vram > 0.0 { json!([{"name": "NVIDIA something"}]) } else { json!([]) };
+            computer(&rep, &json!({"os": os, "memory": {"total_gb": ram}, "gpus": gpus, "total_vram_gb": vram}), shares)
+        };
+        let fast = |v: &Value| v["can"].as_str().unwrap().starts_with("Fast");
+        // It may well have a card, only not one CutLoop can see.
+        let radeon = pc("windows", 31.7, 0.0, false);
+        assert_eq!(radeon["gpu"], "no NVIDIA card found");
+        assert!(!fast(&radeon));
+        assert!(fast(&pc("windows", 15.8, 8.0, false)) && fast(&pc("macos", 32.0, 0.0, true)));
+        assert!(pc("macos", 32.0, 0.0, true)["gpu"].is_null(), "no Mac has one, so it isn't missing");
+
+        // A big model is only ticked where it runs well.
+        let ticked = |pc: &Value, vram, shares, own, model_mb: f64| ai_offer(pc, vram, shares, own, model_mb, model_mb + 1200.0).0;
+        assert!(ticked(&radeon, 0.0, false, false, 3320.0) && !ticked(&radeon, 0.0, false, false, 15630.0));
+        assert!(ticked(&pc("macos", 32.0, 0.0, true), 0.0, true, false, 15630.0));
+        assert!(ticked(&pc("windows", 32.0, 24.0, false), 24.0, false, false, 17770.0));
+        assert!(!ticked(&pc("windows", 128.0, 8.0, false), 8.0, false, false, 22620.0), "it doesn't fit that card");
+        assert!(!ticked(&pc("windows", 7.8, 0.0, false), 0.0, false, false, 1930.0), "a small computer");
+        assert!(!ticked(&radeon, 0.0, false, true, 3320.0), "somebody with their own AI");
+        let full = computer(&json!({"free_disk_gb": 8.0}), &json!({"memory": {"total_gb": 32.0}}), false);
+        assert!(!ticked(&full, 0.0, false, false, 3320.0), "no room for it");
+    }
 
     #[test]
     fn names_are_different_from_each_other() {
