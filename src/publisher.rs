@@ -9,12 +9,13 @@
 //!   v3 resumable upload (OAuth refresh token, default `private`), and Buffer (experimental).
 
 use crate::auth::now_sec;
-use crate::captions::{self, CaptionStyle};
+use crate::captions::{self, CaptionStyle, Segment, Word};
 use crate::config::{exports_dir, load_settings};
 use crate::db::{self, ClipRecord};
 use crate::jobs::JobCtx;
 use crate::posting::base;
 use crate::router::{chat_json, editor_endpoint};
+use crate::script::Edits;
 use crate::vault::{get_compiled_context, load_channel_profile, slugify};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
@@ -157,12 +158,25 @@ fn post_title(clip: &ClipRecord) -> String {
     label.to_string()
 }
 
+/// What's spoken in a clip, as a code like "es". Empty means English, or that nobody knows.
+fn language(clip: &ClipRecord) -> String {
+    let heard = clip.vl_report["render"]["captions"]["language"].as_str().and_then(captions::language_code).map(String::from);
+    heard.or_else(|| captions::language_of(Path::new(&clip.source_path))).unwrap_or_default()
+}
+
+fn has_slur(text: &str, lang: &str) -> bool {
+    text.split_whitespace().any(|w| captions::is_slur(w, lang))
+}
+
 /// Deterministic package when no LLM is reachable.
 pub fn fallback_package(clip: &ClipRecord, transcript: &str, profile: &Value) -> Value {
-    let kws = extract_keywords(transcript, 8);
+    let lang = language(clip);
+    let mut kws = extract_keywords(transcript, 8);
+    let rude = CaptionStyle { language: lang.clone(), ..Default::default() };
+    kws.retain(|w| !captions::is_profane(w, &rude));
     let mut tags: Vec<String> = kws.iter().take(5).cloned().collect();
     tags.extend(niche_tags(profile));
-    let hook: String = transcript.split_whitespace().take(18).collect::<Vec<_>>().join(" ");
+    let hook = Some(captions::join_words(transcript.split_whitespace().flat_map(captions::pieces).take(18))).filter(|h| !has_slur(h, &lang)).unwrap_or_default();
     let title = Some(post_title(clip)).filter(|t| !t.is_empty()).or_else(|| kws.first().cloned()).unwrap_or_else(|| "New clip".into());
     let desc = if hook.is_empty() { title.clone() } else { format!("{hook}…") };
     let base = json!({"title": title, "description": desc, "hashtags": tags});
@@ -173,18 +187,47 @@ pub fn fallback_package(clip: &ClipRecord, transcript: &str, profile: &Value) ->
     json!({"engine": "deterministic-fallback", "platforms": platforms})
 }
 
-async fn clip_transcript(clip: &ClipRecord) -> String {
-    let p = Path::new(&clip.export_path);
-    if !p.is_file() || !captions::stt_configured() {
-        return String::new();
+/// The words of a finished clip as its captions spell them, and what counts as swearing in it.
+async fn spoken(clip: &ClipRecord) -> Option<(Vec<Word>, CaptionStyle)> {
+    let (video, stream) = (Path::new(&clip.export_path), Path::new(&clip.source_path));
+    if !video.is_file() || !captions::stt_configured() {
+        return None;
     }
-    captions::transcribe(p).await.map(|t| t.text).unwrap_or_default()
+    let mut edits = Edits::of(&clip.plan);
+    let kept: Vec<Segment> = serde_json::from_value(clip.vl_report["render"]["kept"].clone()).unwrap_or_default();
+    let (t, words) = if !kept.is_empty() && stream.is_file() {
+        // What the captions were made from. It was heard then, so this doesn't listen again.
+        let from = kept.iter().map(|s| s.src_start).fold(f64::MAX, f64::min);
+        let to = kept.iter().map(|s| s.src_end).fold(0.0, f64::max);
+        let t = captions::transcribe_part(stream, from, to).await.ok()?;
+        let words = captions::map_words_to_timeline(&captions::without_tails(edits.respell(&t.words)), &kept);
+        (t, words)
+    } else {
+        let t = captions::transcribe(video).await.ok()?;
+        // Fixes are kept on the stream's clock, and these words are on the clip's.
+        edits.fix = edits.fix.into_iter().filter_map(|f| captions::map_words_to_timeline(&[Word { start: f.at, end: f.at + 0.1, text: f.text }], &kept).pop()).map(|w| crate::script::Fix { at: w.start, text: w.text }).collect();
+        let words = edits.respell(&t.words);
+        (t, words)
+    };
+    let mut style = CaptionStyle::from_value(&clip.plan["captions"]);
+    style.language = captions::language_code(&t.language).map(String::from).unwrap_or_else(|| language(clip));
+    edits.allow(&mut style);
+    Some((words, style))
+}
+
+/// What was said, for writing a post from. Swearing is starred out like in the captions. Slurs stay
+/// as they are, so whoever uses this can see and refuse them.
+async fn clip_transcript(clip: &ClipRecord) -> String {
+    let Some((words, style)) = spoken(clip).await else { return String::new() };
+    let shown = |w: &Word| if captions::is_profane(&w.text, &style) && !captions::is_slur(&w.text, &style.language) { captions::mask_word(w.text.trim()) } else { w.text.clone() };
+    let texts: Vec<String> = words.iter().map(shown).collect();
+    captions::join_words(texts.iter().map(String::as_str))
 }
 
 pub async fn generate_package(clip: &ClipRecord, ctx: &JobCtx) -> Value {
     let profile = load_channel_profile(&clip.channel_slug);
     ctx.progress(10.0, "Transcribing clip for copywriting...");
-    let transcript = clip_transcript(clip).await;
+    let (transcript, lang) = (clip_transcript(clip).await, language(clip));
     let vault = get_compiled_context(&clip.channel_slug, &format!("{} titles hashtags", clip.title));
     let ep = editor_endpoint(Some(&profile));
     ctx.progress(40.0, &format!("Writing platform copy with {}...", ep.model));
@@ -195,7 +238,7 @@ pub async fn generate_package(clip: &ClipRecord, ctx: &JobCtx) -> Value {
         profile["niche"].as_str().unwrap_or(""),
         clip.title,
         vault.chars().take(1800).collect::<String>(),
-        if transcript.is_empty() { "(no transcript available)".to_string() } else { transcript.chars().take(3000).collect() }
+        if transcript.is_empty() { "(no transcript available)".to_string() } else { transcript.split_whitespace().filter(|w| !captions::is_slur(w, &lang)).collect::<Vec<_>>().join(" ").chars().take(3000).collect() }
     );
     let fallback = fallback_package(clip, &transcript, &profile);
     let mut pkg = match chat_json(json!([{"role": "system", "content": sys}, {"role": "user", "content": user}]), &ep, 0.6, None).await {
@@ -203,7 +246,10 @@ pub async fn generate_package(clip: &ClipRecord, ctx: &JobCtx) -> Value {
             let mut platforms = serde_json::Map::new();
             for p in PLATFORMS {
                 let fb_tags: Vec<String> = fallback["platforms"][*p]["hashtags"].as_array().map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect()).unwrap_or_default();
-                let src = if parsed[*p].is_object() { parsed[*p].clone() } else { fallback["platforms"][*p].clone() };
+                let own = &parsed[*p];
+                let texts = [&own["title"], &own["description"]].into_iter().chain(own["hashtags"].as_array().into_iter().flatten());
+                let clean = !texts.filter_map(Value::as_str).any(|t| has_slur(t, &lang));
+                let src = if own.is_object() && clean { own.clone() } else { fallback["platforms"][*p].clone() };
                 let mut merged = src.clone();
                 if merged["title"].as_str().unwrap_or("").is_empty() {
                     merged["title"] = fallback["platforms"][*p]["title"].clone();
@@ -313,13 +359,11 @@ pub async fn build_bundle(clip: &ClipRecord, pkg: &Value) -> Result<PathBuf, Str
         std::fs::copy(&thumb, &t).map_err(|e| e.to_string())?;
         files.push(("thumbnail.jpg".into(), t));
     }
-    if captions::stt_configured()
-        && let Ok(t) = captions::transcribe(video).await {
-            let style = CaptionStyle::from_value(&clip.plan["captions"]);
-            let srt = dir.join("captions.srt");
-            std::fs::write(&srt, captions::build_srt(&t.words, &style)).map_err(|e| e.to_string())?;
-            files.push(("captions.srt".into(), srt));
-        }
+    if let Some((words, style)) = spoken(clip).await {
+        let srt = dir.join("captions.srt");
+        std::fs::write(&srt, captions::build_srt(&words, &style)).map_err(|e| e.to_string())?;
+        files.push(("captions.srt".into(), srt));
+    }
     for p in PLATFORMS {
         let f = dir.join(format!("{p}.txt"));
         std::fs::write(&f, platform_text(&pkg["platforms"][*p])).map_err(|e| e.to_string())?;
@@ -1187,20 +1231,22 @@ async fn push_instagram_account(clip: &ClipRecord, pkg: &Value, creds: &Value) -
     Ok(json!({"id": media_id, "container_id": container_id, "platform": "instagram_reels", "token_revoked": true}))
 }
 
-/// Schedule a clip across every enabled social account for its channel with natural spacing + jitter.
+/// Schedule a clip across the accounts its channel posts to by itself, with natural spacing + jitter.
 pub fn auto_schedule_clip(clip: &ClipRecord, posts_per_day: u32, jitter_min: u32) -> Vec<db::ScheduledPost> {
     let accounts: Vec<db::SocialAccount> = db::list_social_accounts(Some(&clip.channel_slug)).into_iter().filter(|a| a.enabled && a.platform != "reminder").collect();
     let existing = db::scheduled_posts_in(&["scheduled", "posting", "handed"]);
+    let off = crate::posting::auto_off(&accounts);
     let interval_sec = (86_400.0 / (posts_per_day.max(1) as f64)).max(1800.0);
     let now = db::now_f64();
     let mut created = Vec::new();
     for (idx, acc) in accounts.into_iter().enumerate() {
-        if already_there(&clip.id, &acc) {
+        if already_there(&clip.id, &acc) || crate::posting::auto_skip(clip, &acc, &off).is_some() {
             continue;
         }
+        let same = crate::posting::same_accounts(std::slice::from_ref(&acc.id));
         let last_for_acc = existing
             .iter()
-            .filter(|p| p.account_id == acc.id)
+            .filter(|p| same.contains(&p.account_id))
             .map(|p| p.scheduled_for)
             .fold(now, f64::max);
         let jitter = ((idx as u32 * 7 + 3) % jitter_min.max(1)) as f64 * 60.0;
@@ -1307,6 +1353,18 @@ mod tests {
             let p = fallback_package(&clip("Ranked with Sam #1"), text, &json!({})).to_string().to_lowercase();
             assert!(!p.contains("till the end") && !p.contains("must-see"), "{p}");
         }
+    }
+
+    #[test]
+    fn a_slur_never_ends_up_in_a_post_nobody_wrote() {
+        let clip = |lang: &str| ClipRecord { id: "C".into(), title: "How it ended".into(), vl_report: json!({"render": {"captions": {"language": lang}}}), ..Default::default() };
+        let text = |lang: &str, said: &str| fallback_package(&clip(lang), said, &json!({})).to_string().to_lowercase();
+        let es = "mira ese maricones maricones que pasada";
+        assert!(!text("spanish", es).contains("maricones") && text("en", es).contains("maricones"), "each language has its own");
+        let p = text("en", "he called him a retard on stream");
+        assert!(!p.contains("retard") && p.contains("how it ended"), "{p}");
+        assert!(text("en", "what a lovely stream").contains("what a lovely stream…"));
+        assert!(text("ja", "今日は本当に面白い 配信でした").contains("今日は本当に面白い配信でした"), "no spaces where the script has none");
     }
 
     #[test]
