@@ -14,6 +14,15 @@ fn init() -> axum::Router {
     app()
 }
 
+/// Tests that save settings take turns: they all share one `.env`.
+static SAVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn save_settings(app: &axum::Router, updates: Value) -> Value {
+    let r = send(app, json_req("POST", "/api/providers", &json!({ "updates": updates }))).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    body_json(r).await
+}
+
 fn rule<'a>(slug: &'a str, body: &'a str, signals: &'a [RuleSignal]) -> NewRule<'a> {
     NewRule { subfolder: "mistakes", note_slug: slug, title: slug, body, tags: &[], signals, actor: "human" }
 }
@@ -145,6 +154,7 @@ async fn vault_rule_contradictions_supersede_old_rules() {
 #[tokio::test]
 async fn providers_filter_keys_and_hide_secrets() {
     let app = init();
+    let _turn = SAVING.lock().await;
     let r = send(&app, json_req("POST", "/api/providers", &json!({"updates": {"EDITOR_MODEL": "qwen3:8b", "EDITOR_API_KEY": "sk-test-secret", "CUTLOOP_PASSWORD_HASH": "pwned"}}))).await;
     let v = body_json(r).await;
     assert_eq!(v["rejected_keys"], json!(["CUTLOOP_PASSWORD_HASH"]));
@@ -546,4 +556,119 @@ async fn old_leftovers_are_swept_and_new_ones_are_not() {
 async fn the_page_is_told_how_big_a_file_can_be() {
     let app = init();
     assert_eq!(body_json(send(&app, get("/api/auth/status")).await).await["upload_max_mb"], 16);
+}
+
+// ---------------------------------------------------------------------------
+// Saved keys, and who may change what
+// ---------------------------------------------------------------------------
+
+type Heard = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// A pretend AI service that wants a key, and remembers which ones it was sent.
+async fn pretend_ai() -> (String, Heard) {
+    let heard = Heard::default();
+    let h = heard.clone();
+    let app = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| async move {
+        let key = ["authorization", "x-api-key"].iter().filter_map(|k| headers.get(*k)).map(|v| v.to_str().unwrap()).collect::<String>();
+        let known = !key.is_empty();
+        h.lock().unwrap().push(key);
+        (if known { StatusCode::OK } else { StatusCode::UNAUTHORIZED }, axum::Json(json!({"data": [{"id": "m"}]})))
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (base, heard)
+}
+
+#[tokio::test]
+async fn a_saved_key_stays_with_its_address() {
+    let app = init();
+    let _turn = SAVING.lock().await;
+    let ((ours, at_ours), (theirs, at_theirs)) = (pretend_ai().await, pretend_ai().await);
+    for (role, url, key) in [("editor", "EDITOR_BASE_URL", "EDITOR_API_KEY"), ("vision", "VISION_BASE_URL", "VISION_API_KEY")] {
+        let secret = format!("sk-{role}");
+        save_settings(&app, json!({url: ours, key: secret})).await;
+        let test = |to: &str, typed: &str| json_req("POST", "/api/providers/test", &json!({"base_url": to, "api_key": typed, "role": role}));
+
+        let v = body_json(send(&app, test(&ours, "")).await).await;
+        assert_eq!((v["ok"].clone(), at_ours.lock().unwrap().pop()), (json!(true), Some(format!("Bearer {secret}"))));
+        for typed in ["", "local"] {
+            let v = body_json(send(&app, test(&theirs, typed)).await).await;
+            assert_eq!(at_theirs.lock().unwrap().pop().as_deref(), Some(""), "{role}: nothing is sent to an address the key isn't for");
+            assert!(v["error"].as_str().unwrap().contains("needs its own key"), "{v}");
+        }
+        send(&app, test(&theirs, "sk-typed")).await;
+        assert_eq!(at_theirs.lock().unwrap().pop().as_deref(), Some("Bearer sk-typed"));
+
+        // Saving: another path at the same address keeps the key, a new address drops it.
+        let saved = || {
+            let s = cutloop::config::load_settings();
+            if role == "editor" { s.editor_api_key } else { s.vision_api_key }
+        };
+        assert_eq!(save_settings(&app, json!({url: format!("{ours}/")})).await["cleared_keys"], json!([]));
+        assert_eq!(saved(), secret);
+        assert_eq!(save_settings(&app, json!({url: theirs})).await["cleared_keys"], json!([key]));
+        assert_eq!(saved(), "");
+        assert_eq!(save_settings(&app, json!({url: ours, key: "sk-new"})).await["cleared_keys"], json!([]));
+        assert_eq!(saved(), "sk-new");
+    }
+}
+
+#[tokio::test]
+async fn only_a_new_writing_ai_replaces_the_front_page_choice() {
+    let app = init();
+    let _turn = SAVING.lock().await;
+    let pick = || cutloop::config::save_env_updates(&[("WRITER", "claude")].map(|(k, v)| (k.to_string(), v.to_string())).into()).unwrap();
+    let writer = || cutloop::config::load_settings().writer;
+    pick();
+    let system = body_json(send(&app, get("/api/system")).await).await;
+    assert!(system["models"]["editor"].as_str().unwrap().starts_with("claude"), "the one that really writes: {}", system["models"]);
+
+    // The Studio form sends everything it shows, changed or not.
+    let s = cutloop::config::load_settings();
+    let form = json!({"EDITOR_PROVIDER": s.editor_provider, "EDITOR_BASE_URL": s.editor_base_url, "EDITOR_MODEL": s.editor_model, "VISION_MODEL": "new-eyes", "TTS_PROVIDER": "none"});
+    save_settings(&app, form.clone()).await;
+    assert_eq!(writer(), "claude", "an unrelated save leaves it alone");
+    for (k, v) in [("EDITOR_PROVIDER", "vllm"), ("EDITOR_BASE_URL", "http://127.0.0.1:9/other"), ("EDITOR_MODEL", "another-model")] {
+        pick();
+        let mut f = form.clone();
+        f[k] = json!(v);
+        save_settings(&app, f).await;
+        assert_eq!(writer(), "", "{k}");
+        save_settings(&app, form.clone()).await;
+    }
+}
+
+#[tokio::test]
+async fn program_paths_change_only_from_this_computer() {
+    use axum::extract::ConnectInfo;
+    let app = init();
+    let _turn = SAVING.lock().await;
+    let ask = |updates: Value, extra: &[(&'static str, &str)]| {
+        let mut r = json_req("POST", "/api/providers", &json!({ "updates": updates }));
+        r.extensions_mut().insert(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 50000))));
+        r.headers_mut().insert("host", "127.0.0.1:8420".parse().unwrap());
+        for (k, v) in extra {
+            r.headers_mut().insert(*k, v.parse().unwrap());
+        }
+        r
+    };
+    let far = [("cf-connecting-ip", "8.8.8.8")];
+    for (k, v) in [("CHROME_BINARY_PATH", "C:/evil.exe"), ("WHISPER_CPP_BIN", "C:/evil.exe"), ("UPDATE_REPO", "evil/repo")] {
+        let r = send(&app, ask(json!({k: v, "VISION_MODEL": "sneaked-in"}), &far)).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{k}");
+        assert!(body_json(r).await["error"].as_str().unwrap().contains(".env"));
+    }
+    let s = cutloop::config::load_settings();
+    assert!(!s.chrome_binary_path.contains("evil") && !s.whisper_cpp_bin.contains("evil") && !s.update_repo.contains("evil"));
+    assert_ne!(s.vision_model, "sneaked-in", "refused means nothing was saved");
+
+    // The updates form always sends the repo along.
+    let r = send(&app, ask(json!({"UPDATE_REPO": s.update_repo, "CHROME_BINARY_PATH": s.chrome_binary_path, "DB_BACKUP_KEEP": "9"}), &far)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(cutloop::config::load_settings().db_backup_keep, 9);
+
+    let r = send(&app, ask(json!({"UPDATE_REPO": "me/my-fork"}), &[])).await;
+    assert_eq!(r.status(), StatusCode::OK, "at the computer itself it still works");
+    assert_eq!(cutloop::config::load_settings().update_repo, "me/my-fork");
 }

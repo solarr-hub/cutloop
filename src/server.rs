@@ -5,7 +5,7 @@ use crate::auth::{
     COOKIE_NAME, SESSION_TTL_SEC, check_rate_limit, clear_failed_login, client_ip, create_session_token, is_password_enabled, record_failed_login, set_password,
     verify_headers_session, verify_password,
 };
-use crate::config::{backups_dir, load_settings, save_env_updates, uploads_dir};
+use crate::config::{Settings, backups_dir, load_settings, save_env_updates, uploads_dir};
 use crate::db::{self, ClipRecord};
 use crate::events;
 use crate::harvester;
@@ -332,6 +332,8 @@ async fn api_events() -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infa
 
 async fn api_system() -> ApiResult {
     let s = load_settings();
+    // The one that really does the writing, which may have been picked on the front page.
+    let writer = crate::router::editor_endpoint(None);
     let channels = list_channels();
     let clips = db::list_clips(None);
     let jobs = db::list_jobs(25);
@@ -351,7 +353,7 @@ async fn api_system() -> ApiResult {
         "plugins": list_plugins(),
         "stt": {"configured": crate::captions::stt_configured(), "provider": s.stt_provider},
         "models": {
-            "editor": format!("{} · {}", s.editor_provider, s.editor_model),
+            "editor": format!("{} · {}", writer.name.trim_start_matches("cli-"), writer.model),
             "vision": format!("{} · {}", s.vision_provider, s.vision_model),
             "teacher": if s.teacher_enabled { s.teacher_model } else { "Disabled ($0 local mode)".into() },
             "tts": s.tts_provider,
@@ -1291,15 +1293,90 @@ struct UpdateProvidersReq {
     updates: HashMap<String, String>,
 }
 
-async fn api_save_providers(Json(body): Json<UpdateProvidersReq>) -> ApiResult {
+/// Settings that name a program to run, or where updates come from. Whoever can change one can run
+/// anything on this computer, so being signed in from somewhere else isn't enough.
+pub const THIS_PC_ONLY: &[&str] = &["WHISPER_CPP_BIN", "CHROME_BINARY_PATH", "UPDATE_REPO"];
+
+/// Did this come from the computer CutLoop runs on? A tunnel or proxy on the same computer also
+/// connects from here, but it passes on who is really asking or the outside address they used.
+fn from_this_pc(ip: &str, headers: &HeaderMap) -> bool {
+    let here = |v: &str| v == "localhost" || v.parse::<std::net::IpAddr>().is_ok_and(|a| a.to_canonical().is_loopback());
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).map(crate::util::host_without_port);
+    let passed_on = ["cf-connecting-ip", "cf-ray", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded"].iter().any(|h| headers.contains_key(*h));
+    here(ip) && !passed_on && host.is_none_or(|h| here(&h))
+}
+
+/// The settings in `updates` that would change something only this computer may change. A form that
+/// sends the old value along is fine.
+fn locked_changes(s: &Settings, updates: &HashMap<String, String>) -> Vec<&'static str> {
+    let now = |k: &str| match k {
+        "WHISPER_CPP_BIN" => &s.whisper_cpp_bin,
+        "CHROME_BINARY_PATH" => &s.chrome_binary_path,
+        _ => &s.update_repo,
+    };
+    THIS_PC_ONLY.iter().copied().filter(|k| updates.get(*k).is_some_and(|v| v.trim() != now(k))).collect()
+}
+
+/// Same scheme, host and port. Comparing the text would let `api.openai.com.example.net` pass.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a.trim()), reqwest::Url::parse(b.trim())) {
+        (Ok(x), Ok(y)) if x.origin().is_tuple() && y.origin().is_tuple() => x.origin() == y.origin(),
+        _ => a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/'),
+    }
+}
+
+/// The keys CutLoop fills in for programs on this computer that don't need one.
+fn real_key(k: &str) -> bool {
+    !matches!(k.trim(), "" | "ollama" | "local")
+}
+
+/// What has to change along with a new AI choice. A saved key stays with the address it was saved
+/// for: a new address without its own key gets none. And picking another writing AI undoes the one
+/// picked on the front page, which would win otherwise. Returns the keys that were dropped.
+pub fn settle_ai_choice(s: &Settings, updates: &mut HashMap<String, String>) -> Vec<&'static str> {
+    let homes = [
+        ("EDITOR_BASE_URL", &s.editor_base_url, "EDITOR_API_KEY", &s.editor_api_key),
+        ("VISION_BASE_URL", &s.vision_base_url, "VISION_API_KEY", &s.vision_api_key),
+        ("TEACHER_BASE_URL", &s.teacher_base_url, "TEACHER_API_KEY", &s.teacher_api_key),
+        ("OPENPIPE_BASE_URL", &s.openpipe_base_url, "OPENPIPE_API_KEY", &s.openpipe_api_key),
+        ("STT_BASE_URL", &s.stt_base_url, "STT_API_KEY", &s.stt_api_key),
+        ("TTS_BASE_URL", &s.tts_base_url, "TTS_API_KEY", &s.tts_api_key),
+        ("ZERNIO_BASE_URL", &s.zernio_base_url, "ZERNIO_API_KEY", &s.zernio_api_key),
+        ("IMAGE_GEN_BASE_URL", &s.image_gen_base_url, "IMAGE_GEN_API_KEY", &s.image_gen_api_key),
+    ];
+    let mut dropped = Vec::new();
+    for (url, old_url, key, old_key) in homes {
+        let moved = updates.get(url).is_some_and(|v| !same_origin(v, old_url));
+        if moved && real_key(old_key) && updates.get(key).is_none_or(|k| k.trim().is_empty()) {
+            updates.insert(key.into(), String::new());
+            dropped.push(key);
+        }
+    }
+    let other = |k: &str, old: &str| updates.get(k).is_some_and(|v| v.trim().trim_end_matches('/') != old.trim_end_matches('/'));
+    if other("EDITOR_PROVIDER", &s.editor_provider) || other("EDITOR_BASE_URL", &s.editor_base_url) || other("EDITOR_MODEL", &s.editor_model) {
+        updates.insert("WRITER".into(), String::new());
+    }
+    dropped
+}
+
+async fn api_save_providers(headers: HeaderMap, Extension(ClientIp(ip)): Extension<ClientIp>, Json(body): Json<UpdateProvidersReq>) -> ApiResult {
     let allowed: HashSet<&str> = PROVIDER_KEYS.iter().copied().collect();
     let rejected: Vec<String> = body.updates.keys().filter(|k| !allowed.contains(k.as_str())).cloned().collect();
-    let filtered: HashMap<String, String> = body.updates.into_iter().filter(|(k, _)| allowed.contains(k.as_str())).collect();
+    let mut filtered: HashMap<String, String> = body.updates.into_iter().filter(|(k, _)| allowed.contains(k.as_str())).collect();
+    let s = load_settings();
+    let locked = locked_changes(&s, &filtered);
+    if !locked.is_empty() && !from_this_pc(&ip, &headers) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            format!("Nothing was saved. {} can only be changed on the computer CutLoop runs on. Open CutLoop there, or change it in the .env file.", locked.join(" and ")),
+        ));
+    }
+    let dropped = settle_ai_choice(&s, &mut filtered);
     save_env_updates(&filtered).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     telemetry::invalidate_model_cache().await;
     let mut keys: Vec<&String> = filtered.keys().collect();
     keys.sort();
-    ok(json!({"ok": true, "updated_keys": keys, "rejected_keys": rejected, "restart_needed": filtered.keys().any(|k| ["QUEUE_BACKEND", "MAX_CONCURRENT_WORKERS", "REDIS_URL", "MAX_UPLOAD_MB", "VIDEO_ENCODER"].contains(&k.as_str()))}))
+    ok(json!({"ok": true, "updated_keys": keys, "rejected_keys": rejected, "cleared_keys": dropped, "restart_needed": filtered.keys().any(|k| ["QUEUE_BACKEND", "MAX_CONCURRENT_WORKERS", "REDIS_URL", "VIDEO_ENCODER"].contains(&k.as_str()))}))
 }
 
 #[derive(Deserialize)]
@@ -1313,14 +1390,23 @@ struct TestProvReq {
 
 async fn api_test_provider(Json(body): Json<TestProvReq>) -> ApiResult {
     let s = load_settings();
-    let key = if !body.api_key.trim().is_empty() && body.api_key.trim() != "local" {
-        body.api_key.trim().to_string()
-    } else if body.role == "vision" || body.base_url.trim_end_matches('/') == s.vision_base_url.trim_end_matches('/') {
-        s.vision_api_key
-    } else {
-        s.editor_api_key
+    let typed = body.api_key.trim();
+    if !typed.is_empty() && typed != "local" {
+        return ok(probe_endpoint(&body.base_url, typed).await);
+    }
+    // A saved key only ever goes back to the address it was saved for.
+    let (editor, vision) = ((&s.editor_base_url, &s.editor_api_key), (&s.vision_base_url, &s.vision_api_key));
+    let saved = match body.role.as_str() {
+        "vision" => vec![vision],
+        "editor" => vec![editor],
+        _ => vec![editor, vision],
     };
-    ok(probe_endpoint(&body.base_url, &key).await)
+    let key = saved.iter().find(|(url, _)| same_origin(url, &body.base_url)).map(|(_, k)| k.as_str());
+    let mut v = probe_endpoint(&body.base_url, key.unwrap_or("")).await;
+    if key.is_none() && matches!(v["status"].as_u64(), Some(401 | 403)) {
+        v["error"] = json!("This address needs its own key. Paste it, then test again.");
+    }
+    ok(v)
 }
 
 // ---------------------------------------------------------------------------
@@ -1717,6 +1803,53 @@ pub fn build_router() -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_belongs_to_one_origin() {
+        let home = "https://api.openai.com/v1";
+        for same in ["https://api.openai.com/v1/", "https://API.openai.com:443/other", " https://api.openai.com "] {
+            assert!(same_origin(same, home), "{same}");
+        }
+        for other in ["https://api.openai.com.evil.example/v1", "https://api.openai.com@evil.example/v1", "http://api.openai.com/v1", "https://api.openai.com:8443/v1", "", "nonsense"] {
+            assert!(!same_origin(other, home), "{other}");
+        }
+        assert!(same_origin("antigravity://local", "antigravity://local") && same_origin("", ""));
+    }
+
+    #[test]
+    fn only_this_computer_counts_as_this_computer() {
+        let with = |h: &[(&'static str, &str)]| h.iter().map(|(k, v)| (header::HeaderName::from_static(k), v.parse().unwrap())).collect::<HeaderMap>();
+        assert!(from_this_pc("127.0.0.1", &with(&[("host", "localhost:8420")])));
+        assert!(from_this_pc("::1", &with(&[("host", "[::1]:8420")])));
+        assert!(from_this_pc("::ffff:127.0.0.1", &with(&[])));
+        for (ip, h) in [
+            ("192.168.1.20", with(&[("host", "192.168.1.5:8420")])),
+            ("local", with(&[])),
+            // Tunnels and proxies on this computer, which connect from 127.0.0.1 themselves.
+            ("127.0.0.1", with(&[("host", "localhost:8420"), ("cf-connecting-ip", "8.8.8.8")])),
+            ("127.0.0.1", with(&[("host", "localhost:8420"), ("x-forwarded-for", "127.0.0.1")])),
+            ("127.0.0.1", with(&[("host", "clips.example.com")])),
+        ] {
+            assert!(!from_this_pc(ip, &h), "{ip} {h:?}");
+        }
+    }
+
+    #[test]
+    fn uploads_are_turned_away_before_they_start() {
+        let code = |len, max, free| wont_fit(len, max, free).map(|e| e.0.status());
+        assert!(code(8 * GIB, 8 * GIB, 100 * GIB).is_none());
+        assert_eq!(code(9 * GIB, 8 * GIB, 100 * GIB), Some(StatusCode::PAYLOAD_TOO_LARGE));
+        assert_eq!(code(9 * GIB, 64 * GIB, 9 * GIB), Some(StatusCode::INSUFFICIENT_STORAGE));
+        assert_eq!(code(0, 64 * GIB, GIB / 2), Some(StatusCode::INSUFFICIENT_STORAGE), "no length sent, but the disk is already full");
+        assert_eq!((size_text(16 * MIB), size_text(3 * GIB / 2)), ("16 MB".to_string(), "1.5 GB".to_string()));
+    }
+
+    #[test]
+    fn the_upload_limit_is_only_told_to_someone_signed_in() {
+        assert!(status_view(true, false, 8192).get("upload_max_mb").is_none());
+        assert_eq!(status_view(true, true, 8192)["upload_max_mb"], 8192);
+        assert_eq!((upload_limit_mb(8192, true), upload_limit_mb(8192, false), upload_limit_mb(16, true)), (95, 8192, 16));
+    }
 
     #[test]
     fn range_parsing() {
