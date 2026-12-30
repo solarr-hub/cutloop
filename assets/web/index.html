@@ -103,7 +103,7 @@
               <button class="quick-card" data-go-tab="channels" type="button">
                 <span class="qc-icon">📺</span>
                 <strong>Connect Your Channel</strong>
-                <span>Set your channel name, what it does, style preset &amp; link YouTube/TikTok.</span>
+                <span>Set your channel name, what it does and its style, then connect the accounts you post to.</span>
               </button>
               <button class="quick-card" id="homeQuickDemo" type="button">
                 <span class="qc-icon">🎬</span>
@@ -373,15 +373,15 @@
               <div class="connect-grid" style="margin-bottom:12px;">
                 <button class="connect-btn-card" data-quick-connect="youtube" type="button">
                   <span class="cb-ico">▶️</span>
-                  <div><strong>Connect YouTube</strong><span>Sign in via browser session</span></div>
+                  <div><strong>Connect YouTube</strong><span>Set it up on your clips page</span></div>
                 </button>
                 <button class="connect-btn-card" data-quick-connect="tiktok" type="button">
                   <span class="cb-ico">🎵</span>
-                  <div><strong>Connect TikTok</strong><span>Sign in via browser session</span></div>
+                  <div><strong>Connect TikTok</strong><span>Set it up on your clips page</span></div>
                 </button>
                 <button class="connect-btn-card" data-quick-connect="instagram" type="button">
                   <span class="cb-ico">📸</span>
-                  <div><strong>Connect Instagram</strong><span>Sign in via browser session</span></div>
+                  <div><strong>Connect Instagram</strong><span>Set it up on your clips page</span></div>
                 </button>
                 <button class="connect-btn-card" data-quick-connect="buffer" type="button">
                   <span class="cb-ico">🗓️</span>
@@ -1065,9 +1065,9 @@
                 <h3 class="card-title">⚡ Durable Workflow Engine &amp; Chrome Auto-Scheduler</h3>
                 <span id="wfChromeBadge" class="tag">Chrome --</span>
               </div>
-              <p class="sub">SQLite-checkpointed pipeline (<code>HookGate → TitleTagAgent → SafeZone → Dedupe → SchedulePost → MetricsSync24h</code>) with automatic fallback: <strong>Chrome CDP → Buffer → Zernio → Official API → Mobile Export Pack</strong>.</p>
+              <p class="sub">Checks a clip step by step (<code>HookGate → TitleTagAgent → SafeZone → Dedupe → SchedulePost → MetricsSync24h</code>). A dry run tries the steps and posts nothing. A live run puts the clip on your posting schedule, using the accounts you connected on <a href="/">your clips page</a>. The browser sign-in here is only used by dry runs.</p>
               <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
-                <button id="btnOpenLoginBrowser" class="btn btn-primary btn-sm" type="button">🌐 Open Studio Browser to Log In (YT / IG / TikTok)</button>
+                <button id="btnOpenLoginBrowser" class="btn btn-primary btn-sm" type="button">🌐 Sign in for dry runs</button>
                 <button id="btnRunWfDry" class="btn btn-sm" type="button">🧪 Dry-Run Selected Clip</button>
                 <button id="btnRunWfLive" class="btn btn-purple btn-sm" type="button">🚀 Run Live Pipeline</button>
                 <button id="btnMobilePack" class="btn btn-sm" type="button">📱 1-Tap Mobile Export Pack</button>

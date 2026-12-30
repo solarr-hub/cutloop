@@ -1113,7 +1113,7 @@
   $("btnOpenLoginBrowser")?.addEventListener("click", async () => {
     try {
       const r = await api("/api/browser/login", { method: "POST", body: JSON.stringify({ platform: "all" }) });
-      showToast("Opened dedicated Studio Browser — log into YT/IG/TikTok once, then close it!");
+      showToast("Opened a browser to sign in. Only dry runs use it. To post, connect your accounts on your clips page.");
       $("powerToolOut").textContent = JSON.stringify(r, null, 2);
     } catch (e) { showToast(e.message); }
   });
@@ -1994,7 +1994,7 @@
               </div>
               <button type="button" class="btn btn-sm btn-red" data-del-quick-acc="${esc(a.id)}">Disconnect</button>
             </div>`).join("")
-        : `<div class="item sub">No accounts connected for this channel yet. Click YouTube, TikTok, Instagram, or Buffer above to connect in 1 click.</div>`;
+        : `<div class="item sub">No accounts connected for this channel yet. Pick one above to set it up.</div>`;
     } catch (e) {
       box.innerHTML = `<div class="item sub">${esc(e.message)}</div>`;
     }
@@ -2012,7 +2012,7 @@
   });
 
   document.querySelectorAll("[data-quick-connect]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       const plat = btn.dataset.quickConnect;
       const ch = $("chConnectTarget")?.value || "";
       if (!ch) return showToast("Create or select a channel on the left first!");
@@ -2021,18 +2021,9 @@
         showToast("Paste your Buffer API token to import all Buffer channels in 1 click!");
         return;
       }
-      try {
-        const r = await api("/api/browser/login", {
-          method: "POST",
-          body: JSON.stringify({ channel_slug: ch, platform: plat }),
-        });
-        showToast(r.message || `Opened ${plat} login — sign in once and CutLoop remembers your session!`);
-        setTimeout(loadChannelConnectedAccounts, 2500);
-      } catch (err) {
-        // Fallback: guide user cleanly to Post & Schedule to save credentials
-        showToast(`${err.message} — you can also link it in Post & Schedule.`);
-        document.querySelector('.nav-btn[data-tab="social"]')?.click();
-      }
+      // The clips page owns connecting accounts. It opens on the channel saved here.
+      try { localStorage.setItem("cl.channel", ch); } catch { /* private window */ }
+      location.href = "/#connect";
     });
   });
 
