@@ -109,6 +109,7 @@ async fn fake(State(w): State<W>, req: Request) -> Response {
             }
             j(json!({"id": "zp1", "status": "scheduled"}))
         }
+        ("GET", "/posts/zp1") if set("zernio_post") == "trouble" => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"message": "Post not found"}))).into_response(),
         ("GET", "/posts/zp1") if set("zernio_post") == "gone" => (StatusCode::NOT_FOUND, axum::Json(json!({"message": "Post not found"}))).into_response(),
         ("GET", "/posts/zp1") => j(json!({"status": "failed", "platforms": [{"error": {"message": "Video too short"}}]})),
         // Upload-Post
@@ -1094,6 +1095,9 @@ async fn a_post_deleted_over_there_can_be_cancelled_here() {
 
     // Its time comes and it isn't there: nobody can tell whether it went out first.
     let id = handed("G4", &zer).await;
+    set("zernio_post", "trouble");
+    posting::run_queue(now + 14.0 * DAY + 3000.0).await;
+    assert!(there(&id), "a server error isn't an answer");
     set("zernio_post", "gone");
     let p = until(&id, "unknown", 14.0 * DAY + 4000.0).await;
     assert!(p.last_error.contains("doesn't have this any more"), "{}", p.last_error);
