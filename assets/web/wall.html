@@ -34,14 +34,17 @@
     <nav class="pages" aria-label="Pages"><a href="/" aria-current="page">Clips</a><a href="/numbers">Numbers</a><a href="/notes">Notes</a><a href="/address">Go online</a></nav>
     <label class="who">Clipping for <select id="channel"></select></label>
     <span id="live" class="live">Starting</span>
-    <button class="quiet" id="brainBtn" type="button">Writing AI</button>
-    <button class="quiet" id="looksBtn" type="button">Caption look</button>
-    <button class="quiet" id="voicesBtn" type="button">Voices</button>
-    <a class="quiet" href="/studio">All tools</a>
+    <div class="tools">
+      <button class="quiet" id="brainBtn" type="button">Writing AI</button>
+      <button class="quiet" id="looksBtn" type="button">Caption look</button>
+      <button class="quiet" id="voicesBtn" type="button">Voices</button>
+      <a class="quiet" href="/studio">All tools</a>
+    </div>
   </header>
 
   <div id="setup" class="setup" hidden></div>
   <div id="missed" class="setup" role="status" hidden></div>
+  <div id="signedOut" class="setup" role="status" hidden></div>
   <div id="due" class="setup" role="status" hidden></div>
   <div id="calm" class="setup" role="status" hidden></div>
 
@@ -61,6 +64,7 @@
       <div class="reelhead">
         <h1 id="heroTitle" class="tape"></h1>
         <p id="heroMeta"></p>
+        <label class="speak">They speak <select id="speak"></select></label>
         <button class="quiet" id="twAsk" type="button" hidden></button>
         <button class="quiet" id="rescan" type="button">Scan again</button>
         <button class="quiet" id="dropStream" type="button">Delete stream</button>
@@ -177,6 +181,7 @@
 <dialog id="poster" class="small" aria-labelledby="oTitle">
   <form class="vbox" id="oForm">
     <div class="phead"><h2 id="oTitle">Post this clip</h2><button class="quiet" id="oClose" type="button">Close</button></div>
+    <p id="oLoud" class="err" hidden>Swearing isn't bleeped in this one. Listen to it before you post it.</p>
     <fieldset class="vlist"><legend>Where</legend><div id="oWhere" class="plist"></div><p id="oFree" class="note">With a free reminder, CutLoop gives you the video and the words when it's time, and you tap Post.</p></fieldset>
     <button class="quiet left" id="oMore" type="button">Connect Buffer, vidIQ or another service</button>
     <fieldset class="layouts"><legend>When</legend>
@@ -234,6 +239,7 @@
 <dialog id="services" class="small" aria-labelledby="sTitle">
   <div class="vbox">
     <div class="phead"><h2 id="sTitle">Where clips get posted</h2><button class="quiet" id="sClose" type="button">Close</button></div>
+    <p id="sAuto" class="note" hidden>Automatic posting sends finished clips out without you pressing Post it. Turn it on in All tools. It uses the accounts ticked here.</p>
     <p id="sErr" class="err" role="alert"></p>
     <div id="sList" class="slist"></div>
   </div>
@@ -261,9 +267,9 @@
 <dialog id="script" class="wideish" aria-labelledby="wTitle">
   <form class="vbox" id="wForm">
     <div class="phead"><h2 id="wTitle">Edit the words</h2><button class="quiet" data-close type="button">Close</button></div>
-    <p class="note">Tap a word to cut it out of the video. Drag across to cut a bunch. Double tap one to fix its spelling.</p>
+    <p class="note">Tap a word to cut it out of the video. Drag across to cut a bunch. Double tap one to fix its spelling, or press E on a keyboard.<span id="wLoud" hidden> The underlined ones get bleeped. Double tap one to change that.</span></p>
     <div id="wWords" class="wwords"></div>
-    <div id="wFix" class="vrow" hidden><label for="wText">Spell it</label><input id="wText" type="text" maxlength="80"><button class="btn" id="wSet" type="button">OK</button><label class="check"><input type="checkbox" id="wAlways" checked> Always spell it like this</label></div>
+    <div id="wFix" class="vrow" hidden><label for="wText">Spell it</label><input id="wText" type="text" maxlength="80"><button class="btn" id="wSet" type="button">OK</button><label class="check"><input type="checkbox" id="wAlways" checked> Always spell it like this</label><label class="check" id="wLetRow"><input type="checkbox" id="wLet"> Don't bleep this word</label></div>
     <p id="wLen" class="note" role="status"></p>
     <p id="wErr" class="err" role="alert"></p>
     <div class="vact"><button class="btn go" id="wGo">Save</button><button class="btn" id="wUms" type="button">Cut every um and uh</button><button class="quiet" id="wClear" type="button">Put everything back</button></div>
@@ -309,6 +315,13 @@
     <div id="spList" class="slist"></div>
     <p id="spErr" class="err" role="alert"></p>
   </div>
+</dialog>
+<dialog id="sure" class="small" role="alertdialog" aria-labelledby="qTitle" aria-describedby="qText">
+  <form class="vbox" method="dialog">
+    <h2 id="qTitle"></h2>
+    <p id="qText"></p>
+    <div class="vact"><button class="btn" id="qNo" value="no">Cancel</button><button class="btn go" id="qYes" value="yes"></button></div>
+  </form>
 </dialog>
 <div id="toast" class="toast" role="status" hidden></div>
 <script src="/static/wall.js"></script>
