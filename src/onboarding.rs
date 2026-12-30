@@ -198,7 +198,7 @@ pub fn model_tiers() -> Vec<Value> {
         }),
         json!({
             "id": "cpu_16gb",
-            "name": "No graphics card, 16 GB of memory",
+            "name": "No NVIDIA card, 16 GB of memory",
             "min_ram_gb": 12,
             "min_vram_gb": 0,
             "provider": "ollama",
@@ -215,7 +215,24 @@ pub fn model_tiers() -> Vec<Value> {
         }),
         json!({
             "id": "cpu_32_64gb",
-            "name": "No graphics card, 32 GB of memory or more",
+            "name": "No NVIDIA card, 32 GB of memory or more",
+            "min_ram_gb": 28,
+            "min_vram_gb": 0,
+            "provider": "ollama",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "editor_model": "qwen3.5:4b",
+            "alt_editor_models": ["qwen3.5:9b", "gemma4:26b-a4b-it-qat"],
+            "vision_model": "qwen3.5:4b",
+            "alt_vision_models": ["qwen3.5:9b", "gemma4:26b-a4b-it-qat"],
+            "packaging_model": "qwen3.5:4b",
+            "recommended_preset": "growth_squad",
+            "recommended_agents": 4,
+            "recommended_channels": 5,
+            "notes": "3.3 GB. Runs on the processor and leaves the computer room to breathe. The bigger ones write better and take longer."
+        }),
+        json!({
+            "id": "mac_32gb",
+            "name": "Apple Mac, 32 GB of memory or more",
             "min_ram_gb": 28,
             "min_vram_gb": 0,
             "provider": "ollama",
@@ -228,11 +245,11 @@ pub fn model_tiers() -> Vec<Value> {
             "recommended_preset": "growth_squad",
             "recommended_agents": 4,
             "recommended_channels": 5,
-            "notes": "15.6 GB. A big model that only uses a small part of itself for each word, so a processor can keep up."
+            "notes": "15.6 GB. A big model that only uses a small part of itself for each word, so a Mac can keep up."
         }),
         json!({
             "id": "cpu_128gb_server",
-            "name": "Big server, 128 GB of memory, no graphics card",
+            "name": "Big server, 128 GB of memory, no NVIDIA card",
             "min_ram_gb": 96,
             "min_vram_gb": 0,
             "provider": "ollama",
@@ -353,16 +370,27 @@ pub fn model_tiers() -> Vec<Value> {
     ]
 }
 
+/// Apple's own chips lend the graphics side all of the memory, so big models run well on them even
+/// though no card is found.
+pub fn shares_memory() -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+}
+
 /// What fits this computer. Anything local comes first: CutLoop is free and runs at home.
 pub fn recommend_tier_id(total_ram_gb: f64, total_vram_gb: f64) -> &'static str {
+    tier_for(total_ram_gb, total_vram_gb, shares_memory())
+}
+
+fn tier_for(total_ram_gb: f64, total_vram_gb: f64, shares_memory: bool) -> &'static str {
     match (total_vram_gb, total_ram_gb) {
         (v, _) if v >= 44.0 => "cluster_48_500gb",
         (v, _) if v >= 19.0 => "gpu_24gb",
         (v, _) if v >= 9.5 => "gpu_12_16gb",
         (_, r) if r >= 96.0 => "cpu_128gb_server",
         (v, _) if v >= 5.5 => "gpu_8gb",
-        (_, r) if r >= 28.0 => "cpu_32_64gb",
         (v, _) if v >= 3.5 => "gpu_4gb",
+        (_, r) if r >= 28.0 && shares_memory => "mac_32gb",
+        (_, r) if r >= 28.0 => "cpu_32_64gb",
         (_, r) if r >= 12.0 => "cpu_16gb",
         (_, r) if r >= 6.0 => "small_8gb",
         // Under 6 GB nothing local is any good.
@@ -370,11 +398,24 @@ pub fn recommend_tier_id(total_ram_gb: f64, total_vram_gb: f64) -> &'static str 
     }
 }
 
-pub async fn scan_hardware_and_deps() -> Value {
+/// What's read off the computer, its memory, and the memory of its cards.
+async fn machine() -> (Value, f64, f64) {
     let snap = tokio::task::spawn_blocking(telemetry::snapshot).await.unwrap_or_else(|_| json!({}));
-    let total_ram_gb = snap["memory"]["total_gb"].as_f64().unwrap_or(0.0);
+    let ram = snap["memory"]["total_gb"].as_f64().unwrap_or(0.0);
+    let vram = snap["gpus"].as_array().into_iter().flatten().map(|g| g["mem_total_mb"].as_f64().unwrap_or(0.0) / 1024.0).sum();
+    (snap, ram, vram)
+}
+
+/// Only the computer itself. Looking for AI servers too takes seconds on Windows when there are none,
+/// and the start page shouldn't wait for that.
+pub async fn scan_hardware() -> Value {
+    let (snap, ram, vram) = machine().await;
+    json!({"os": std::env::consts::OS, "cpu": snap["cpu"], "memory": snap["memory"], "gpus": snap["gpus"], "total_vram_gb": (vram * 10.0).round() / 10.0, "recommended_tier": recommend_tier_id(ram, vram)})
+}
+
+pub async fn scan_hardware_and_deps() -> Value {
+    let (snap, total_ram_gb, total_vram_gb) = machine().await;
     let gpus = snap["gpus"].as_array().cloned().unwrap_or_default();
-    let total_vram_gb: f64 = gpus.iter().map(|g| g["mem_total_mb"].as_f64().unwrap_or(0.0) / 1024.0).sum();
     let gpu_names: Vec<String> = gpus.iter().filter_map(|g| g["name"].as_str().map(String::from)).collect();
     let recommended_id = recommend_tier_id(total_ram_gb, total_vram_gb);
     let legacy_pascal_gpu = gpu_names.iter().any(|g| {
@@ -431,26 +472,15 @@ pub async fn scan_hardware_and_deps() -> Value {
     })
 }
 
-/// Trigger a 1-click Ollama model pull (`POST http://127.0.0.1:11434/api/pull`) and stream progress via SSE.
+/// Get one Ollama model by name. It answers when the model is here, however long that takes.
 pub async fn pull_ollama_model(model: &str) -> Result<Value, String> {
     let model = model.trim().to_string();
     if model.is_empty() {
         return Err("Model name cannot be empty".into());
     }
-    let client = Client::builder().timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())?;
-    let resp = client
-        .post("http://127.0.0.1:11434/api/pull")
-        .json(&json!({"name": model, "stream": false}))
-        .send()
-        .await
-        .map_err(|e| format!("Ollama not reachable at 127.0.0.1:11434: {e}"))?;
-    let status = resp.status();
-    let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-    if !status.is_success() {
-        return Err(format!("Ollama pull failed ({status}): {}", body["error"].as_str().unwrap_or("")));
-    }
+    crate::installer::pull_named(&model).await?;
     crate::events::publish("onboarding", json!({"kind": "ollama_pull", "model": model, "status": "done"}));
-    Ok(json!({"ok": true, "model": model, "response": body}))
+    Ok(json!({"ok": true, "model": model, "response": {"status": "success"}}))
 }
 
 /// These name a program to run or where updates come from. The wizard never sends them.
@@ -555,12 +585,14 @@ mod tests {
     #[test]
     fn every_computer_gets_a_model_that_fits_it() {
         for (ram, vram, want) in [
+            // No card CutLoop knows how to use, which can also be a big one from AMD.
             (4.0, 0.0, "openrouter_cloud"),
             (7.8, 0.0, "small_8gb"),
             (15.8, 0.0, "cpu_16gb"),
             (31.7, 0.0, "cpu_32_64gb"),
             (128.0, 0.0, "cpu_128gb_server"),
             (15.8, 4.0, "gpu_4gb"),
+            (31.7, 4.0, "gpu_4gb"),
             (15.3, 7.96, "gpu_8gb"),
             (64.0, 8.0, "gpu_8gb"),
             (32.0, 12.0, "gpu_12_16gb"),
@@ -568,7 +600,7 @@ mod tests {
             (64.0, 24.0, "gpu_24gb"),
             (256.0, 500.0, "cluster_48_500gb"),
         ] {
-            assert_eq!(recommend_tier_id(ram, vram), want, "{ram} GB, {vram} GB card");
+            assert_eq!(tier_for(ram, vram, false), want, "{ram} GB, {vram} GB card");
             let tier = model_tiers().into_iter().find(|t| t["id"] == want).unwrap();
             if tier["provider"] != "ollama" {
                 continue;
@@ -580,6 +612,13 @@ mod tests {
             assert_ne!(gb, crate::installer::approx_model_gb("never heard of it"), "{write} has no size");
             let room = if want.starts_with("gpu") { vram - 1.9 } else { ram * 0.55 };
             assert!(gb <= room, "{write} ({gb} GB) on {ram} GB, {vram} GB card");
+            // An ordinary PC isn't asked to run a huge model on its processor.
+            assert!(want.starts_with("gpu") || ram >= 96.0 || gb < 7.0, "{write} ({gb} GB) with no card");
         }
+        // A Mac has no card either, but runs the big one well.
+        for (ram, want) in [(7.8, "small_8gb"), (16.0, "cpu_16gb"), (32.0, "mac_32gb"), (64.0, "mac_32gb")] {
+            assert_eq!(tier_for(ram, 0.0, true), want, "Mac with {ram} GB");
+        }
+        assert_eq!(crate::installer::recommended_models("mac_32gb").0, "gemma4:26b-a4b-it-qat");
     }
 }

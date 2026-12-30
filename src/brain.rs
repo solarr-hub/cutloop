@@ -488,7 +488,7 @@ async fn api_try() -> Response {
         Ok(Ok(_)) => fail("It answered, but not with a title. Try once more."),
         Ok(Err(e)) => {
             tracing::info!(brain = chosen(), why = %e, "the writing AI didn't answer");
-            if chosen() == "local" { fail("There's no writing AI running on this computer. CutLoop still works without one: it uses lines from the clip.") } else { fail(plain(&e)) }
+            if chosen() == "local" { fail("There's no writing AI running on this computer. You can add one on the setup page. CutLoop still works without one: it uses lines from the clip.") } else { fail(plain(&e)) }
         }
         Err(_) => fail("It took too long."),
     }

@@ -1090,7 +1090,7 @@ async fn transcribe_whisper_cpp(wav: &Path, language: Option<&str>) -> Result<Tr
         return Err("WHISPER_CPP_MODEL is not set".into());
     }
     let out_base = wav.with_extension("wcpp");
-    let out = crate::util::tokio_cmd(&s.whisper_cpp_bin)
+    let ran = crate::util::tokio_cmd(&s.whisper_cpp_bin)
         .args(["-m", &s.whisper_cpp_model, "-f"])
         .arg(wav)
         // Without `-l` it takes everything for English.
@@ -1098,8 +1098,12 @@ async fn transcribe_whisper_cpp(wav: &Path, language: Option<&str>) -> Result<Tr
         .arg(&out_base)
         .kill_on_drop(true)
         .output()
-        .await
-        .map_err(|e| format!("whisper.cpp binary '{}' not runnable: {e}", s.whisper_cpp_bin))?;
+        .await;
+    if let Some(why) = crate::installer::listener_trouble(&s.whisper_cpp_bin, ran.as_ref().map(|o| o.status)) {
+        tracing::warn!(program = %s.whisper_cpp_bin, "the listener can't start: {ran:?}");
+        return Err(why.into());
+    }
+    let out = ran.map_err(|e| format!("whisper.cpp binary '{}' not runnable: {e}", s.whisper_cpp_bin))?;
     if !out.status.success() {
         return Err(format!("whisper.cpp failed: {}", String::from_utf8_lossy(&out.stderr).chars().take(300).collect::<String>()));
     }
