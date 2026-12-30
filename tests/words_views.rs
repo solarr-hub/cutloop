@@ -84,7 +84,7 @@ async fn titles_first_lines_and_top_posts() {
     assert!(call("/api/wall/words", words("Better", &"word ".repeat(20))).await.unwrap_err().contains("60"));
     let j = call("/api/wall/words", words("Better", "Chat lost {it} over this")).await.unwrap();
     let job = db::get_job(j["job_id"].as_str().unwrap()).unwrap();
-    assert!(call("/api/wall/words", words("Better", "Again")).await.unwrap_err().contains("still being worked on"));
+    assert!(call("/api/wall/words", words("Better", "Again")).await.unwrap_err().contains("already being changed"));
     if real {
         let out = learning::job_manual_edit(&JobCtx::detached(), &job.payload).await.unwrap();
         let c = db::get_clip("OLD").unwrap();

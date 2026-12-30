@@ -9,7 +9,7 @@
 //! Only official, documented endpoints are used, always with the user's own key.
 
 use crate::config::{Settings, load_settings, save_env_updates};
-use crate::{db, jobs, production};
+use crate::{production, wall};
 use axum::extract::Path as AxPath;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -349,7 +349,10 @@ async fn api_preview(Json(b): Json<SayReq>) -> Response {
 
 /// Put a voice line on a finished clip, or take it off again when `text` is empty.
 async fn api_put(Json(b): Json<SayReq>) -> Response {
-    let Some(clip) = db::get_clip(&b.clip_id) else { return fail("That clip is gone.") };
+    let clip = match wall::to_change(&b.clip_id) {
+        Ok(c) => c,
+        Err((code, m)) => return wall::fail(code, m),
+    };
     if clip.pipeline != "vod_clip" {
         return fail("Voices can only be added to clips made from a stream.");
     }
@@ -382,9 +385,16 @@ async fn api_put(Json(b): Json<SayReq>) -> Response {
         }
         (json!({"path": out.to_string_lossy(), "text": text, "at_sec": b.at, "duration_sec": dur, "provider": b.provider, "voice": b.voice.trim()}), "voice added".to_string())
     };
-    match jobs::enqueue("manual_edit", &clip.channel_slug, &clip.id, json!({"clip_id": clip.id, "voice_line": line, "note": note})).await {
-        Ok(j) => (StatusCode::ACCEPTED, Json(json!({"ok": true, "job_id": j.id}))).into_response(),
-        Err(e) => fail(e),
+    let made = line["path"].as_str().map(String::from);
+    match wall::change(&clip, json!({"voice_line": line, "note": note})).await {
+        Ok(j) => (StatusCode::ACCEPTED, Json(json!({"ok": true, "job_id": j}))).into_response(),
+        Err((code, m)) => {
+            // Speaking takes a while, so another change may have got in first.
+            if let Some(f) = made {
+                let _ = std::fs::remove_file(f);
+            }
+            wall::fail(code, m)
+        }
     }
 }
 

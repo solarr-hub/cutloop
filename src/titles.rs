@@ -8,7 +8,7 @@ use crate::captions::{self, CaptionStyle, Word, mask_word, normalize_token};
 use crate::db::{self, ClipRecord};
 use crate::router::{chat_json, editor_endpoint};
 use crate::script::Edits;
-use crate::{harvester, jobs, publisher, story, taste, vault};
+use crate::{harvester, publisher, story, taste, vault, wall};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -395,16 +395,16 @@ struct WordsReq {
 
 /// Rename a clip and change its opening words. Only the words on screen need a new render.
 async fn api_words(Json(b): Json<WordsReq>) -> Response {
-    let Some(mut clip) = db::get_clip(&b.clip_id) else { return fail("That clip is gone.") };
+    let mut clip = match wall::to_change(&b.clip_id) {
+        Ok(c) => c,
+        Err((code, m)) => return wall::fail(code, m),
+    };
     let (title, opener) = (b.title.trim(), b.opener.split_whitespace().collect::<Vec<_>>().join(" "));
     if title.is_empty() || title.chars().count() > 100 {
         return fail("Give it a title of up to 100 characters.");
     }
     if opener.chars().count() > 60 {
         return fail("Keep the opening words under 60 characters, so people can read them in time.");
-    }
-    if db::list_jobs(60).iter().any(|j| j.clip_id == clip.id && matches!(j.status.as_str(), "queued" | "running")) {
-        return fail("This clip is still being worked on. Try again when it's done.");
     }
     let redo = opener != clip.plan["opener"]["text"].as_str().unwrap_or("");
     if redo && clip.pipeline != "vod_clip" {
@@ -414,18 +414,38 @@ async fn api_words(Json(b): Json<WordsReq>) -> Response {
         return fail("The stream's video file was deleted, so the words on screen can't be changed.");
     }
     if title != clip.title {
-        clip.title = title.into();
+        // It was given the old title when it started, and would save the post with that.
+        if db::unfinished_jobs().iter().any(|j| j.kind == "publish_package" && j.clip_id == clip.id) {
+            return wall::fail(StatusCode::CONFLICT, "This clip's post is being written right now. Try again when that's done.");
+        }
+        let old = std::mem::replace(&mut clip.title, title.into());
         if let Err(e) = db::upsert_clip(&clip) {
             return fail(e);
         }
+        rename_post(&clip, &old);
     }
     if !redo {
         return Json(json!({"ok": true, "job_id": null})).into_response();
     }
     let line = if opener.is_empty() { Value::Null } else { json!({"text": opener, "sec": OPENER_SEC}) };
-    match jobs::enqueue("manual_edit", &clip.channel_slug, &clip.id, json!({"clip_id": clip.id, "opener": line, "note": if opener.is_empty() { "opening words removed" } else { "opening words added" }})).await {
-        Ok(j) => (StatusCode::ACCEPTED, Json(json!({"ok": true, "job_id": j.id}))).into_response(),
-        Err(e) => fail(e),
+    match wall::change(&clip, json!({"opener": line, "note": if opener.is_empty() { "opening words removed" } else { "opening words added" }})).await {
+        Ok(j) => (StatusCode::ACCEPTED, Json(json!({"ok": true, "job_id": j}))).into_response(),
+        Err((code, m)) => wall::fail(code, m),
+    }
+}
+
+/// A post that was written with the clip's old title gets the new one. One with its own title keeps it.
+fn rename_post(clip: &ClipRecord, old: &str) {
+    let Some(mut pack) = db::get_package(&clip.id) else { return };
+    let mut changed = false;
+    for t in pack.get_mut("platforms").and_then(Value::as_object_mut).into_iter().flatten().filter_map(|(_, p)| p.get_mut("title")) {
+        if t.as_str().is_some_and(|t| !t.is_empty() && (t == old || t == without_time(old))) {
+            *t = json!(without_time(&clip.title));
+            changed = true;
+        }
+    }
+    if changed && let Err(e) = db::save_package(&clip.id, &pack) {
+        tracing::warn!(clip = %clip.id, error = %e, "the saved post kept the old title");
     }
 }
 

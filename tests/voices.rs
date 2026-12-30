@@ -141,6 +141,14 @@ async fn voices_from_key_to_clip() {
     // Fixing something else keeps the voice; taking it off removes it.
     let c = learning::job_critique(&JobCtx::detached(), &json!({"clip_id": id, "critique": "overall audio is too quiet"})).await.unwrap();
     assert_eq!(c["clip"]["plan"]["voice_line"]["text"], "watch this");
+    // While something else is being done to the clip, nothing is spoken and no file is left behind.
+    let voices = || std::fs::read_dir(home.join("exports").join(ch).join("voices")).unwrap().count();
+    let before = (voices(), log.lock().unwrap().len());
+    let busy = cutloop::jobs::enqueue("critique", ch, &id, json!({"clip_id": id})).await.unwrap();
+    let r = send(&app, put("me too", 1.0)).await;
+    assert_eq!((r.status(), error(r).await.as_str()), (StatusCode::CONFLICT, db::CLIP_BUSY));
+    assert_eq!((voices(), log.lock().unwrap().len()), before);
+    db::finish_job(&busy.id, "done", "", "", &json!({}), "");
     let c = run(put("", 0.0)).await;
     let p = c["export_path"].as_str().unwrap();
     assert!(volume(p, "3.4", "1", hi) < on - 20.0, "voice is gone");

@@ -4,7 +4,7 @@
 //! and the same FFmpeg filter that burn captions into clips, so what you pick is what you get.
 
 use crate::captions::{self, CaptionStyle, LOOK_KEYS, Word};
-use crate::{config, db, jobs, vault};
+use crate::{config, db, vault, wall};
 use axum::extract::{Multipart, Path as AxPath, Query};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -324,10 +324,10 @@ struct UseReq {
 
 async fn api_use(Json(b): Json<UseReq>) -> Response {
     let Some(look) = all().into_iter().find(|l| l.id == b.look) else { return fail(StatusCode::NOT_FOUND, "That look is gone.") };
-    let clip = if b.clip.is_empty() { None } else { db::get_clip(&b.clip) };
-    if !b.clip.is_empty() && clip.is_none() {
-        return fail(StatusCode::NOT_FOUND, "That clip is gone.");
-    }
+    let clip = match (!b.clip.is_empty()).then(|| wall::to_render(&b.clip)).transpose() {
+        Ok(c) => c,
+        Err((code, m)) => return fail(code, m),
+    };
     if b.always {
         let ch = clip.as_ref().map(|c| c.channel_slug.clone()).unwrap_or_else(|| vault::slugify(&b.channel));
         if ch.is_empty() {
@@ -348,9 +348,9 @@ async fn api_use(Json(b): Json<UseReq>) -> Response {
         if caps == c.plan["captions"] {
             return Json(json!({"ok": true, "job_id": null})).into_response();
         }
-        match jobs::enqueue("manual_edit", &c.channel_slug, &c.id, json!({"clip_id": c.id, "captions": caps, "note": format!("caption look: {}", look.name)})).await {
-            Ok(j) => job = Some(j.id),
-            Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e),
+        match wall::change(&c, json!({"captions": caps, "note": format!("caption look: {}", look.name)})).await {
+            Ok(j) => job = Some(j),
+            Err((code, m)) => return fail(code, m),
         }
     }
     Json(json!({"ok": true, "job_id": job})).into_response()

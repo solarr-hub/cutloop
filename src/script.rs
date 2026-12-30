@@ -4,7 +4,7 @@
 //! can be kept so the same name comes out right next time.
 
 use crate::captions::{self, CaptionStyle, Segment, Word, is_profane, normalize_token};
-use crate::{db, harvester, jobs, story, vault};
+use crate::{db, harvester, story, vault, wall};
 use axum::extract::{Path as AxPath, Query};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -204,7 +204,10 @@ struct WordsReq {
 }
 
 async fn api_edit(AxPath(id): AxPath<String>, Json(b): Json<WordsReq>) -> Response {
-    let Some(clip) = db::get_clip(&id) else { return fail(StatusCode::NOT_FOUND, "That clip is gone.") };
+    let clip = match wall::to_change(&id) {
+        Ok(c) => c,
+        Err((code, m)) => return fail(code, m),
+    };
     let (words, _) = match heard(&clip).await {
         Ok(w) => w,
         Err(e) => return fail(StatusCode::CONFLICT, e),
@@ -257,9 +260,9 @@ async fn api_edit(AxPath(id): AxPath<String>, Json(b): Json<WordsReq>) -> Respon
         }
     }
     let note = if new.cut != old.cut { "words cut" } else if new.fix != old.fix { "words fixed" } else { "bleeps changed" };
-    match jobs::enqueue("manual_edit", &clip.channel_slug, &clip.id, json!({"clip_id": clip.id, "words": new, "note": note})).await {
-        Ok(j) => Json(json!({"ok": true, "job_id": j.id, "remembered": names.len()})).into_response(),
-        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
+    match wall::change(&clip, json!({"words": new, "note": note})).await {
+        Ok(j) => Json(json!({"ok": true, "job_id": j, "remembered": names.len()})).into_response(),
+        Err((code, m)) => fail(code, m),
     }
 }
 
@@ -277,9 +280,8 @@ async fn api_restore(AxPath(id): AxPath<String>, Json(b): Json<RestoreReq>) -> R
     if old.version == clip.version {
         return fail(StatusCode::BAD_REQUEST, "That's the version you have now.");
     }
-    let busy = db::list_jobs(200).into_iter().any(|j| matches!(j.status.as_str(), "queued" | "running") && j.clip_id == id);
-    if busy {
-        return fail(StatusCode::CONFLICT, "This clip is being changed right now. Try again in a moment.");
+    if db::clip_job(&id).is_some() {
+        return fail(StatusCode::CONFLICT, db::CLIP_BUSY);
     }
     let made = tokio::task::spawn_blocking(move || {
         let version = clip.version + 1;
