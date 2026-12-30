@@ -534,7 +534,7 @@ pub fn snap_to_pauses(s: &Signals, words: &[Word], lines: &[story::Line], start:
             .filter_map(|i| {
                 let (prev, next) = (i.checked_sub(1).map(|k| &words[k]), words.get(i));
                 let (left, right) = (prev.map(|w| w.end).unwrap_or(0.0), next.map(|w| w.start).unwrap_or(s.duration));
-                if right - left < 0.35 && !prev.is_some_and(|w| w.text.trim_end().ends_with(['.', '!', '?'])) {
+                if right - left < 0.35 && !prev.is_some_and(|w| w.text.trim_end().ends_with(captions::SENTENCE_ENDS)) {
                     return None;
                 }
                 if at_word_start { next.map(|_| (right - 0.15).max(left)) } else { prev.map(|_| (left + 0.35).min(right.max(left))) }
@@ -588,6 +588,8 @@ fn let_it_land(s: &Signals, words: &[Word], lines: &[story::Line], end: f64, lat
 
 /// This many moments clipped or replayed by viewers, and CutLoop stops adding guesses of its own.
 const ENOUGH_PICKS: usize = 6;
+/// This many taps about length, and it's how somebody likes their clips and not about one card.
+const SURE_LENGTH: u32 = 3;
 /// The most a pick can score when nothing viewers did backs up any of them.
 const BEST_GUESS: f64 = 60.0;
 
@@ -603,7 +605,10 @@ pub fn build_candidates_with(s: &Signals, words: &[Word], opts: WindowOpts, tast
     let scores = score_timeline(s);
     // A learned length wins over the default range: "too long" must be able to go below it.
     let (min_len, max_len) = match taste.target_len {
-        Some(t) => ((t * 0.8).max(5.0), t * 1.2),
+        Some(t) if taste.length_votes >= SURE_LENGTH => ((t * 0.8).max(5.0), t * 1.2),
+        // One or two taps were about those cards, so the rest keeps a bit more room. Not much more: a
+        // card that was too long has to come out shorter, or it counts as rated and is gone.
+        Some(t) => ((t * 0.75).max(5.0), t * 1.25),
         // Leave room for snapping to pauses, so clips still land inside the asked-for range.
         None if opts.max_len - opts.min_len > 20.0 => (opts.min_len + 2.5, opts.max_len - 9.0),
         None => (opts.min_len, opts.max_len),
@@ -630,8 +635,8 @@ pub fn build_candidates_with(s: &Signals, words: &[Word], opts: WindowOpts, tast
             kept.push((r.best.0, r.best.1.min(s.duration), max_score * (0.3 + 0.7 * r.how), r.best.0 + 0.6 * (r.best.1 - r.best.0), Source::Replay));
         }
         let best = s.crowd.iter().map(|m| m.strength()).fold(0.0, f64::max);
-        // Viewers chose these lengths, so only a learned one changes them much.
-        let (least, most) = if taste.target_len.is_some() { (min_len, max_len) } else { (opts.min_len.min(15.0), opts.max_len) };
+        // Viewers chose these lengths, so only one that was asked for a few times changes them much.
+        let (least, most) = if taste.target_len.is_some() && taste.length_votes >= SURE_LENGTH { (min_len, max_len) } else { (opts.min_len.min(15.0), opts.max_len) };
         for m in &s.crowd {
             let (a, b) = (m.start.max(0.0), m.end.min(s.duration));
             // A long clip keeps its end: that's where the thing happens, and people press the button after.
@@ -779,10 +784,13 @@ fn scan_path(vod: &VodRecord) -> PathBuf {
     vod_dir(&vod.channel_slug).join(format!("{}.scan.json", vod.id))
 }
 
+fn last_scan(vod: &VodRecord) -> SavedScan {
+    std::fs::read(scan_path(vod)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
 /// The words said in one part of a scanned stream. Empty when it was never transcribed.
 pub fn said_between(vod: &VodRecord, start: f64, end: f64) -> Vec<Word> {
-    let scan = std::fs::read(scan_path(vod)).ok().and_then(|b| serde_json::from_slice::<SavedScan>(&b).ok()).unwrap_or_default();
-    window_words(&scan.words, start, end).cloned().collect()
+    window_words(&last_scan(vod).words, start, end).cloned().collect()
 }
 
 fn save_scan(vod: &VodRecord, scan: &SavedScan) -> Result<(), String> {
@@ -885,15 +893,66 @@ pub async fn ytdlp_list(what: &str, most: usize) -> Result<Value, String> {
     serde_json::from_slice(&out.stdout).map_err(|_| "That page couldn't be read.".to_string())
 }
 
-async fn ytdlp_download_vod(ctx: &JobCtx, url: &str, dest: &Path) -> Result<(), String> {
-    let first = ytdlp_download_once(ctx, url, dest).await;
-    if first.is_err() {
-        ctx.progress(3.0, "That didn't work. Updating the downloader...");
-        if crate::installer::update_ytdlp().await {
-            return ytdlp_download_once(ctx, url, dest).await;
+/// Which version of a video to get: the biggest whose short side is at most 1080, so an upright one
+/// comes in full size too. `to_watch` is for videos that get played here: H.264 plays everywhere, and
+/// HDR colours would come out wrong in a clip.
+pub fn formats(to_watch: bool) -> [&'static str; 4] {
+    ["-f", "bv*[ext=mp4]+ba[ext=m4a]/b", "-S", if to_watch { "res:1080,fps,hdr:SDR,vcodec:h264" } else { "res:1080" }]
+}
+
+/// Half-made files that go away when the work on them is stopped. They're named `<id>.` and then something.
+struct Unfinished {
+    dir: PathBuf,
+    own: String,
+    done: bool,
+}
+
+impl Unfinished {
+    fn new(dir: &Path, own: String) -> Self {
+        Unfinished { dir: dir.to_path_buf(), own, done: false }
+    }
+
+    /// True when nothing is left except `keep` and the saved scan.
+    fn clear(&self, keep: Option<&Path>) -> bool {
+        let files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten().map(|e| e.path());
+        let ours = |p: &PathBuf| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&self.own) && !n.to_string_lossy().ends_with(".scan.json"));
+        files.filter(|p| ours(p) && Some(p.as_path()) != keep).fold(true, |all, p| std::fs::remove_file(p).is_ok() && all)
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        // Windows holds on to a file for a moment after the program that wrote it is gone.
+        for _ in 0..20 {
+            if self.done || self.clear(None) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
-    first
+}
+
+/// Download a stream. What a failed one leaves behind stays, so trying again goes on from there.
+/// Stopping it takes everything away.
+async fn ytdlp_download_vod(ctx: &JobCtx, url: &str, dest: &Path) -> Result<(), String> {
+    let own = format!("{}.", dest.file_stem().unwrap_or_default().to_string_lossy());
+    let mut parts = Unfinished::new(dest.parent().unwrap_or(dest), own);
+    let hear = |p: f64| ctx.progress(5.0 + 40.0 * p / 100.0, &format!("Downloading the stream, {p:.0}%"));
+    let mut got = ytdlp_fetch(url, formats(true), dest, hear).await;
+    if got.is_err() {
+        ctx.progress(3.0, "That didn't work. Updating the downloader...");
+        if crate::installer::update_ytdlp().await {
+            got = ytdlp_fetch(url, formats(true), dest, hear).await;
+        }
+    }
+    parts.done = true;
+    if got.is_ok() {
+        parts.clear(Some(dest));
+    }
+    got.map_err(|e| {
+        tracing::warn!("yt-dlp download failed: {}", e.chars().take(1500).collect::<String>());
+        why_not(&e)
+    })
 }
 
 /// What to tell someone when a download fails: the line that says why, not the warnings above it.
@@ -923,9 +982,13 @@ pub async fn each_line(out: impl AsyncRead + Unpin, mut hear: impl FnMut(&str)) 
     }
 }
 
-async fn ytdlp_download_once(ctx: &JobCtx, url: &str, dest: &Path) -> Result<(), String> {
-    let mut child = crate::util::tokio_cmd("yt-dlp")
-        .args(["--newline", "--no-playlist", "-N", "6", "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080]/b", "--merge-output-format", "mp4", "-o"])
+/// Download one video. `hear` gets the percentage. The error is what yt-dlp complained about.
+/// Dropping this ends the downloader and everything it started.
+pub async fn ytdlp_fetch(url: &str, formats: [&str; 4], dest: &Path, hear: impl Fn(f64)) -> Result<(), String> {
+    let child = crate::util::tokio_cmd("yt-dlp")
+        .args(["--newline", "--no-playlist", "-N", "6"])
+        .args(formats)
+        .args(["--merge-output-format", "mp4", "-o"])
         .arg(dest)
         .arg("--")
         .arg(crate::util::validate_remote_media_url(url)?)
@@ -935,21 +998,23 @@ async fn ytdlp_download_once(ctx: &JobCtx, url: &str, dest: &Path) -> Result<(),
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("yt-dlp not found on PATH: {e}"))?;
-    let stdout = child.stdout.take().ok_or("no yt-dlp stdout")?;
-    let progress = each_line(stdout, |line| {
-        if let Some(p) = parse_ytdlp_progress(line) {
-            ctx.progress(5.0 + 40.0 * p / 100.0, &format!("Downloading VOD {p:.0}%"));
-        }
-    });
-    // Both at once, so a long list of warnings can't fill the other pipe either.
-    let (_, out) = tokio::join!(progress, child.wait_with_output());
-    let out = out.map_err(|e| e.to_string())?;
-    if !out.status.success() || !dest.exists() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        tracing::warn!("yt-dlp download failed: {}", err.chars().take(1500).collect::<String>());
-        return Err(why_not(&err));
-    }
-    Ok(())
+    let mut child = crate::util::ProcTree::new(child);
+    let (stdout, stderr) = (child.stdout.take().ok_or("no yt-dlp stdout")?, child.stderr.take().ok_or("no yt-dlp stderr")?);
+    let mut said = String::new();
+    // Both at once, so a long list of warnings can't fill the other pipe.
+    tokio::join!(
+        each_line(stdout, |line| {
+            if let Some(p) = parse_ytdlp_progress(line) {
+                hear(p);
+            }
+        }),
+        each_line(stderr, |line| {
+            said.push_str(line);
+            said.push('\n');
+        })
+    );
+    let status = child.wait().await.map_err(|e| e.to_string())?;
+    if status.success() && dest.exists() { Ok(()) } else { Err(said) }
 }
 
 /// Fetch the live-chat replay, when the stream has one. Never fails the harvest: chat is a bonus.
@@ -962,8 +1027,10 @@ pub async fn ytdlp_chat(url: &str, dir: &Path) -> Vec<crate::chat::ChatMessage> 
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .status();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(1200), run).await;
+        .spawn();
+    let Ok(child) = run else { return Vec::new() };
+    let mut child = crate::util::ProcTree::new(child);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1200), child.wait()).await;
     match tokio::fs::read_to_string(dir.join("chat.live_chat.json")).await {
         Ok(raw) => crate::chat::parse_chat(&raw),
         Err(_) => Vec::new(),
@@ -1003,6 +1070,82 @@ pub async fn scan_loudness(ctx: &JobCtx, src: &Path, dur: f64, tmp: &Path, from:
     Ok(parse_rms_levels(&std::fs::read_to_string(tmp.join("rms.txt")).unwrap_or_default()))
 }
 
+const NO_ENGINE: &str = "This needs the video engine. Install it above.";
+const ONLY_SOUND: &str = "That file only has sound. CutLoop needs a video.";
+const NOT_A_VIDEO: &str = "That file isn't a video, or it didn't finish copying. Try the original.";
+const CUT_SHORT: &str = "This recording was cut short. I fixed what was there.";
+const SILENT: &str = "This video has no sound, so I could only go by the picture.";
+
+/// Nothing can be scanned without the video engine. While it's being installed, wait for it.
+async fn video_engine(ctx: &JobCtx) -> Result<(), String> {
+    loop {
+        let coming = db::unfinished_jobs().iter().any(|j| j.kind == "install_deps" && crate::installer::brings(&j.payload, "ffmpeg", &Value::Null));
+        if tokio::task::spawn_blocking(crate::installer::ffmpeg_ready).await.unwrap_or(false) {
+            return Ok(());
+        }
+        if !coming {
+            return Err(NO_ENGINE.into());
+        }
+        ctx.progress(1.0, "Waiting for the video engine to be installed...");
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+struct Media {
+    dur: f64,
+    sound: bool,
+    picture: bool,
+}
+
+async fn look_at(src: &Path) -> Result<Media, String> {
+    let src = src.to_path_buf();
+    let meta = tokio::task::spawn_blocking(move || crate::probes::ffprobe_json(&src)).await.map_err(|e| e.to_string())?;
+    let has = |f: &dyn Fn(&Value) -> bool| meta["streams"].as_array().into_iter().flatten().any(f);
+    Ok(Media {
+        dur: crate::probes::duration_from_meta(&meta),
+        sound: has(&|s| s["codec_type"] == "audio"),
+        // The cover of a song counts as a video stream too.
+        picture: has(&|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1),
+    })
+}
+
+/// A recording that stopped when the PC did has no length written in it. A copy with the same
+/// picture and sound gets one. The person's own file is never changed.
+async fn give_it_a_length(ctx: &JobCtx, vod: &mut VodRecord) -> Result<Media, String> {
+    let (src, dir) = (PathBuf::from(&vod.source_path), vod_dir(&vod.channel_slug));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let need = std::fs::metadata(&src).map(|m| m.len() as f64 / 1e9).unwrap_or(0.0);
+    if crate::installer::free_disk_gb(&dir) < need + 1.0 {
+        return Err(format!("This recording was cut short, and fixing it needs {:.0} GB of free space.", (need + 1.0).ceil()));
+    }
+    ctx.progress(45.0, "This recording was cut short. Fixing it...");
+    let mut parts = Unfinished::new(&dir, format!("{}.part.", vod.id));
+    // Not every kind of sound and picture fits in an mp4.
+    for ext in ["mp4", "mkv"] {
+        let part = dir.join(format!("{}.part.{ext}", vod.id));
+        let args = ["-y", "-hide_banner", "-loglevel", "error", "-i", &src.to_string_lossy(), "-map", "0:V:0", "-map", "0:a?", "-c", "copy", &part.to_string_lossy()].map(String::from);
+        if run_ffmpeg(&args, None, 0.0, ctx, 45.0, 46.0, "Fixing the recording").await.is_err() {
+            continue;
+        }
+        let media = look_at(&part).await?;
+        // A picture that was named like a video comes out as a single frame.
+        if media.dur < 1.0 {
+            continue;
+        }
+        let fixed = dir.join(format!("{}.{ext}", vod.id));
+        std::fs::rename(&part, &fixed).map_err(|e| format!("The fixed recording couldn't be saved: {e}"))?;
+        vod.source_path = fixed.to_string_lossy().to_string();
+        db::upsert_vod(vod)?;
+        // Only ever CutLoop's own copy of it.
+        if src != fixed && src.parent() == Some(dir.as_path()) {
+            let _ = std::fs::remove_file(&src);
+        }
+        parts.done = parts.clear(None);
+        return Ok(media);
+    }
+    Err(NOT_A_VIDEO.into())
+}
+
 /// Scan a stream and fill its candidate list. A failure is written on the stream itself, so the
 /// dashboard can say what went wrong instead of showing it as "analyzing" forever.
 pub async fn job_harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
@@ -1028,7 +1171,9 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
     let use_transcript = payload["use_transcript"].as_bool().unwrap_or(true);
     vod.status = "analyzing".into();
     let _ = db::upsert_vod(&vod);
+    video_engine(ctx).await?;
 
+    let before = last_scan(&vod);
     let mut heatmap = Vec::new();
     let mut chat_replay = false;
     let mut creator = vod.signals["creator"].clone();
@@ -1066,18 +1211,33 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
         vod.source_path = dest.to_string_lossy().to_string();
         let _ = db::upsert_vod(&vod);
     }
-    let src = PathBuf::from(&vod.source_path);
+    let mut src = PathBuf::from(&vod.source_path);
     if !src.is_file() {
-        return Err(format!("VOD media missing: {}", src.display()));
+        return Err("The video for this stream isn't on this computer any more. Add it again to scan it.".into());
     }
-    let s2 = src.clone();
-    let (dur, has_audio) = tokio::task::spawn_blocking(move || (crate::probes::media_duration(&s2), crate::probes::has_audio_stream(&s2))).await.map_err(|e| e.to_string())?;
-    if dur <= 0.0 {
-        return Err("Could not read VOD duration".into());
+    let mut media = look_at(&src).await?;
+    if !media.picture {
+        return Err(if media.sound { ONLY_SOUND } else { NOT_A_VIDEO }.into());
+    }
+    let mut note = vod.signals["note"].as_str().filter(|n| *n == CUT_SHORT).unwrap_or("").to_string();
+    if media.dur <= 0.0 {
+        media = give_it_a_length(ctx, &mut vod).await?;
+        src = PathBuf::from(&vod.source_path);
+        note = CUT_SHORT.into();
+    }
+    let (dur, has_audio) = (media.dur, media.sound);
+    if !has_audio {
+        note = format!("{note} {SILENT}").trim().into();
     }
     vod.duration_sec = dur;
+    // What was found before stays when this time nobody could look.
+    let before = if (before.signals.duration - dur).abs() < 1.0 { before.signals } else { Signals::default() };
+    let no_answer = !vod.source_url.is_empty() && info.is_null();
     let mut sig = Signals::new(dur);
     sig.add_heatmap(&heatmap);
+    if no_answer && before.heatmap.len() == sig.len() {
+        sig.heatmap = before.heatmap;
+    }
 
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let src_s = src.to_string_lossy().to_string();
@@ -1097,24 +1257,46 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
         let txt = std::fs::read_to_string(tmp.path().join("scenes.txt")).unwrap_or_default();
         sig.add_scenes(&parse_pts_times(&txt));
     }
-    let twitch = crate::vault::load_channel_profile(&vod.channel_slug)["twitch"].as_str().and_then(crate::crowd::login);
+    // A channel can clip more than one streamer, so the name that belongs to this stream comes first.
     let on_twitch = info["extractor_key"].as_str().is_some_and(|k| k.starts_with("Twitch"));
-    let who = if on_twitch { info["uploader_id"].as_str().and_then(crate::crowd::login) } else { twitch };
-    let mut clips_note = Value::Null;
-    if has_audio && let Some(who) = who {
+    let theirs = vod.signals["twitch"].as_str().and_then(crate::crowd::login);
+    let mut names: Vec<String> = if on_twitch {
+        info["uploader_id"].as_str().and_then(crate::crowd::login).into_iter().collect()
+    } else {
+        theirs.into_iter().chain(crate::vault::load_channel_profile(&vod.channel_slug)["twitch"].as_str().and_then(crate::crowd::login)).collect()
+    };
+    names.dedup();
+    let old_note = vod.signals["viewer_clips"].clone();
+    let (mut clips_note, mut couldnt) = (Value::Null, None);
+    for who in names.iter().filter(|_| has_audio) {
         // A Twitch replay starts when the stream did. Anything else is matched by sound alone.
         let live_from = if on_twitch { info["timestamp"].as_f64() } else { None };
         let made = info["release_timestamp"].as_f64().or(info["timestamp"].as_f64()).map(|t| t + dur).or_else(|| std::fs::metadata(&src).and_then(|m| m.modified()).ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64()));
         let c2 = ctx.clone();
-        match crate::crowd::moments(&who, live_from, made.unwrap_or(0.0), dur, &src, tmp.path(), move |f, m| c2.progress(66.0 + 9.0 * f, m)).await {
+        match crate::crowd::moments(who, live_from, made.unwrap_or(0.0), dur, &src, tmp.path(), move |f, m| c2.progress(66.0 + 9.0 * f, m)).await {
             Ok(mut m) => {
                 drop_stream_title(&mut m, &[info["title"].as_str().unwrap_or(""), &vod.title]);
-                clips_note = json!({"from": who, "moments": m.len(), "clips": m.iter().map(|x| x.clips).sum::<u64>()});
+                if clips_note.is_null() || !m.is_empty() {
+                    clips_note = json!({"from": who, "moments": m.len(), "clips": m.iter().map(|x| x.clips).sum::<u64>()});
+                }
                 sig.crowd = m;
             }
             // A bonus, never a reason to stop.
-            Err(e) => clips_note = json!({"from": who, "error": e}),
+            Err(e) => couldnt = Some(json!({"from": who, "error": e})),
         }
+        if !sig.crowd.is_empty() {
+            break;
+        }
+    }
+    let twitch = if sig.crowd.is_empty() { names.first().cloned() } else { clips_note["from"].as_str().map(String::from) }.or(vod.signals["twitch"].as_str().map(String::from));
+    // Clips found under a name that was put right since came from the wrong streamer.
+    let same = old_note["from"].as_str().is_some_and(|f| names.iter().any(|n| n == f));
+    if sig.crowd.is_empty() && !before.crowd.is_empty() && (couldnt.is_some() || names.is_empty() || same) {
+        sig.crowd = before.crowd;
+        clips_note = old_note;
+        clips_note["error"] = couldnt.map_or(Value::Null, |c| c["error"].clone());
+    } else if let Some(c) = couldnt.filter(|_| sig.crowd.is_empty()) {
+        clips_note = c;
     }
     let mut chat_messages = 0;
     if chat_replay {
@@ -1122,6 +1304,10 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
         let msgs = ytdlp_chat(&vod.source_url, tmp.path()).await;
         chat_messages = msgs.len();
         sig.chat = crate::chat::chat_energy(&msgs, dur);
+    }
+    if chat_messages == 0 && (chat_replay || no_answer) && !before.chat.is_empty() {
+        sig.chat = before.chat;
+        chat_messages = vod.signals["chat_messages"].as_u64().unwrap_or(0) as usize;
     }
     let mut words: Vec<Word> = Vec::new();
     let mut transcript_note = Value::Null;
@@ -1143,6 +1329,7 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
     let mut ai_note = Value::Null;
     let wins = worth_reading(&sig, &words, opts, &taste, &avoid);
     if !wins.is_empty() {
+        crate::calm::wait().await;
         ctx.progress(93.0, "Reading the best moments...");
         let ep = crate::router::editor_endpoint(Some(&crate::vault::load_channel_profile(&vod.channel_slug)));
         let (examples, c2) = (crate::judge::go_by(&vod.channel_slug), ctx.clone());
@@ -1164,11 +1351,13 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
     vod.candidates = serde_json::to_value(&cands).unwrap_or(json!([]));
     vod.signals = json!({
         "curve": downsample(&curve, 400),
-        "has_heatmap": !heatmap.is_empty(),
+        "has_heatmap": sig.heatmap.iter().any(|v| *v > 0.0),
         "has_audio": has_audio,
         "creator": creator,
         "chat_messages": chat_messages,
         "viewer_clips": clips_note,
+        "twitch": twitch,
+        "note": note,
         "ai": ai_note,
         "transcript": transcript_note,
         "options": {"min_sec": opts.min_len, "max_sec": opts.max_len, "top_k": opts.top_k}
@@ -1182,7 +1371,7 @@ async fn harvest(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
     Ok(json!({
         "vod": vod,
         "engine": "harvester",
-        "summary": format!("Found {found} highlight window(s) in {:.0} min VOD", dur / 60.0)
+        "summary": format!("Found {found} {} in {}. {note}", if found == 1 { "moment" } else { "moments" }, crate::server::fmt_ts(dur)).trim()
     }))
 }
 
@@ -1206,8 +1395,8 @@ pub fn create_vod(channel: &str, url: &str, path: &str, title: &str) -> Result<V
 /// Remove a stream and its downloaded files. What it taught stays learned.
 pub fn delete_vod(vod_id: &str) -> Result<(), String> {
     let vod = db::get_vod(vod_id).ok_or("That stream is already gone")?;
-    let busy = db::list_jobs(200).into_iter().any(|j| matches!(j.status.as_str(), "queued" | "running") && (j.payload["vod_id"] == json!(vod_id) || j.payload["vod"]["vod_id"] == json!(vod_id)));
-    if busy {
+    let busy = |j: &db::JobRecord| [&j.payload["vod_id"], &j.payload["vod"]["vod_id"], &j.payload["scanning"]].iter().any(|v| **v == json!(vod_id));
+    if db::unfinished_jobs().iter().any(busy) {
         return Err("Still working on this stream. Try again when it's finished.".into());
     }
     let dir = vod_dir(&vod.channel_slug);
@@ -1312,9 +1501,9 @@ pub async fn resolve_latest_vod_url(raw_url: &str) -> Result<String, String> {
 }
 
 /// End-to-end Auto-Clipper job:
-/// 1. Auto-Download VOD (supports direct VOD links OR creator channel links)
-/// 2. Auto-Clip top N viral moments into vertical 9:16 captioned Shorts
-/// 3. Auto-Upload / Schedule to connected platforms (when enabled and accounts are connected)
+/// 1. Download and scan the stream (a link to it, or to a creator's page)
+/// 2. Make the best moments into upright clips with captions
+/// 3. Line them up on the connected accounts, when that's turned on
 pub async fn job_vod_autopilot(ctx: &JobCtx, payload: &Value) -> Result<Value, String> {
     let channel_slug = slugify(payload["channel_slug"].as_str().unwrap_or("starter"));
     let source_url = payload["url"].as_str().unwrap_or("").trim().to_string();
@@ -1324,16 +1513,16 @@ pub async fn job_vod_autopilot(ctx: &JobCtx, payload: &Value) -> Result<Value, S
     let clip_count = payload["clip_count"].as_u64().unwrap_or(3).clamp(1, 10) as usize;
     let min_sec = payload["min_sec"].as_f64().unwrap_or(30.0).clamp(10.0, 180.0);
     let max_sec = payload["max_sec"].as_f64().unwrap_or(75.0).clamp(15.0, 300.0);
-    let layout_mode = payload["layout_mode"].as_str().unwrap_or("full_action").to_string();
+    let layout_mode = payload["layout_mode"].as_str().unwrap_or("auto").to_string();
 
     // Step 1: Download & analyze VOD
     let vod_id = if !existing_vod_id.is_empty() {
         existing_vod_id
     } else {
         if source_url.is_empty() {
-            return Err("Paste a VOD or creator channel URL first.".into());
+            return Err("Paste a link to a stream or a creator's page first.".into());
         }
-        ctx.progress(3.0, "Step 1/3: Finding latest VOD...");
+        ctx.progress(3.0, "Finding their newest stream...");
         let resolved_url = resolve_latest_vod_url(&source_url).await?;
         let vod = create_vod(&channel_slug, &resolved_url, "", "")?;
         // So a restart halfway through marks this stream as failed instead of forgetting it.
@@ -1345,12 +1534,11 @@ pub async fn job_vod_autopilot(ctx: &JobCtx, payload: &Value) -> Result<Value, S
             "top_k": 10,
             "use_transcript": true,
         });
-        ctx.progress(6.0, "Step 1/3: Auto-downloading & scanning VOD for viral moments...");
         let _ = job_harvest(ctx, &harvest_payload).await?;
         vod.id
     };
 
-    let vod = db::get_vod(&vod_id).ok_or("VOD record missing after download")?;
+    let vod = db::get_vod(&vod_id).ok_or("That stream is gone")?;
     let cands = vod.candidates.as_array().cloned().unwrap_or_default();
     if !auto_clip || cands.is_empty() {
         return Ok(json!({
@@ -1359,28 +1547,27 @@ pub async fn job_vod_autopilot(ctx: &JobCtx, payload: &Value) -> Result<Value, S
             "clips": [],
             "uploaded": 0,
             "engine": "autopilot",
-            "summary": format!("Downloaded VOD '{}' ({} candidate moments ready)", vod.title, cands.len()),
+            "summary": if cands.is_empty() { format!("Nothing in \u{201c}{}\u{201d} looked like a clip.", vod.title) } else { format!("{} moments in \u{201c}{}\u{201d} are ready to look at.", cands.len(), vod.title) },
         }));
     }
 
-    // Step 2: Auto-Clip top N moments
+    // Step 2: make the best ones into clips.
     let to_render: Vec<Value> = cands.into_iter().take(clip_count).collect();
-    let total = to_render.len().max(1);
+    let total = to_render.len();
     let mut rendered_clips: Vec<Value> = Vec::new();
-    let mut uploaded_count: usize = 0;
-    let connected_accounts = db::list_social_accounts(Some(&channel_slug));
-
+    let mut run = Outcome { upload: auto_upload, ..Default::default() };
     for (idx, cand) in to_render.iter().enumerate() {
-        let base_pct = 45.0 + (idx as f64 / total as f64) * 40.0;
-        ctx.progress(base_pct, &format!("Step 2/3: Auto-clipping Short {}/{total}...", idx + 1));
+        ctx.progress(45.0 + (idx as f64 / total as f64) * 50.0, &format!("Making clip {} of {total}...", idx + 1));
         let clip_id = crate::learning::new_clip_id(&channel_slug);
         let start = cand["start"].as_f64().unwrap_or(0.0);
         let end = cand["end"].as_f64().unwrap_or((start + min_sec).min(vod.duration_sec.max(start + 10.0)));
-        let title = format!(
-            "{} #{}",
-            if vod.title.is_empty() { "Auto Clip".to_string() } else { vod.title.chars().take(52).collect() },
-            idx + 1
-        );
+        // Reads the whole saved scan, so not on the async threads.
+        let v = vod.clone();
+        let title = tokio::task::spawn_blocking(move || crate::titles::best(&crate::titles::of_stream(&v, start, end)))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| format!("{} @{}", vod.title.chars().take(60).collect::<String>(), crate::server::fmt_ts(start)));
         let render_payload = json!({
             "clip_id": clip_id,
             "channel_slug": channel_slug,
@@ -1391,46 +1578,113 @@ pub async fn job_vod_autopilot(ctx: &JobCtx, payload: &Value) -> Result<Value, S
             "cuts": [{"start": start, "end": end, "speed": 1.0}],
             "vod": {"vod_id": vod.id, "candidate": idx, "start": start, "end": end, "reasons": cand["reasons"], "autopilot": true}
         });
-        match crate::learning::job_import_render(ctx, &render_payload).await {
-            Ok(_) => {
-                // Step 3: Auto-Upload / Schedule if enabled
-                let mut upload_note = "Ready in Review & Fix".to_string();
-                if auto_upload {
-                    ctx.progress(86.0 + (idx as f64 / total as f64) * 12.0, &format!("Step 3/3: Packaging & auto-uploading Short {}/{total}...", idx + 1));
-                    let _ = crate::publisher::job_package(ctx, &json!({"clip_id": clip_id})).await;
-                    if !connected_accounts.is_empty() {
-                        match crate::workflows::run_workflow_for_clip("default-shorts-pipeline", &clip_id, false).await {
-                            Ok(_) => {
-                                uploaded_count += 1;
-                                upload_note = "Auto-scheduled / uploaded".into();
-                            }
-                            Err(e) => upload_note = format!("Packaged (upload pending: {e})"),
-                        }
-                    } else {
-                        upload_note = "Packaged (connect YouTube/TikTok in My Channels for auto-upload)".into();
-                    }
-                }
-                rendered_clips.push(json!({"clip_id": clip_id, "title": title, "status": upload_note}));
-            }
-            Err(e) => {
-                rendered_clips.push(json!({"clip_id": clip_id, "title": title, "error": e}));
-            }
+        if let Err(e) = crate::learning::job_import_render(ctx, &render_payload).await {
+            run.broken.push(e.clone());
+            rendered_clips.push(json!({"clip_id": clip_id, "title": title, "error": e}));
+            continue;
         }
+        run.made += 1;
+        // Step 3: line them up to be posted, when that's on.
+        let mut clip = json!({"clip_id": clip_id, "title": title, "status": "Ready to check"});
+        if auto_upload {
+            ctx.progress(45.0 + ((idx as f64 + 0.8) / total as f64) * 50.0, &format!("Lining up clip {} of {total}...", idx + 1));
+            let (queued, skipped) = line_up(ctx, &clip_id).await;
+            run.posts += queued;
+            run.lined_up += usize::from(queued > 0);
+            clip["status"] = json!(if queued > 0 { "Lined up" } else { "Not lined up" });
+            clip["queued"] = json!(queued);
+            clip["skipped"] = json!(skipped);
+            run.skipped.extend(skipped);
+        }
+        rendered_clips.push(clip);
     }
 
-    ctx.progress(100.0, "Auto-Clipper finished!");
+    ctx.progress(100.0, "Finished");
     Ok(json!({
         "ok": true,
         "vod": vod,
         "clips": rendered_clips,
-        "uploaded": uploaded_count,
+        "uploaded": run.lined_up,
+        "queued": run.posts,
+        "skipped": run.skipped,
         "engine": "autopilot",
-        "summary": if auto_upload {
-            format!("Auto-Clipper created {} Short(s) and auto-scheduled {} from '{}'", rendered_clips.len(), uploaded_count, vod.title)
-        } else {
-            format!("Auto-Clipper created {} Short(s) from '{}' — ready in Review & Fix", rendered_clips.len(), vod.title)
-        },
+        "summary": run.in_words(),
     }))
+}
+
+/// How an automatic run went.
+#[derive(Default)]
+struct Outcome {
+    upload: bool,
+    made: usize,
+    lined_up: usize,
+    posts: u64,
+    skipped: Vec<Value>,
+    broken: Vec<String>,
+}
+
+impl Outcome {
+    fn in_words(&self) -> String {
+        let mut out = vec![format!("Made {} {}.", self.made, if self.made == 1 { "clip" } else { "clips" })];
+        let not = self.made - self.lined_up;
+        out.push(match (self.upload, self.lined_up) {
+            _ if self.made == 0 => String::new(),
+            (false, _) if self.made == 1 => "It's ready to check.".into(),
+            (false, _) => "They're ready to check.".into(),
+            (true, 0) if self.made == 1 => "It isn't lined up to be posted.".into(),
+            (true, 0) => "None are lined up to be posted.".into(),
+            (true, n) if not == 0 => if n == 1 { "It's lined up.".into() } else { "All of them are lined up.".into() },
+            (true, n) => format!("{n} {} lined up, {not} {}.", if n == 1 { "is" } else { "are" }, if not == 1 { "isn't" } else { "aren't" }),
+        });
+        // The same reason for every clip is said once.
+        let mut whys: Vec<String> = Vec::new();
+        for s in &self.skipped {
+            let (who, why) = (s["account"].as_str().unwrap_or(""), s["why"].as_str().unwrap_or(""));
+            let line = if who.is_empty() { why.to_string() } else { format!("{who}: {why}") };
+            if !whys.contains(&line) {
+                whys.push(line);
+            }
+        }
+        out.extend(whys);
+        if let Some(e) = self.broken.first() {
+            out.push(format!("{} couldn't be made: {e}", self.broken.len()));
+        }
+        out.retain(|l| !l.is_empty());
+        out.join(" ")
+    }
+}
+
+/// Line a finished clip up on every account of its channel. Gives back how many posts are really
+/// waiting to go out, and who was left out and why.
+async fn line_up(ctx: &JobCtx, clip_id: &str) -> (u64, Vec<Value>) {
+    let left_out = |why: &str| (0, vec![json!({"account": "", "why": why})]);
+    let Some(clip) = db::get_clip(clip_id) else { return left_out("The clip is gone.") };
+    // Ready for posting by hand, whatever happens next.
+    let _ = crate::publisher::job_package(ctx, &json!({"clip_id": clip_id})).await;
+    if may_swear(&clip) {
+        return left_out("Swearing couldn't be bleeped, because the listener didn't work. Listen to it before you post it.");
+    }
+    let (on, paused): (Vec<_>, Vec<_>) = db::list_social_accounts(Some(&clip.channel_slug)).into_iter().filter(|a| a.platform != "reminder").partition(|a| a.enabled);
+    if on.is_empty() && paused.is_empty() {
+        return left_out("No account is connected yet. Connect YouTube or TikTok under Post & Schedule.");
+    }
+    let mut skipped: Vec<Value> = paused.iter().map(|a| json!({"account": a.account_name, "why": "That account is paused."})).collect();
+    if on.is_empty() {
+        return (0, skipped);
+    }
+    match crate::workflows::run_workflow_for_clip("default-shorts-pipeline", clip_id, false).await {
+        Ok(r) => {
+            skipped.extend(r["skipped"].as_array().cloned().unwrap_or_default());
+            (r["queued"].as_u64().unwrap_or(0), skipped)
+        }
+        Err(e) => left_out(&e),
+    }
+}
+
+/// Bleeping was wanted, and the words couldn't be heard to do it.
+fn may_swear(clip: &db::ClipRecord) -> bool {
+    let c = &clip.vl_report["render"]["captions"];
+    c["bleep_wanted"] == true && (c["skipped"].is_string() || c["error"].is_string())
 }
 
 #[cfg(test)]
@@ -1648,9 +1902,11 @@ mod tests {
         assert_eq!(c.iter().flat_map(|c| &c.reasons).filter(|r| r.contains("called it")).collect::<Vec<_>>(), ["They called it \u{201c}he fell off\u{201d}"], "the stream's title is nobody's name for it");
 
         let plain = first(&TasteModel::default()).duration;
-        let short = first(&TasteModel { bad: 1, target_len: Some(20.0), ..Default::default() }).duration;
-        let long = first(&TasteModel { bad: 1, target_len: Some(50.0), ..Default::default() }).duration;
+        let short = first(&TasteModel { bad: 1, target_len: Some(20.0), length_votes: 3, ..Default::default() }).duration;
+        let long = first(&TasteModel { bad: 1, target_len: Some(50.0), length_votes: 3, ..Default::default() }).duration;
         assert!(short < plain - 3.0 && long > plain + 5.0, "{short} {plain} {long}");
+        // One "Too long" was about one card. It doesn't chop what viewers chose.
+        assert_eq!(first(&TasteModel { bad: 1, target_len: Some(13.0), length_votes: 1, ..Default::default() }).duration, plain);
     }
 
     #[test]

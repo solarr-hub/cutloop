@@ -18,7 +18,7 @@ pub const MOST: usize = 24;
 const ENOUGH_WORDS: usize = 8;
 /// Fewer marks than this can't put anything in order.
 const ENOUGH_MARKS: usize = 3;
-/// How long the reading may hold up a finished scan. On streams it had never seen the AI didn't pick
+/// How long the reading may hold up a finished scan, not counting time spent waiting for a game. On streams it had never seen the AI didn't pick
 /// better than the measurements, so it isn't worth a longer wait.
 const PATIENCE: Duration = Duration::from_secs(180);
 const TOO_SLOW: &str = "it took too long";
@@ -85,7 +85,7 @@ pub async fn marks(ep: &Endpoint, words: &[Word], windows: &[(f64, f64)], liked:
 
 /// [`marks`], giving back what there is when the time is up.
 pub async fn marks_within(patience: Duration, ep: &Endpoint, words: &[Word], windows: &[(f64, f64)], liked: &[String], progress: impl Fn(f64)) -> Result<Vec<Mark>, String> {
-    let until = tokio::time::Instant::now() + patience;
+    let mut left = patience;
     let todo: Vec<(f64, f64, String)> = windows.iter().take(MOST).map(|(a, b)| (*a, *b, said(words, *a, *b))).filter(|t| t.2.split_whitespace().count() >= ENOUGH_WORDS).collect();
     if todo.len() < ENOUGH_MARKS {
         return Ok(Vec::new());
@@ -98,7 +98,12 @@ pub async fn marks_within(patience: Duration, ep: &Endpoint, words: &[Word], win
         for (i, (a, b, t)) in todo.iter().enumerate() {
             let q = format!("What was said in {:.0} seconds of the stream:\n\n{t}\n\nWould someone send this to a friend? One digit, 0 (not at all) to 9 (extremely).", b - a);
             let ask = router::rate(json!([{"role": "system", "content": sys}, {"role": "user", "content": q}]), ep);
-            match tokio::time::timeout_at(until, ask).await {
+            // The AI and a game would share the graphics card.
+            crate::calm::wait().await;
+            let from = std::time::Instant::now();
+            let got = tokio::time::timeout(left, ask).await;
+            left = left.saturating_sub(from.elapsed());
+            match got {
                 Ok(Ok(mark)) => {
                     out.push(Mark { start: *a, end: *b, mark });
                     why = None;
@@ -121,7 +126,8 @@ pub async fn marks_within(patience: Duration, ep: &Endpoint, words: &[Word], win
     let list: String = todo.iter().enumerate().map(|(i, (_, _, t))| format!("MOMENT {}\n{t}\n\n", i + 1)).collect();
     let q = format!("{list}Mark all {} moments, in order, 0 to 9. Use the whole scale. Reply with JSON: {{\"marks\": [..]}}", todo.len());
     let ask = router::chat_completion(json!([{"role": "system", "content": sys}, {"role": "user", "content": q}]), ep, 0.0, true, None);
-    let got = tokio::time::timeout_at(until, ask).await.map_err(|_| TOO_SLOW)??;
+    crate::calm::wait().await;
+    let got = tokio::time::timeout(left, ask).await.map_err(|_| TOO_SLOW)??;
     progress(1.0);
     Ok(todo.iter().zip(marks_in(&got, todo.len())?).map(|((a, b, _), mark)| Mark { start: *a, end: *b, mark }).collect())
 }
