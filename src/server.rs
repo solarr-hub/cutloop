@@ -11,6 +11,7 @@ use crate::events;
 use crate::harvester;
 use crate::jobs;
 use crate::learning::{self, dataset_summary};
+use crate::posting;
 use crate::publisher;
 use crate::renderer::{encoder_name, list_plugins};
 use crate::router::probe_endpoint;
@@ -812,18 +813,59 @@ fn def_reedit() -> String {
     "RE_EDIT".into()
 }
 
+/// Stop everything lined up for a clip. Returns the accounts where it is out, or may still go out.
+async fn stop_posts(clip_id: String) -> Vec<String> {
+    // Nobody knows whether these went out, so there is nothing to take back, only something to check.
+    let unsure = |p: &db::ScheduledPost| p.status == "unknown" || (p.status == "failed" && p.last_error.contains("before you try again"));
+    let live: Vec<_> = db::scheduled_posts_in(&["scheduled", "ready", "handed", "posting", "unknown", "failed"])
+        .into_iter()
+        .filter(|p| p.clip_id == clip_id && (p.status != "failed" || unsure(p)))
+        .collect();
+    let stopped = futures_util::future::join_all(live.iter().map(|p| async move {
+        !unsure(p)
+            && match posting::cancel(&p.id).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(post = %p.id, "a thrown away clip may still go out: {e}");
+                    false
+                }
+            }
+    }))
+    .await;
+    let mut names: Vec<String> = Vec::new();
+    for (p, _) in live.iter().zip(stopped).filter(|(_, ok)| !ok) {
+        let name = db::get_social_account(&p.account_id).map_or("an account you removed".to_string(), |a| a.account_name);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Asking for a change to a clip that was thrown away means the person wants it back. This has to
+/// happen before the change is queued: a new version of a thrown away clip stays thrown away.
+fn bring_back(clip: &ClipRecord) -> Result<(), ApiErr> {
+    if clip.status == "trashed" {
+        db::upsert_clip(&ClipRecord { status: "pending".into(), ..clip.clone() }).map_err(bad)?;
+    }
+    Ok(())
+}
+
 async fn api_critique(AxPath(clip_id): AxPath<String>, Json(body): Json<CritiqueReq>) -> ApiResult {
     let clip = db::get_clip(&clip_id).ok_or_else(|| not_found("Clip not found"))?;
     let verdict = body.verdict.to_uppercase();
     match verdict.as_str() {
         "APPROVE" | "TRASH" => {
             learning::apply_verdict(&clip_id, &verdict, body.critique.trim()).map_err(bad)?;
-            ok(json!({"ok": true, "clip": clip_json(&db::get_clip(&clip_id).unwrap_or(clip))}))
+            // On its own task, so closing the page straight after doesn't leave half of them lined up.
+            let still_up = if verdict == "TRASH" { tokio::spawn(stop_posts(clip_id.clone())).await.map_err(|e| bad(e.to_string()))? } else { Vec::new() };
+            ok(json!({"ok": true, "clip": clip_json(&db::get_clip(&clip_id).unwrap_or(clip)), "still_up": still_up}))
         }
         "RE_EDIT" => {
             if body.critique.trim().is_empty() {
                 return Err(bad("Write what needs fixing (e.g. 'music too loud')"));
             }
+            bring_back(&clip)?;
             let job = jobs::enqueue(
                 "critique",
                 &clip.channel_slug,
@@ -871,6 +913,7 @@ async fn api_manual_edit(AxPath(clip_id): AxPath<String>, Json(body): Json<Manua
     if !body.plan.is_object() {
         return Err(bad("plan must be an object"));
     }
+    bring_back(&clip)?;
     let note = if body.note.trim().is_empty() { "Manual timeline / crop edit".to_string() } else { body.note.trim().to_string() };
     let job = jobs::enqueue("manual_edit", &clip.channel_slug, &clip_id, json!({"clip_id": clip_id, "plan": body.plan, "note": note})).await.map_err(bad)?;
     accepted(json!({"ok": true, "job": job}))

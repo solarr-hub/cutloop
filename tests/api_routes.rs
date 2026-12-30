@@ -366,6 +366,72 @@ async fn setup_installer_endpoints_validate_and_dedupe() {
 }
 
 // ---------------------------------------------------------------------------
+// Throwing a clip away, and wanting it back
+// ---------------------------------------------------------------------------
+
+fn lined_up(clip: &str, service: &str, name: &str, status: &str) -> String {
+    let id = format!("{clip}-{name}");
+    let acc = db::SocialAccount { id: id.clone(), channel_slug: "api-chan".into(), platform: service.into(), account_name: name.into(), external_id: id.clone(), enabled: true, ..Default::default() };
+    db::upsert_social_account(&acc).unwrap();
+    let p = db::create_scheduled_post(clip, "api-chan", &id, "youtube", db::now_f64() + 86400.0).unwrap();
+    if status != "scheduled" {
+        db::update_scheduled_post(&p.id, status, 1, "", "remote-1", "", None);
+    }
+    p.id
+}
+
+#[tokio::test]
+async fn throwing_a_clip_away_stops_its_posts() {
+    let app = init();
+    insert_clip("TRSH-000001", std::path::Path::new("gone.mp4"));
+    insert_clip("TRSH-000002", std::path::Path::new("gone.mp4"));
+    let waiting = lined_up("TRSH-000001", "buffer", "Tomorrow", "scheduled");
+    let reminder = lined_up("TRSH-000001", "reminder", "My phone", "ready");
+    let sending = lined_up("TRSH-000001", "buffer", "On its way", "posting");
+    // vidIQ can't be asked to give a post back, so this needs no stand-in.
+    let handed = lined_up("TRSH-000001", "vidiq", "Handed over", "handed");
+    let unsure = lined_up("TRSH-000001", "buffer", "No answer", "unknown");
+    let posted = lined_up("TRSH-000001", "buffer", "Already up", "posted");
+    let other = lined_up("TRSH-000002", "buffer", "Another clip", "scheduled");
+
+    let r = send(&app, json_req("POST", "/api/clips/TRSH-000001/critique", &json!({"verdict": "TRASH"}))).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["clip"]["status"], "trashed");
+    let mut names: Vec<&str> = v["still_up"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Handed over", "No answer", "On its way"], "only what couldn't be stopped");
+    assert!(db::get_scheduled_post(&waiting).is_none() && db::get_scheduled_post(&reminder).is_none(), "what was waiting is off the schedule");
+    for (id, status) in [(&sending, "posting"), (&handed, "handed"), (&unsure, "unknown"), (&posted, "posted"), (&other, "scheduled")] {
+        assert_eq!(db::get_scheduled_post(id).unwrap().status, status);
+    }
+
+    let v = body_json(send(&app, json_req("POST", "/api/clips/TRSH-000002/critique", &json!({"verdict": "APPROVE"}))).await).await;
+    assert_eq!(v["still_up"], json!([]));
+    assert!(db::get_scheduled_post(&other).is_some(), "saying yes to a clip leaves its post alone");
+}
+
+#[tokio::test]
+async fn asking_for_a_change_brings_a_thrown_away_clip_back() {
+    let app = init();
+    for (id, uri, body) in [
+        ("BACK-000001", "critique", json!({"verdict": "RE_EDIT", "critique": "music too loud"})),
+        ("BACK-000002", "manual-edit", json!({"plan": {"cuts": []}})),
+    ] {
+        insert_clip(id, std::path::Path::new("gone.mp4"));
+        send(&app, json_req("POST", &format!("/api/clips/{id}/critique"), &json!({"verdict": "TRASH"}))).await;
+        assert_eq!(db::get_clip(id).unwrap().status, "trashed");
+        // A change that is refused doesn't bring it back.
+        let empty = if uri == "critique" { json!({"verdict": "RE_EDIT"}) } else { json!({"plan": 1}) };
+        assert_eq!(send(&app, json_req("POST", &format!("/api/clips/{id}/{uri}"), &empty)).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(db::get_clip(id).unwrap().status, "trashed");
+        let r = send(&app, json_req("POST", &format!("/api/clips/{id}/{uri}"), &body)).await;
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        assert_eq!(db::get_clip(id).unwrap().status, "pending", "{uri}");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Uploads that don't make it
 // ---------------------------------------------------------------------------
 
