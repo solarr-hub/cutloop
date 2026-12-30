@@ -28,13 +28,13 @@
 
   <div id="appShell" class="shell hidden">
     <aside class="sidebar">
-      <div class="brand">
-        <img src="/static/icon.svg" alt="CutLoop" />
+      <a class="brand" href="/" title="Back to my clips">
+        <img src="/static/icon.svg" alt="" />
         <div>
           <div class="brand-t">CutLoop</div>
           <div class="brand-s">AI Video Shorts Studio</div>
         </div>
-      </div>
+      </a>
       <nav class="nav">
         <div class="nav-group">Create</div>
         <button class="nav-btn active" data-tab="overview">🏠 Home</button>
@@ -71,6 +71,7 @@
 
     <div class="main">
       <header class="topbar">
+        <a class="btn btn-sm" href="/">← Back to my clips</a>
         <h2 id="pageTitle">Home</h2>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button id="topUpdateBadge" class="btn btn-sm btn-purple hidden" type="button" title="New CutLoop release available!">⬆ Update Available</button>
