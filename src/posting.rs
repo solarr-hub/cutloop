@@ -219,6 +219,8 @@ fn creds_of(a: &SocialAccount) -> Value {
     serde_json::from_str(&crate::auth::decrypt_secret(&a.credentials_enc).unwrap_or_default()).unwrap_or(Value::Null)
 }
 
+const PERSON: &str = "TikTok wants a person to choose who can watch. Use Post it on the clip.";
+
 /// TikTok accounts that only take a post after a person has picked who can watch it.
 pub(crate) fn needs_person(a: &SocialAccount) -> bool {
     wants_tiktok_choices(&a.platform) && place(a) == Some("tiktok")
@@ -609,7 +611,7 @@ async fn hand_over(p: &ScheduledPost, acc: &SocialAccount, clip: &ClipRecord) ->
     let (title, caption) = words(p, clip, platform);
     let j = Job { post: p, clip, account: acc, platform, title, caption, at: p.scheduled_for.max(db::now_f64() + 2.0 * MINUTE), file: format!("{}.mp4", clip.id), privacy: youtube_privacy(p, &creds), creds };
     if platform == "tiktok" && wants_tiktok_choices(&acc.platform) && j.opt("tiktok_privacy").is_empty() {
-        return Err(Stop("TikTok wants a person to choose who can watch. Use Post it on the clip.".into()));
+        return Err(Stop(PERSON.into()));
     }
     let key = secret(&acc.platform, &j.creds);
     if matches!(acc.platform.as_str(), "buffer" | "zernio" | "uploadpost" | "postiz") && key.is_empty() {
@@ -651,6 +653,16 @@ fn words_from(typed: &Value, pack: &Value, clip: &ClipRecord, platform: &str) ->
     let title = pick(&typed["title"], &pack["platforms"][k]["title"], crate::titles::without_time(&clip.title));
     let caption = pick(&typed["caption"], &pack["platforms"][k]["caption"], &title);
     (publisher::truncate_words(&publisher::no_brackets(&title), 100), if platform == "youtube" { publisher::no_brackets(&caption) } else { caption })
+}
+
+/// What people call the service an account is reached through.
+fn name_of(acc: &SocialAccount) -> &'static str {
+    service(&acc.platform).map_or("the service", |s| s.name)
+}
+
+/// Some services tidy up after posting, so "not found" doesn't say it never went out.
+fn may_be_out(acc: &SocialAccount) -> String {
+    format!("{} doesn't have this any more, so CutLoop can't tell whether it went out. Look there before you try again.", name_of(acc))
 }
 
 fn is_cloud(acc: &SocialAccount) -> bool {
@@ -755,11 +767,13 @@ async fn send_next(now: f64, tried: &mut Vec<String>) -> bool {
             continue; // ring_reminders looks after these
         }
         // Waiting for a spot doesn't make it late; the PC being off or cut off does.
+        let signed_out = cloud && flags.get(&acc.id).is_some_and(|f| f.needs_signin);
         if now - p.scheduled_for.max(p.next_try) > TOO_LATE {
-            settle(&p, "failed", p.attempts, "CutLoop was closed or couldn't get through when this was due. Pick a new time, or post it now.", &Sent::default());
+            let why = if signed_out { format!("CutLoop was signed out of {} when this was due. Connect it again, then pick a new time or post it now.", name_of(&acc)) } else { "CutLoop was closed or couldn't get through when this was due. Pick a new time, or post it now.".into() };
+            settle(&p, "failed", p.attempts, &why, &Sent::default());
             continue;
         }
-        if cloud && (flags.get(&acc.id).is_some_and(|f| f.needs_signin) || unreached(&acc.platform, now)) {
+        if signed_out || (cloud && unreached(&acc.platform, now)) {
             continue;
         }
         tried.push(p.id.clone());
@@ -1035,8 +1049,7 @@ async fn check_handed(now: f64) {
                 let (status, m) = match acc.platform.as_str() {
                     "youtube" => ("failed", "The video isn't on YouTube any more.".to_string()),
                     "vidiq" => ("failed", "vidIQ says this was cancelled or removed.".into()),
-                    // Some services tidy up after posting.
-                    _ => ("unknown", format!("{name} doesn't have this any more, so CutLoop can't tell whether it went out. Look there before you try again.")),
+                    _ => ("unknown", may_be_out(&acc)),
                 };
                 settle(&p, status, p.attempts, &m, &keep(String::new()));
             }
@@ -1159,7 +1172,7 @@ pub fn hold_reason(clip: &ClipRecord) -> Option<String> {
 
 /// Why this clip doesn't go to this account by itself. `off` comes from [`auto_off`].
 pub(crate) fn auto_skip(clip: &ClipRecord, acc: &SocialAccount, off: &HashMap<String, String>) -> Option<String> {
-    hold_reason(clip).or_else(|| off.get(&acc.id).cloned()).or_else(|| needs_person(acc).then(|| "TikTok wants a person to choose who can watch. Use Post it on the clip.".into()))
+    hold_reason(clip).or_else(|| needs_person(acc).then(|| PERSON.into())).or_else(|| off.get(&acc.id).cloned())
 }
 
 // ---------------------------------------------------------------------------
@@ -1247,7 +1260,7 @@ fn save_account(service: &str, channel: &str, f: &Found, refresh: &str) -> Resul
 
 /// Before accounts of a channel go away: one of two leaving doesn't choose the other. That's still up
 /// to a person.
-fn keep_unchosen(accounts: &[SocialAccount]) -> Result<(), String> {
+pub(crate) fn keep_unchosen(accounts: &[SocialAccount]) -> Result<(), String> {
     auto_off(accounts).keys().try_for_each(|a| db::set_auto_post(a, false))
 }
 
@@ -1404,8 +1417,11 @@ pub fn state(channel: &str) -> Value {
     let has_project = db::post_service("youtube").is_some_and(|v| v["client_id"].is_string()) || !load_settings().youtube_client_id.is_empty();
     let (off, flags) = (auto_off(&accounts), db::account_flags());
     let signed_out = |a: &SocialAccount| flags.get(&a.id).is_some_and(|f| f.needs_signin);
-    let shown: Vec<Value> = accounts.iter().filter(|a| a.enabled).map(|a| json!({"id": a.id, "service": a.platform, "service_name": service(&a.platform).map_or("Studio", |s| s.name), "platform": places[a.id.as_str()], "name": a.account_name, "tiktok_choices": wants_tiktok_choices(&a.platform) && places[a.id.as_str()] == "tiktok", "auto": a.platform != "reminder", "auto_post": a.platform != "reminder" && !off.contains_key(&a.id), "needs_signin": signed_out(a)})).collect();
-    let floor = db::now_f64() - 14.0 * DAY;
+    // Nothing to switch where a person has to choose every time.
+    let by_itself = |a: &SocialAccount| (!needs_person(a)).then(|| a.platform != "reminder" && !off.contains_key(&a.id));
+    let shown: Vec<Value> = accounts.iter().filter(|a| a.enabled).map(|a| json!({"id": a.id, "service": a.platform, "service_name": service(&a.platform).map_or("Studio", |s| s.name), "platform": places[a.id.as_str()], "name": a.account_name, "tiktok_choices": needs_person(a), "auto": a.platform != "reminder", "auto_post": by_itself(a), "needs_signin": signed_out(a)})).collect();
+    let now = db::now_f64();
+    let floor = now - 14.0 * DAY;
     let all = db::list_scheduled_posts(Some(channel), 5000);
     let (views, top) = crate::views::standing(&all, |id| {
         accounts.iter().find(|a| a.id == id).map_or("a removed account".into(), |a| match places[id] {
@@ -1429,7 +1445,8 @@ pub fn state(channel: &str) -> Value {
             let (title, caption) = clip.as_ref().map(|c| words(p, c, platform)).unwrap_or_default();
             let note = match acc {
                 None if p.status == "scheduled" => "That account isn't connected any more. Connect it again, or this can't go out.".to_string(),
-                Some(a) if p.status == "scheduled" && signed_out(a) => format!("CutLoop is signed out of {}. Connect it again and this carries on.", service(&a.platform).map_or("it", |s| s.name)),
+                Some(a) if p.status == "scheduled" && signed_out(a) => format!("CutLoop is signed out of {}. Connect it again and this carries on.", name_of(a)),
+                Some(a) if p.status == "handed" && p.scheduled_for <= now && signed_out(a) => format!("CutLoop can't check whether it went out until you connect {} again.", name_of(a)),
                 _ => p.last_error.clone(),
             };
             json!({
@@ -1558,16 +1575,27 @@ pub async fn cancel(id: &str) -> Result<(), String> {
         let acc = db::get_social_account(&p.account_id).ok_or("That account isn't connected any more. Cancel it on their site.")?;
         if let Err(e) = take_back(&p, &acc).await {
             let now = db::now_f64();
-            // One that was only just made may not show up there yet, so that isn't called gone.
-            let gone = now - p.updated_at > 5.0 * MINUTE
-                && match e {
-                    // Upload-Post also says this about one it has already posted, so look that one up.
-                    Gone(_) if acc.platform != "uploadpost" => true,
-                    Gone(_) | Stop(_) => matches!(look(&p, &acc, now).await, Ok(Seen::Gone)),
-                    _ => false,
-                };
-            if !gone {
-                return Err(e.text().to_string());
+            let seen = match e {
+                // Upload-Post also says this about one it has already posted, so look that one up.
+                Gone(_) if acc.platform != "uploadpost" => Ok(Seen::Gone),
+                Gone(_) | Stop(_) => look(&p, &acc, now).await,
+                _ => return Err(e.text().to_string()),
+            };
+            match seen {
+                // One that was only just made may not show up there yet, so that isn't called gone.
+                Ok(Seen::Gone) if now - p.updated_at <= 5.0 * MINUTE => {
+                    return Err(if matches!(e, Gone(_)) { format!("{} doesn't show this one yet. Try again in a few minutes.", name_of(&acc)) } else { e.text().to_string() });
+                }
+                // Its time has passed. Only YouTube and vidIQ keep what they posted.
+                Ok(Seen::Gone) if p.scheduled_for <= now && !matches!(acc.platform.as_str(), "youtube" | "vidiq") => {
+                    let m = may_be_out(&acc);
+                    settle(&p, "unknown", p.attempts, &m, &Sent { id: p.remote_post_id.clone(), url: p.remote_url.clone(), ..Default::default() });
+                    return Err(m);
+                }
+                Ok(Seen::Gone) => {}
+                // Without this, somebody who did delete it there would only be told to delete it again.
+                Err(why @ (SignIn(_) | Offline(_) | Retry(_) | Wait(_))) => return Err(format!("{} CutLoop couldn't look there just now: {}", e.text(), why.text())),
+                _ => return Err(e.text().to_string()),
             }
         }
         db::delete_scheduled_post(id);
@@ -1698,6 +1726,9 @@ async fn api_auto(Json(b): Json<AutoReq>) -> Response {
     let Some(a) = db::get_social_account(&b.account).filter(|a| a.enabled) else { return fail("That account isn't connected any more.") };
     if a.platform == "reminder" {
         return fail("Reminders always wait for you to tap Post.");
+    }
+    if needs_person(&a) {
+        return fail(PERSON);
     }
     if let Err(e) = db::set_auto_post(&a.id, b.on) {
         return fail(e);

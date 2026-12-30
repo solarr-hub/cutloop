@@ -880,6 +880,19 @@ async fn two_accounts_for_one_place_get_nothing_by_themselves_until_chosen() {
     for id in [me.id.as_str(), "nobody"] {
         assert_eq!(call("auto", json!({"account": id, "on": true})).await.0, StatusCode::BAD_REQUEST);
     }
+
+    // TikTok through these services needs a person every time, so there's no switch to offer, and
+    // nobody is sent to look for one.
+    let tik = |id: &str| account(PI, id, "zernio", id, json!({"service": "tiktok", "access_token": "k"}), "");
+    let (t1, _t2) = (tik("p-t1"), tik("p-t2"));
+    let st = posting::state(PI);
+    assert_eq!(auto(&st, "p-t1"), Value::Null);
+    let (code, no) = call("auto", json!({"account": t1.id, "on": true})).await;
+    assert!(code == StatusCode::BAD_REQUEST && no.to_string().contains("wants a person"), "{no}");
+    clip_in(PI, "P3", &home);
+    let ran = cutloop::workflows::run_workflow_for_clip("default-shorts-pipeline", "P3", true).await.unwrap();
+    let why = ran["skipped"].as_array().unwrap().iter().find(|s| s["account"] == "My p-t1").unwrap()["why"].clone();
+    assert!(why.as_str().unwrap().contains("wants a person"), "{why}");
     db::set_post_service("buffer", None).unwrap();
 }
 
@@ -1036,6 +1049,13 @@ async fn an_expired_sign_in_holds_one_line_until_its_connected_again() {
     posting::run_queue(now + 9500.0).await;
     assert_eq!(db::get_scheduled_post(&mine).unwrap().status, "handed");
     assert!(db::account_flags()[&own].needs_signin);
+    let note = |id: &str| posting::state(SI)["posts"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap()["note"].as_str().unwrap().to_string();
+    assert_eq!(note(&mine), "", "it isn't due yet, and YouTube has it");
+    db::update_scheduled_post(&mine, "handed", 1, "", "yt123", "", Some(now - 60.0));
+    assert!(note(&mine).contains("can't check whether it went out until you connect YouTube from this PC again"), "{}", note(&mine));
+    // One that waited here all that time says why it was missed.
+    let missed = line_up("I2", &db::get_social_account(&own).unwrap(), now + 60.0, json!({"title": "t"}));
+    assert!(until(&missed, "failed", 7.0 * 60.0 * MIN).await.last_error.contains("signed out of YouTube"));
     let p = until(&mine, "unknown", 2.0 * DAY).await;
     assert!(p.last_error.contains("signed CutLoop out") && !p.last_error.contains("never said"), "{}", p.last_error);
 
@@ -1124,6 +1144,11 @@ async fn a_post_deleted_over_there_can_be_cancelled_here() {
     old(&id);
     set("youtube_video", "trouble");
     assert!(posting::cancel(&id).await.is_err() && there(&id), "trouble over there isn't the same as gone");
+    // Signed out, so it can't see that the video is gone. Being told to delete it again would lead nowhere.
+    set("token", "expired");
+    let m = posting::cancel(&id).await.unwrap_err();
+    assert!(m.contains("Connect YouTube again") && there(&id), "{m}");
+    set("token", "");
     set("youtube_video", "deleted");
     posting::cancel(&id).await.unwrap();
     assert!(db::get_scheduled_post(&id).is_none() && !db::has_live_post("G1", &yt.id));
@@ -1131,6 +1156,9 @@ async fn a_post_deleted_over_there_can_be_cancelled_here() {
 
     let zer = account(DE, "g-zer", "zernio", "zt", key("youtube"), "");
     let id = handed("G2", &zer).await;
+    set("delete", "gone");
+    let m = posting::cancel(&id).await.unwrap_err();
+    assert!(m.contains("Try again in a few minutes") && there(&id), "{m}");
     old(&id);
     for how in ["no page", "no route"] {
         set("delete", how);
@@ -1138,6 +1166,13 @@ async fn a_post_deleted_over_there_can_be_cancelled_here() {
     }
     set("delete", "gone");
     posting::cancel(&id).await.unwrap();
+    // Once its time has passed, "not found" may also mean it went out and was tidied away.
+    let id = handed("G5", &zer).await;
+    old(&id);
+    db::update_scheduled_post(&id, "handed", 1, "", "zp1", "", Some(now - 60.0));
+    old(&id);
+    assert!(posting::cancel(&id).await.unwrap_err().contains("before you try again"));
+    assert!(db::get_scheduled_post(&id).unwrap().status == "unknown" && db::has_live_post("G5", &zer.id), "nothing sends it again by itself");
     // Upload-Post says "not found" about what it already posted, and this one is up.
     let up = account(DE, "g-up", "uploadpost", "me|instagram", key("instagram"), "");
     let id = handed("G3", &up).await;
